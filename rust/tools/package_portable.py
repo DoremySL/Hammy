@@ -24,7 +24,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # hammy/
 EXE = os.path.join(ROOT, "target", "release", "hammy.exe")
 DIST = os.path.join(ROOT, "dist")
 OUT_DIR = os.path.join(DIST, "hammy-portable")
-VERSION = "0.3.2"
+VERSION = "0.3.3"
 
 README_PORTABLE = """Hammy 便携版
 ============

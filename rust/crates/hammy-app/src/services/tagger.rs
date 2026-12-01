@@ -765,8 +765,8 @@ pub fn video_sampling_config() -> Config {
     let obj = video.as_object().unwrap_or(&empty);
     let get = |k: &str| obj.get(k).unwrap_or(&Value::Null);
     let mut cfg = Config {
-        sampling_points: safe_int(get("sampling_points"), 7).max(1),
-        frames_per_point: safe_int(get("frames_per_point"), 3).max(1),
+        sampling_points: safe_int(get("sampling_points"), 11).max(1),
+        frames_per_point: safe_int(get("frames_per_point"), 2).max(1),
         frame_max_side: safe_int(get("frame_max_side"), 672).max(64),
         ..Config::default()
     };
@@ -2498,8 +2498,8 @@ mod tests {
     #[test]
     fn video_sampling_config_defaults() {
         let c = video_sampling_config();
-        assert_eq!(c.sampling_points, 7);
-        assert_eq!(c.frames_per_point, 3);
+        assert_eq!(c.sampling_points, 11);
+        assert_eq!(c.frames_per_point, 2);
         assert_eq!(c.frame_max_side, 672);
         // 显式配置读取 + 钳制（video_sampling_config 内 max(1,…)/max(64,…)）
         let cfg_json = json!({"video": {"sampling_points": 0, "frames_per_point": 5,

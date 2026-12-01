@@ -32,6 +32,7 @@ _FMT_EXT_MAP = {
     "mpeg": ".mpg",
     "vob": ".vob",
     "mpegvideo": ".mpg",
+    "rm": ".rm",
 }
 _MOV_FAMILY = "mov,mp4,m4a,3gp,3g2,mj2"
 _MATROSKA_FAMILY = "matroska,webm"

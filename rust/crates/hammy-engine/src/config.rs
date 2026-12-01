@@ -64,8 +64,8 @@ impl Default for Config {
             model: "gpt-4o".into(),
             base_url: "http://localhost:8080/v1".into(),
             api_key: "not-needed".into(),
-            sampling_points: 7,
-            frames_per_point: 3,
+            sampling_points: 11,
+            frames_per_point: 2,
             frame_max_side: 672,
             frame_time_tags: 2,
             ai_workers: 4,
@@ -292,8 +292,8 @@ mod tests {
         assert_eq!(c.model, "gpt-4o");
         assert_eq!(c.base_url, "http://localhost:8080/v1");
         assert_eq!(c.api_key, "not-needed");
-        assert_eq!(c.sampling_points, 7);
-        assert_eq!(c.frames_per_point, 3);
+        assert_eq!(c.sampling_points, 11);
+        assert_eq!(c.frames_per_point, 2);
         assert_eq!(c.frame_max_side, 672);
         assert_eq!(c.frame_time_tags, 2);
         assert_eq!(c.ai_workers, 4);

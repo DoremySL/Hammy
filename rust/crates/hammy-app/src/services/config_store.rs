@@ -27,8 +27,8 @@ fn _default_config() -> Value {
             "enforce_json_mode": true,
         },
         "video": {
-            "sampling_points": 7,
-            "frames_per_point": 3,
+            "sampling_points": 11,
+            "frames_per_point": 2,
             "frame_max_side": 672,
             "frame_time_tags": 2,
         },

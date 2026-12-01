@@ -29,7 +29,7 @@ from PIL import Image
 REPO = Path(__file__).resolve().parent.parent
 # rust/ 可能在仓库内或临时工作目录，引擎源用环境变量优先
 PY_SRC = Path(os.environ.get("HAMMY_PY_SRC") or REPO.parent)
-VIDEOS = REPO.parent.parent / "测试视频"
+VIDEOS = Path(os.environ.get("HAMMY_TEST_VIDEOS") or REPO.parent.parent / "测试视频")
 OUT = REPO / "crates" / "hammy-engine" / "tests" / "fixtures" / "golden"
 
 sys.path.insert(0, str(PY_SRC))

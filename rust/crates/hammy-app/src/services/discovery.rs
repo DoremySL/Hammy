@@ -1072,10 +1072,9 @@ fn _is_stream_video(path: &str) -> bool {
     CONVERT_EXTS.contains(&_ext_lower(path).as_str()) && _sniff_weak_container(path)
 }
 
-/// 可处理视频 = 全部发现视频去掉弱索引封装（去重/相似检测与管线共用口径）。
-/// Python `processable_videos` 对位。
+/// 可处理视频 = 全部发现视频（弱索引封装已可直接处理）。Python `processable_videos` 对位。
 pub fn processable_videos() -> Vec<String> {
-    collect_all().into_iter().filter(|v| !_is_stream_video(v)).collect()
+    collect_all()
 }
 
 /// Python 对位 `scan_all`：全量扫描（根 + 零散 + 失败目录），返回
@@ -1147,8 +1146,9 @@ pub fn scan_all() -> Value {
             failed.push(make_entry(&vp, info, "failed", None));
             failed_norm.insert(norm);
         } else if _is_stream_video(&vp) {
-            // 0.3.2：弱索引封装单列 stream（scan_fixable 的「转存」候选）
+            // 弱索引封装可直接处理：同时列入待处理与格式修复桶
             stream.push(make_entry(&vp, info, "stream", None));
+            pending.push(make_entry(&vp, info, "pending", None));
         } else {
             pending.push(make_entry(&vp, info, "pending", None));
         }

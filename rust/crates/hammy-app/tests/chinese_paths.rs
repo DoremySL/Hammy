@@ -405,7 +405,7 @@ fn stable_id_unicode_consistency() {
 fn runner_engine_config_video_defaults_030() {
     // 0.3.2 默认采样 7/3/672（配置缺省路径）
     let cfg = hammy_app::runner::build_engine_config(&json!({}), None).unwrap();
-    assert_eq!(cfg.sampling_points, 7);
-    assert_eq!(cfg.frames_per_point, 3);
+    assert_eq!(cfg.sampling_points, 11);
+    assert_eq!(cfg.frames_per_point, 2);
     assert_eq!(cfg.frame_max_side, 672);
 }

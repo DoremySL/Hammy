@@ -25,7 +25,7 @@ const _PROBE_TIMEOUT_SEC: f64 = 30.0;
 const _VALIDATE_TIMEOUT_SEC: f64 = 30.0;
 const _REMUX_TIMEOUT_SEC: f64 = 3600.0;
 
-const _FMT_EXT_MAP: [(&str, &str); 7] = [
+const _FMT_EXT_MAP: [(&str, &str); 8] = [
     ("avi", ".avi"),
     ("asf", ".wmv"),
     ("flv", ".flv"),
@@ -33,6 +33,7 @@ const _FMT_EXT_MAP: [(&str, &str); 7] = [
     ("mpeg", ".mpg"),
     ("vob", ".vob"),
     ("mpegvideo", ".mpg"),
+    ("rm", ".rm"),
 ];
 const _MOV_FAMILY: &str = "mov,mp4,m4a,3gp,3g2,mj2";
 const _MATROSKA_FAMILY: &str = "matroska,webm";

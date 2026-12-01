@@ -139,7 +139,7 @@ fn test_load_config_fills_missing_and_keeps_user_values() {
     // 缺失段/键补全
     assert_eq!(cfg["ai"]["base_url"], json!("http://localhost:8080/v1"));
     assert_eq!(cfg["ai"]["max_tokens"], json!(3000));
-    assert_eq!(cfg["video"]["sampling_points"], json!(7));
+    assert_eq!(cfg["video"]["sampling_points"], json!(11));
     assert_eq!(cfg["active_prompt_id"], json!("default"));
     assert_eq!(cfg["nfo_auto_export"], json!(false));
     // experimental 段保持空对象（0.3.1 起模块配置不再合成进此段）
@@ -216,7 +216,7 @@ fn test_save_config_deep_merge_keeps_other_keys() {
     // 未提及的键不丢
     assert_eq!(cfg["ai"]["model"], json!("model"));
     assert_eq!(cfg["ai"]["base_url"], json!("http://localhost:8080/v1"));
-    assert_eq!(cfg["video"]["sampling_points"], json!(7));
+    assert_eq!(cfg["video"]["sampling_points"], json!(11));
 
     // 顶层标量键
     config_store::save_config(&json!({"theme": "dark"})).unwrap();

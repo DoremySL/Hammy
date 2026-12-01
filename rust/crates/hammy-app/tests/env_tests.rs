@@ -409,12 +409,12 @@ fn check_all_startup_deps_same_structure_as_check_dependencies() {
 
 /// Python 真值：batch_rename.env 的 VIDEO_EXTS_CERTAIN | VIDEO_EXTS_AMBIGUOUS
 /// 经 `";".join(f"*{ext}" for ext in sorted(...))`（gui_app/env.py 第 43-46 行
-/// 同源派生），由一次性脚本 `target/tmp_video_exts_truth.py` 导出（16 项）。
-const PY_SORTED_EXTS: [&str; 16] = [
+/// 同源派生），由一次性脚本 `target/tmp_video_exts_truth.py` 导出（18 项）。
+const PY_SORTED_EXTS: [&str; 18] = [
     ".3g2", ".3gp", ".avi", ".flv", ".m2ts", ".m4v", ".mkv", ".mov", ".mp4", ".mpeg", ".mpg",
-    ".mts", ".ts", ".vob", ".webm", ".wmv",
+    ".mts", ".rm", ".rmvb", ".ts", ".vob", ".webm", ".wmv",
 ];
-const PY_GLOB: &str = "*.3g2;*.3gp;*.avi;*.flv;*.m2ts;*.m4v;*.mkv;*.mov;*.mp4;*.mpeg;*.mpg;*.mts;*.ts;*.vob;*.webm;*.wmv";
+const PY_GLOB: &str = "*.3g2;*.3gp;*.avi;*.flv;*.m2ts;*.m4v;*.mkv;*.mov;*.mp4;*.mpeg;*.mpg;*.mts;*.rm;*.rmvb;*.ts;*.vob;*.webm;*.wmv";
 
 #[test]
 fn video_filter_glob_matches_python_truth() {

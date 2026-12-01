@@ -1,4 +1,4 @@
-"""scan_all 弱索引封装分桶：ts/mts/m2ts/mpg/mpeg/vob/flv 单列 stream，不进 pending。"""
+"""scan_all 弱索引封装分桶：ts/mts/m2ts/mpg/mpeg/vob/flv 同时进 pending 与 stream。"""
 import sys
 import tempfile
 from pathlib import Path
@@ -44,8 +44,9 @@ class TestScanStreamBucket(unittest.TestCase):
             self.assertEqual(sorted(e["name"] for e in r["stream"]),
                              ["b.ts", "c.mts", "d.mpg", "e.vob", "f.flv"])
             self.assertEqual([e["status"] for e in r["stream"]], ["stream"] * 5)
+            # 弱索引封装可直接处理：同时进入待处理
             self.assertEqual(sorted(e["name"] for e in r["pending"]),
-                             ["a.mp4", "g.mpg"])
+                             ["a.mp4", "b.ts", "c.mts", "d.mpg", "e.vob", "f.flv", "g.mpg"])
             self.assertEqual(r["processed"], [])
             self.assertEqual(r["failed"], [])
 
@@ -74,8 +75,8 @@ class TestScanStreamBucket(unittest.TestCase):
             self.assertTrue(discovery._is_stream_video(str(flv)))
             self.assertFalse(discovery._is_stream_video(str(Path(root, "a.txt"))))
 
-    def test_processable_videos_excludes_stream(self):
-        # 去重/相似等处理型扫描不收弱索引封装
+    def test_processable_videos_includes_weak(self):
+        # 去重/相似等处理型扫描纳入弱索引封装（已可直接处理）
         with tempfile.TemporaryDirectory() as root:
             Path(root, "a.mp4").write_bytes(b"junk")
             Path(root, "b.ts").write_bytes(_mpegts())
@@ -84,7 +85,7 @@ class TestScanStreamBucket(unittest.TestCase):
             with mock.patch.object(discovery, "load_manifest",
                                    lambda: {"roots": [root], "adhoc_files": []}):
                 names = [Path(v).name for v in discovery.processable_videos()]
-        self.assertEqual(names, ["a.mp4"])
+        self.assertEqual(names, ["a.mp4", "b.ts", "c.mpg", "d.flv"])
 
 
 if __name__ == "__main__":

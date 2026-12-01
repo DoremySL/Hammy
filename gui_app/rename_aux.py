@@ -17,7 +17,8 @@ def format_transcribe_block(text: str, lang: str = "", max_chars: int = 2000) ->
     if len(text) > max_chars:
         text = text[:max_chars] + "…（已截断）"
     parts = ["【语音辅助参考】",
-             "以下为自动语音转写结果，可能混入ASR模型幻觉，尤其是人名部分仅供参考。请结合视频画面自行判断："]
+             "以下结果可能混入ASR模型幻觉，仅供参考，请结合视频画面与其他辅助信息判断，"
+             "人名部分未获得其他信息佐证不要用于输出："]
     if lang:
         parts.append(f"- 语言: {lang}")
     parts.append(f"- 转写文本: {text}")

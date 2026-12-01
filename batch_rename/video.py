@@ -3,6 +3,7 @@ import base64
 import hashlib
 import json
 import os
+import re
 import subprocess
 import tempfile
 import threading
@@ -23,10 +24,13 @@ from .types import Frame
 # ── 抽帧策略常量 ──
 _NUDGE_SEC = 0.05              # 逐帧 seek 越过关键帧边界的偏移
 _STAGGER_TARGET_MAX = 12       # 错位探针每点位目标数上限（含点位本身）
-# 按输出顺序重编 pts，避免相邻段 dts 撞同一刻度
+# 按输出顺序重编 pts，避免相邻段 dts 撞同一刻度（低概率竞态）
 _CONCAT_PTS_FIX = ",setpts=N/FRAME_RATE/TB"
-# 弱索引容器：须先经格式修复转封装，抽取层直接拒绝
-_UNSUPPORTED_SEEK_EXTS = (".ts", ".mts", ".m2ts", ".mpg", ".mpeg", ".vob", ".flv")
+# showinfo 输出的 pts（concat 段序恢复/慢速关键帧发现；只看相对值，勿与采样时间比对）
+_SHOWINFO_PTS_RE = re.compile(rb"Parsed_showinfo_\d+[^\r\n]*?pts_time:([-0-9.]+)")
+# 弱索引容器 + RealMedia：探针/seek 不可靠，抽取走 select 单遍慢速路径
+_SLOW_EXTS = (".ts", ".mts", ".m2ts", ".mpg", ".mpeg", ".vob", ".flv", ".rm", ".rmvb")
+_RV_EXTS = (".rm", ".rmvb")    # rv 解码器不支持 skip_frame nokey
 
 # ── 探针缓存 ──
 _PROBE_CACHE_SCHEMA = 2          # 缓存结构/算法版本
@@ -37,6 +41,7 @@ _PROBE_META_TIMEOUT_SEC = 15.0    # ffprobe 元数据 JSON 探测
 _PROBE_KEYFRAMES_TIMEOUT_SEC = 60.0  # 关键帧短读探针超时
 _EXTRACT_FRAME_TIMEOUT_SEC = 30.0    # ffmpeg 单帧抽取
 _EXTRACT_CONCAT_TIMEOUT_SEC = 120.0  # ffmpeg concat 多段一次出全部帧
+_EXTRACT_SLOW_TIMEOUT_SEC = 300.0    # select 单遍整片解码超时
 
 # ── 点位分区半径（秒）──
 _PROBE_WINDOW_HALF_MIN = 5.0    # 基础半径
@@ -434,11 +439,12 @@ def _split_jpegs(data: bytes) -> List[bytes]:
 
 
 def _pair_samples(video_path: str, samples: List[Tuple[float, int]],
-                 jpegs: List[bytes]) -> Optional[List[Frame]]:
+                 jpegs: List[bytes], stderr: bytes = b"") -> Optional[List[Frame]]:
     """样本与 JPEG 按序配对成 Frame；数量不齐返回 None（调用方拆分重试）。"""
     if len(jpegs) != len(samples):
+        tail = " | ".join(stderr.decode("utf-8", "ignore").splitlines()[-3:])
         logger.debug(f"concat 抽帧配帧不齐 ({Path(video_path).name}): "
-                     f"jpegs={len(jpegs)} targets={len(samples)}")
+                     f"jpegs={len(jpegs)} targets={len(samples)} stderr={tail}")
         return None
     return [Frame(t, base64.b64encode(j).decode(), pi)
             for (t, pi), j in zip(samples, jpegs)]
@@ -467,7 +473,7 @@ def _extract_frames_concat(video_path: str, samples: List[Tuple[float, int]], co
                            stop_event: threading.Event, frame_rate: float,
                            frame_vf: Optional[str] = None,
                            start_time: float = 0.0) -> Optional[List[Frame]]:
-    """单进程多段 concat：每段只覆盖目标关键帧；按序计数配对，不齐返回 None。"""
+    """单进程多段 concat：每段只覆盖目标关键帧；帧序经 showinfo 校验修复，不齐返回 None。"""
     if stop_event.is_set():
         return None
     # inpoint/outpoint 是容器 pts（inpoint +1ms 使 seek 命中目标关键帧）
@@ -481,13 +487,23 @@ def _extract_frames_concat(video_path: str, samples: List[Tuple[float, int]], co
             "-skip_frame", "nokey",
             "-f", "concat", "-safe", "0", "-i", script,
             "-fps_mode", "passthrough",
-            "-vf", (frame_vf or _default_frame_vf(config)) + _CONCAT_PTS_FIX,
+            # showinfo 须在 setpts 前：读取重基前原始 pts 供段序恢复
+            "-vf", (frame_vf or _default_frame_vf(config)) + ",showinfo" + _CONCAT_PTS_FIX,
             "-q:v", "2", "-f", "image2pipe", "-vcodec", "mjpeg", "pipe:1",
         ]
-        rc, stdout, _ = run_subprocess_with_cancel(cmd, _EXTRACT_CONCAT_TIMEOUT_SEC, stop_event)
+        rc, stdout, stderr = run_subprocess_with_cancel(cmd, _EXTRACT_CONCAT_TIMEOUT_SEC, stop_event)
         if rc != 0 or not stdout:
             return None
-        return _pair_samples(video_path, samples, _split_jpegs(stdout))
+        jpegs = _split_jpegs(stdout)
+        # 开放 GOP HEVC 段边界可能错序：按重基 pts 升序还原段序
+        pts = [float(x) for x in _SHOWINFO_PTS_RE.findall(stderr or b"")]
+        if len(jpegs) != len(samples) or len(pts) != len(jpegs) or len(set(pts)) != len(pts):
+            tail = " | ".join(stderr.decode("utf-8", "ignore").splitlines()[-3:])
+            logger.debug(f"concat 帧序校验失败 ({Path(video_path).name}): "
+                         f"jpegs={len(jpegs)} targets={len(samples)} pts={len(pts)} stderr={tail}")
+            return None
+        order = sorted(range(len(jpegs)), key=lambda i: pts[i])
+        return _pair_samples(video_path, samples, [jpegs[i] for i in order], stderr or b"")
     finally:
         try:
             os.unlink(script)
@@ -570,6 +586,111 @@ def select_point_samples(duration: float, key_ts: List[float],
     return out
 
 
+# ── 慢速路径（弱索引容器 + RealMedia）──
+
+
+def _is_slow_container(video_path: str) -> bool:
+    return Path(video_path).suffix.lower() in _SLOW_EXTS
+
+
+def _key_ts_nokey_decode(video_path: str, stop_event: threading.Event) -> Optional[List[float]]:
+    """nokey 解码读 I 帧内容时间（showinfo pts 为解码输出基，帧丢弃至空设备）。"""
+    cmd = [
+        ffmpeg_tools.ffmpeg, "-v", "info", "-skip_frame", "nokey",
+        "-i", to_long_path(video_path), "-vf", "showinfo",
+        "-f", "rawvideo", "-vcodec", "rawvideo", os.devnull,
+    ]
+    rc, _, stderr = run_subprocess_with_cancel(cmd, _PROBE_KEYFRAMES_TIMEOUT_SEC, stop_event)
+    if rc != 0 or stderr is None:
+        return None
+    found = {float(v) for v in _SHOWINFO_PTS_RE.findall(stderr or b"")}
+    return sorted(found) if found else None
+
+
+def _key_ts_packet_scan(video_path: str, stop_event: threading.Event) -> Optional[List[float]]:
+    """rm/rmvb 包扫描关键帧（容器 pts，毫秒网格精确）。"""
+    cmd = [ffmpeg_tools.ffprobe, "-v", "quiet", "-select_streams", "v:0",
+           "-show_entries", "packet=pts_time,flags", "-of", "csv=p=0",
+           to_long_path(video_path)]
+    rc, stdout, _ = run_subprocess_with_cancel(cmd, _PROBE_KEYFRAMES_TIMEOUT_SEC, stop_event)
+    if rc != 0 or not stdout:
+        return None
+    found = {v for raw in stdout.splitlines()
+             if (v := _kf_from_csv_line(raw)) is not None}
+    return sorted(found) if found else None
+
+
+def _key_ts_slow(video_path: str, stop_event: threading.Event,
+                 start_time: float) -> Optional[List[float]]:
+    """慢速路径关键帧（内容时间）：nokey 解码为主，rv 系（nokey 失效）回退包扫描。"""
+    if Path(video_path).suffix.lower() in _RV_EXTS:
+        ts = _key_ts_packet_scan(video_path, stop_event)
+        if ts is None:
+            return None
+        return sorted(t - start_time for t in ts)
+    return _key_ts_nokey_decode(video_path, stop_event)
+
+
+def _extract_frames_select(video_path: str, samples: List[Tuple[float, int]],
+                           config: Config, stop_event: threading.Event,
+                           frame_rate: float,
+                           frame_vf: Optional[str] = None) -> Optional[List[Frame]]:
+    """select 单遍全解码抽帧；窗口按内容时间（select 的 t 为解码输出基）。"""
+    if stop_event.is_set():
+        return None
+    tau = _frame_tau(frame_rate)
+    wins = [(t - 0.001, t + 0.5 * tau) for t, _ in samples]
+    expr = "+".join(f"gte(t\\,{lo:.6f})*lt(t\\,{hi:.6f})" for lo, hi in wins)
+    cmd = [
+        ffmpeg_tools.ffmpeg, "-y",
+        "-i", to_long_path(video_path),
+        "-vf", f"select='{expr}'," + (frame_vf or _default_frame_vf(config)),
+        "-fps_mode", "passthrough", "-q:v", "2",
+        "-f", "image2pipe", "-vcodec", "mjpeg", "pipe:1",
+    ]
+    rc, stdout, stderr = run_subprocess_with_cancel(cmd, _EXTRACT_SLOW_TIMEOUT_SEC, stop_event)
+    if rc != 0 or not stdout:
+        tail = " | ".join(stderr.decode("utf-8", "ignore").splitlines()[-3:]) if stderr else ""
+        logger.debug(f"select 抽帧失败 ({Path(video_path).name}): rc={rc} stderr={tail}")
+        return None
+    return _pair_samples(video_path, samples, _split_jpegs(stdout), stderr or b"")
+
+
+def _probe_and_extract_slow(video_path: str, config: Config, stop_event: threading.Event,
+                            frame_vf: Optional[str], per_point: int) -> Tuple[Dict[str, Any], List[Frame]]:
+    """弱索引容器/RealMedia：慢速关键帧发现 + select 单遍抽取。"""
+    cached = _cache_lookup(video_path, config, "direct")
+    if cached is not None:
+        meta, key_ts = cached
+    else:
+        meta = _probe_meta(video_path, stop_event)
+        if stop_event.is_set() or not meta:
+            return meta, []
+        duration = meta.get("duration") or (meta.get("video") or {}).get("duration") or 0.0
+        start_time = meta.get("start_time", 0.0)
+        key_ts = None
+        if duration > 0:
+            key_ts = _key_ts_slow(video_path, stop_event, start_time)
+            if stop_event.is_set():
+                return meta, []
+        if key_ts is not None and meta:
+            _cache_store(video_path, config, "direct", meta, key_ts)
+        key_ts = key_ts or []
+    duration = meta.get("duration") or (meta.get("video") or {}).get("duration") or 0.0
+    if duration <= 0:
+        samples = [(0.0, 0)]
+    else:
+        samples = select_point_samples(duration, key_ts,
+                                       config.sampling_points, per_point)
+    frame_rate = (meta.get("video") or {}).get("frame_rate") or 0.0
+    logger.info(f"[slow] {Path(video_path).name}: 关键帧×{len(key_ts)}，select ×{len(samples)}")
+    frames = _extract_frames_select(video_path, samples, config, stop_event,
+                                    frame_rate, frame_vf=frame_vf) or []
+    if not stop_event.is_set() and frames:
+        frames = preprocess_frames(frames)
+    return meta, frames
+
+
 def _point_key_ts(video_path: str, config: Config, stop_event: threading.Event,
                   duration: float, start_time: float) -> Optional[List[float]]:
     """点位短读关键帧（内容时间）；探针失败返回 None。"""
@@ -627,9 +748,8 @@ def probe_and_extract_point_keyframes(video_path: str, config: Config,
     """Tagger 点位短读：每点位读落点关键帧，作为该点位样本。"""
     if stop_event.is_set() or not ffmpeg_tools.ffprobe or not ffmpeg_tools.ffmpeg:
         return {}, []
-    if Path(video_path).suffix.lower() in _UNSUPPORTED_SEEK_EXTS:
-        logger.warning(f"弱索引容器未转换，跳过抽帧: {video_path}")
-        return _probe_meta(video_path, stop_event), []
+    if _is_slow_container(video_path):
+        return _probe_and_extract_slow(video_path, config, stop_event, frame_vf, 1)
     cached = _cache_lookup(video_path, config, "point")
     if cached is not None:
         meta, key_ts = cached
@@ -672,7 +792,7 @@ def probe_and_extract_keyframes(video_path: str, config: Config, stop_event: thr
         logger.error("ffmpeg/ffprobe 不可用（依赖未加载或未安装），无法处理视频。"
                      "请先调用 ensure_dependencies() 或安装 ffmpeg。")
         return {}, []
-    if Path(video_path).suffix.lower() in _UNSUPPORTED_SEEK_EXTS:
-        logger.warning(f"弱索引容器未转换，跳过抽帧: {video_path}")
-        return _probe_meta(video_path, stop_event), []
+    if _is_slow_container(video_path):
+        return _probe_and_extract_slow(video_path, config, stop_event, frame_vf,
+                                       config.frames_per_point)
     return _probe_and_extract_direct(video_path, config, stop_event, frame_vf)

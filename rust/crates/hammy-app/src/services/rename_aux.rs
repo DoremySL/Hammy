@@ -28,7 +28,9 @@ pub fn format_transcribe_block(text: &str, lang: &str, max_chars: usize) -> Stri
     }
     let mut parts = vec![
         "【语音辅助参考】".to_string(),
-        "以下为自动语音转写结果，可能混入ASR模型幻觉，尤其是人名部分仅供参考。请结合视频画面自行判断：".to_string(),
+        "以下结果可能混入ASR模型幻觉，仅供参考，请结合视频画面与其他辅助信息判断，"
+            .to_string(),
+        "人名部分未获得其他信息佐证不要用于输出：".to_string(),
     ];
     if !lang.is_empty() {
         parts.push(format!("- 语言: {lang}"));

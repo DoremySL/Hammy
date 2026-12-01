@@ -1,4 +1,4 @@
-"""抽帧路由：恒走错位短读 direct；弱封装/依赖缺失/bisect 回退。"""
+"""抽帧路由：mp4 走错位短读 direct；弱容器/RealMedia 走慢速路径；依赖缺失/bisect 回退。"""
 import sys
 import threading
 from pathlib import Path
@@ -88,16 +88,27 @@ class TestExtractRouting(unittest.TestCase):
         self.assertNotIn("select", h.calls)
         self.assertEqual(h.calls["extract"], ([0.0], 24.0, 0.0))
 
-    def test_unsupported_ext_skips(self):
-        with mock.patch.object(video_mod, "_probe_meta", lambda p, s: {"duration": 1.0}), \
+    def test_slow_ext_routes_to_slow(self):
+        with mock.patch.object(video_mod, "_probe_and_extract_slow",
+                               return_value=({"duration": 1.0}, [])) as slow, \
              mock.patch.object(video_mod, "_probe_and_extract_direct",
-                               side_effect=AssertionError("不应进入抽取")), \
+                               side_effect=AssertionError("不应进入 direct")), \
              mock.patch.object(video_mod.ffmpeg_tools, "ffprobe", "ffprobe-mock"), \
              mock.patch.object(video_mod.ffmpeg_tools, "ffmpeg", "ffmpeg-mock"):
             meta, frames = video_mod.probe_and_extract_keyframes(
                 "x.mpg", _make_cfg(), threading.Event())
         self.assertEqual(meta, {"duration": 1.0})
         self.assertEqual(frames, [])
+        self.assertEqual(slow.call_args[0][4], 3)  # per_point = frames_per_point
+
+    def test_point_slow_ext_routes(self):
+        with mock.patch.object(video_mod, "_probe_and_extract_slow",
+                               return_value=({}, [])) as slow, \
+             mock.patch.object(video_mod.ffmpeg_tools, "ffprobe", "ffprobe-mock"), \
+             mock.patch.object(video_mod.ffmpeg_tools, "ffmpeg", "ffmpeg-mock"):
+            video_mod.probe_and_extract_point_keyframes("x.rm", _make_cfg(),
+                                                        threading.Event())
+        self.assertEqual(slow.call_args[0][4], 1)  # 点位路径每点 1 帧
 
     def test_missing_tools(self):
         with mock.patch.object(video_mod.ffmpeg_tools, "ffprobe", None), \

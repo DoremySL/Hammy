@@ -470,17 +470,17 @@ def _sniff_weak_container(path: str) -> bool:
 
 
 def _is_stream_video(path: str) -> bool:
-    """弱索引封装：不进处理管线，先走格式修复转封装。"""
+    """弱索引封装：同时列入待处理与格式修复桶。"""
     return Path(path).suffix.lower() in CONVERT_EXTS and _sniff_weak_container(path)
 
 
 def processable_videos() -> List[str]:
-    """可处理视频：collect_all 去除弱索引封装（走格式修复，不进任何处理型扫描）。"""
-    return [v for v in collect_all() if not _is_stream_video(v)]
+    """可处理视频：全部发现结果（弱索引封装已可直接处理）。"""
+    return list(collect_all())
 
 
 def scan_all() -> Dict[str, Any]:
-    """全量扫描：合并根 + 零散 + 失败目录；弱索引封装单列 stream 桶。"""
+    """全量扫描：合并根 + 零散 + 失败目录；弱索引封装同时进 pending 与 stream 桶。"""
     done_paths, failed_paths, history_by_path = _build_history_path_index()
 
     pending: List[Dict[str, Any]] = []
@@ -521,7 +521,9 @@ def scan_all() -> Dict[str, Any]:
             failed.append(entry)
             failed_norm.add(norm)
         elif _is_stream_video(vp):
+            # 弱索引封装可直接处理：同时列入待处理与格式修复桶
             stream.append(make_entry(vp, info, "stream"))
+            pending.append(make_entry(vp, info, "pending"))
         else:
             pending.append(make_entry(vp, info, "pending"))
 

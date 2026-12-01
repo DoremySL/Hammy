@@ -6,7 +6,7 @@ pub const LONG_PATH_PREFIX: &str = "\\\\?\\";
 /// 视频扩展名分级（CERTAIN 直接收集，AMBIGUOUS 需魔数嗅探）；小写带点，调用方归一大小写。
 pub const VIDEO_EXTS_CERTAIN: &[&str] = &[
     ".mp4", ".mov", ".avi", ".mkv", ".m4v", ".wmv", ".flv", ".webm", ".mts", ".m2ts", ".mpg",
-    ".mpeg", ".vob", ".3gp", ".3g2",
+    ".mpeg", ".vob", ".3gp", ".3g2", ".rm", ".rmvb",
 ];
 pub const VIDEO_EXTS_AMBIGUOUS: &[&str] = &[".ts"];
 

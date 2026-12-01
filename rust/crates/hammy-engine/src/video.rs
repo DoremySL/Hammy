@@ -21,12 +21,13 @@ use crate::utils::{path_stat, safe_float, safe_float_opt, safe_int, safe_int_opt
 // ── 抽帧策略常量 ──
 const _NUDGE_SEC: f64 = 0.05; // 逐帧 seek 越过关键帧边界的偏移
 const _STAGGER_TARGET_MAX: i64 = 12; // 错位探针每点位目标数上限（含点位本身）
-// 按输出顺序重编 pts，避免相邻段 dts 撞同一刻度
+// 按输出顺序重编 pts，避免相邻段 dts 撞同一刻度（低概率竞态）
 const _CONCAT_PTS_FIX: &str = ",setpts=N/FRAME_RATE/TB";
-// 弱索引容器：须先经格式修复转封装，抽取层直接拒绝
-const _UNSUPPORTED_SEEK_EXTS: [&str; 7] = [
-    ".ts", ".mts", ".m2ts", ".mpg", ".mpeg", ".vob", ".flv",
+// 弱索引容器 + RealMedia：探针/seek 不可靠，抽取走 select 单遍慢速路径
+const _SLOW_EXTS: [&str; 9] = [
+    ".ts", ".mts", ".m2ts", ".mpg", ".mpeg", ".vob", ".flv", ".rm", ".rmvb",
 ];
+const _RV_EXTS: [&str; 2] = [".rm", ".rmvb"]; // rv 解码器不支持 skip_frame nokey
 const _PROBE_WINDOW_HALF_MIN: f64 = 5.0; // 点位分区半径下限（秒）
 const _PROBE_WINDOW_HALF_MAX: f64 = 60.0; // 点位分区半径上限
 const _KF_MIN_GAP_SEC: f64 = 1.0; // 关键帧最小间隔（去密）
@@ -40,6 +41,7 @@ const _PROBE_META_TIMEOUT_SEC: f64 = 15.0;
 pub const _PROBE_KEYFRAMES_TIMEOUT_SEC: f64 = 60.0;
 pub const _EXTRACT_FRAME_TIMEOUT_SEC: f64 = 30.0;
 const _EXTRACT_CONCAT_TIMEOUT_SEC: f64 = 120.0;
+const _EXTRACT_SLOW_TIMEOUT_SEC: f64 = 300.0; // select 单遍整片解码超时
 
 /// 运行上下文：工具路径 + 子进程 runner 注入点。
 pub struct VideoCtx<'a> {
@@ -692,6 +694,23 @@ fn _frame_tau(frame_rate: f64) -> f64 {
     }
 }
 
+/// showinfo stderr → 每帧重基 pts（仅解析数值行；N/A 行由数量校验拦截）。
+fn _showinfo_pts(stderr: &[u8]) -> Vec<f64> {
+    stderr
+        .split(|b| *b == b'\n')
+        .filter(|l| find_sub(l, 0, b"Parsed_showinfo_").is_some())
+        .filter_map(|l| {
+            let pos = find_sub(l, 0, b"pts_time:")?;
+            let rest = &l[pos + b"pts_time:".len()..];
+            let end = rest
+                .iter()
+                .position(|b| !(b.is_ascii_digit() || *b == b'.' || *b == b'-'))
+                .unwrap_or(rest.len());
+            std::str::from_utf8(&rest[..end]).ok()?.parse().ok()
+        })
+        .collect()
+}
+
 /// 按 SOI/EOI 魔数切分 image2pipe 串联输出的 JPEG。
 fn _split_jpegs(data: &[u8]) -> Vec<Vec<u8>> {
     let mut out = Vec::new();
@@ -723,14 +742,22 @@ fn _pair_samples(
     samples: &[(f64, i64)],
     jpegs: Vec<Vec<u8>>,
     kind: &str,
+    stderr: Option<&[u8]>,
 ) -> Option<Vec<Frame>> {
     if jpegs.len() != samples.len() {
         let name = Path::new(video_path)
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_default();
+        let tail = stderr
+            .map(|e| {
+                let text = String::from_utf8_lossy(e);
+                let lines: Vec<&str> = text.lines().rev().take(3).collect();
+                lines.iter().rev().copied().collect::<Vec<_>>().join(" | ")
+            })
+            .unwrap_or_default();
         debug!(
-            "{kind} 抽帧配帧不齐 ({name}): jpegs={} targets={}",
+            "{kind} 抽帧配帧不齐 ({name}): jpegs={} targets={} stderr={tail}",
             jpegs.len(),
             samples.len()
         );
@@ -811,9 +838,11 @@ fn _extract_frames_concat(
         "-fps_mode".into(),
         "passthrough".into(),
         "-vf".into(),
+        // showinfo 须在 setpts 前：读取重基前原始 pts 供段序恢复
         format!(
-            "{}{_CONCAT_PTS_FIX}",
-            frame_vf.map(str::to_string).unwrap_or_else(|| _default_frame_vf(config))
+            "{},showinfo{}",
+            frame_vf.map(str::to_string).unwrap_or_else(|| _default_frame_vf(config)),
+            _CONCAT_PTS_FIX
         ),
         "-q:v".into(),
         "2".into(),
@@ -823,18 +852,40 @@ fn _extract_frames_concat(
         "mjpeg".into(),
         "pipe:1".into(),
     ];
-    let (code, stdout, _) = ctx.runner.run(&cmd, _EXTRACT_CONCAT_TIMEOUT_SEC, stop)?;
+    let (code, stdout, stderr) = ctx.runner.run(&cmd, _EXTRACT_CONCAT_TIMEOUT_SEC, stop)?;
     if code != Some(0) {
         return Ok(None);
     }
     let Some(stdout) = stdout.filter(|s| !s.is_empty()) else {
         return Ok(None);
     };
+    let jpegs = _split_jpegs(&stdout);
+    // 开放 GOP HEVC 段边界可能错序：按重基 pts 升序还原段序；缺失/数量/重复 → None 回退
+    let pts = _showinfo_pts(stderr.as_deref().unwrap_or(&[]));
+    let mut chk = pts.clone();
+    chk.sort_by(|a, b| a.total_cmp(b));
+    let dup = chk.windows(2).any(|w| w[0] == w[1]);
+    if jpegs.len() != samples.len() || pts.len() != jpegs.len() || dup {
+        warn!(
+            "concat 帧序校验失败 ({}): jpegs={} pts={}",
+            Path::new(video_path)
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default(),
+            jpegs.len(),
+            pts.len()
+        );
+        return Ok(None);
+    }
+    let mut order: Vec<usize> = (0..jpegs.len()).collect();
+    order.sort_by(|a, b| pts[*a].total_cmp(&pts[*b]));
+    let ordered: Vec<Vec<u8>> = order.iter().map(|&i| jpegs[i].clone()).collect();
     Ok(_pair_samples(
         video_path,
         samples,
-        _split_jpegs(&stdout),
+        ordered,
         "concat",
+        stderr.as_deref(),
     ))
 }
 
@@ -993,11 +1044,231 @@ fn _meta_duration(meta: &VideoMeta) -> f64 {
 }
 
 /// 弱索引容器后缀判定。
+// ── 慢速路径（弱索引容器 + RealMedia）──
+
+fn _ext_of(path: &str) -> Option<String> {
+    Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| format!(".{}", e.to_lowercase()))
+}
+
+fn _is_slow_container(path: &str) -> bool {
+    _ext_of(path).is_some_and(|ext| _SLOW_EXTS.contains(&ext.as_str()))
+}
+
+/// nokey 解码读 I 帧内容时间（showinfo pts 为解码输出基；帧丢弃至空设备）。
+fn _key_ts_nokey_decode(
+    video_path: &str,
+    stop: &dyn CancelFlag,
+    ctx: &VideoCtx,
+) -> Result<Option<Vec<f64>>, String> {
+    let devnull = if cfg!(windows) { "nul" } else { "/dev/null" };
+    let cmd = vec![
+        ctx.tools.ffmpeg.clone(),
+        "-v".into(),
+        "info".into(),
+        "-skip_frame".into(),
+        "nokey".into(),
+        "-i".into(),
+        video_path.to_string(),
+        "-vf".into(),
+        "showinfo".into(),
+        "-f".into(),
+        "rawvideo".into(),
+        "-vcodec".into(),
+        "rawvideo".into(),
+        devnull.to_string(),
+    ];
+    let (code, _, stderr) = ctx.runner.run(&cmd, _PROBE_KEYFRAMES_TIMEOUT_SEC, stop)?;
+    if code != Some(0) {
+        return Ok(None);
+    }
+    let mut ts = _showinfo_pts(stderr.as_deref().unwrap_or(&[]));
+    ts.sort_by(|a, b| a.total_cmp(b));
+    ts.dedup();
+    Ok(if ts.is_empty() { None } else { Some(ts) })
+}
+
+/// rm/rmvb 包扫描关键帧（容器 pts，毫秒网格精确）。
+fn _key_ts_packet_scan(
+    video_path: &str,
+    stop: &dyn CancelFlag,
+    ctx: &VideoCtx,
+) -> Result<Option<Vec<f64>>, String> {
+    let cmd = vec![
+        ctx.tools.ffprobe.clone(),
+        "-v".into(),
+        "quiet".into(),
+        "-select_streams".into(),
+        "v:0".into(),
+        "-show_entries".into(),
+        "packet=pts_time,flags".into(),
+        "-of".into(),
+        "csv=p=0".into(),
+        video_path.to_string(),
+    ];
+    let (code, stdout, _) = ctx.runner.run(&cmd, _PROBE_KEYFRAMES_TIMEOUT_SEC, stop)?;
+    if code != Some(0) {
+        return Ok(None);
+    }
+    let mut ts: Vec<f64> = stdout
+        .unwrap_or_default()
+        .split(|b| *b == b'\n')
+        .filter_map(_kf_from_csv_line)
+        .collect();
+    ts.sort_by(|a, b| a.total_cmp(b));
+    ts.dedup();
+    Ok(if ts.is_empty() { None } else { Some(ts) })
+}
+
+/// 慢速路径关键帧（内容时间）：nokey 解码为主，rv 系（nokey 失效）回退包扫描。
+fn _key_ts_slow(
+    video_path: &str,
+    stop: &dyn CancelFlag,
+    ctx: &VideoCtx,
+    start_time: f64,
+) -> Result<Option<Vec<f64>>, String> {
+    if _ext_of(video_path).is_some_and(|ext| _RV_EXTS.contains(&ext.as_str())) {
+        let ts = _key_ts_packet_scan(video_path, stop, ctx)?;
+        return Ok(ts.map(|list| list.iter().map(|t| t - start_time).collect()));
+    }
+    _key_ts_nokey_decode(video_path, stop, ctx)
+}
+
+/// select 单遍全解码抽帧；窗口按内容时间（select 的 t 为解码输出基）。
+fn _extract_frames_select(
+    video_path: &str,
+    samples: &[(f64, i64)],
+    config: &Config,
+    stop: &dyn CancelFlag,
+    frame_rate: f64,
+    frame_vf: Option<&str>,
+    ctx: &VideoCtx,
+) -> Result<Option<Vec<Frame>>, String> {
+    if stop.is_cancelled() {
+        return Ok(None);
+    }
+    let tau = _frame_tau(frame_rate);
+    let exprs: Vec<String> = samples
+        .iter()
+        .map(|(t, _)| format!("gte(t\\,{:.6})*lt(t\\,{:.6})", t - 0.001, t + 0.5 * tau))
+        .collect();
+    let vf = format!(
+        "select='{}',{}",
+        exprs.join("+"),
+        frame_vf
+            .map(str::to_string)
+            .unwrap_or_else(|| _default_frame_vf(config)),
+    );
+    let cmd = vec![
+        ctx.tools.ffmpeg.clone(),
+        "-y".into(),
+        "-i".into(),
+        video_path.to_string(),
+        "-vf".into(),
+        vf,
+        "-fps_mode".into(),
+        "passthrough".into(),
+        "-q:v".into(),
+        "2".into(),
+        "-f".into(),
+        "image2pipe".into(),
+        "-vcodec".into(),
+        "mjpeg".into(),
+        "pipe:1".into(),
+    ];
+    let (code, stdout, stderr) = ctx.runner.run(&cmd, _EXTRACT_SLOW_TIMEOUT_SEC, stop)?;
+    if code != Some(0) {
+        return Ok(None);
+    }
+    let Some(stdout) = stdout.filter(|s| !s.is_empty()) else {
+        warn!("select 抽帧失败 ({video_path})");
+        return Ok(None);
+    };
+    Ok(_pair_samples(
+        video_path,
+        samples,
+        _split_jpegs(&stdout),
+        "select",
+        stderr.as_deref(),
+    ))
+}
+
+/// 弱索引容器/RealMedia：慢速关键帧发现 + select 单遍抽取。
+fn _probe_and_extract_slow(
+    video_path: &str,
+    config: &Config,
+    stop: &dyn CancelFlag,
+    frame_vf: Option<&str>,
+    ctx: &VideoCtx,
+) -> Result<(VideoMeta, Vec<Frame>), String> {
+    let (meta, key_ts) = match _cache_lookup(video_path, config, "direct") {
+        Some(cached) => cached,
+        None => {
+            let meta = probe_meta(video_path, stop, ctx);
+            if stop.is_cancelled() {
+                return Ok((meta, Vec::new()));
+            }
+            let duration = _meta_duration(&meta);
+            let key_ts = if duration > 0.0 {
+                _key_ts_slow(video_path, stop, ctx, meta.start_time)?
+            } else {
+                None
+            };
+            if stop.is_cancelled() {
+                return Ok((meta, Vec::new()));
+            }
+            if let Some(ts) = &key_ts
+                && meta != VideoMeta::default()
+            {
+                _cache_store(video_path, config, "direct", &meta, ts);
+            }
+            (meta, key_ts.unwrap_or_default())
+        }
+    };
+    let duration = _meta_duration(&meta);
+    let samples = if duration <= 0.0 {
+        vec![(0.0, 0)]
+    } else {
+        select_point_samples(
+            duration,
+            &key_ts,
+            config.sampling_points,
+            config.frames_per_point,
+        )
+    };
+    let frame_rate = meta
+        .video
+        .as_ref()
+        .and_then(|v| v.frame_rate)
+        .unwrap_or(0.0);
+    let name = Path::new(video_path)
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_default();
+    info!("[slow] {name}: 关键帧×{}，select ×{}", key_ts.len(), samples.len());
+    let mut frames = _extract_frames_select(
+        video_path,
+        &samples,
+        config,
+        stop,
+        frame_rate,
+        frame_vf,
+        ctx,
+    )?
+    .unwrap_or_default();
+    if !stop.is_cancelled() {
+        frames = crate::preprocess::preprocess_frames(frames);
+    }
+    Ok((meta, frames))
+}
+
 fn _is_unsupported_ext(path: &str) -> bool {
     Path::new(path)
         .extension()
         .map(|e| format!(".{}", e.to_string_lossy().to_lowercase()))
-        .is_some_and(|ext| _UNSUPPORTED_SEEK_EXTS.contains(&ext.as_str()))
+        .is_some_and(|ext| _SLOW_EXTS.contains(&ext.as_str()))
 }
 
 /// 错位短读探针 → 选点 → 分块 concat 抽取。
@@ -1080,9 +1351,8 @@ pub fn probe_and_extract_point_keyframes(
     if stop.is_cancelled() || ctx.tools.ffprobe.is_empty() || ctx.tools.ffmpeg.is_empty() {
         return Ok((VideoMeta::default(), Vec::new()));
     }
-    if _is_unsupported_ext(video_path) {
-        warn!("弱索引容器未转换，跳过抽帧: {video_path}");
-        return Ok((probe_meta(video_path, stop, ctx), Vec::new()));
+    if _is_slow_container(video_path) {
+        return _probe_and_extract_slow(video_path, config, stop, frame_vf, ctx);
     }
     let (meta, key_ts) = match _cache_lookup(video_path, config, "point") {
         Some(cached) => cached,
@@ -1164,9 +1434,8 @@ pub fn probe_and_extract_keyframes(
         );
         return Ok((VideoMeta::default(), Vec::new()));
     }
-    if _is_unsupported_ext(video_path) {
-        warn!("弱索引容器未转换，跳过抽帧: {video_path}");
-        return Ok((probe_meta(video_path, stop, ctx), Vec::new()));
+    if _is_slow_container(video_path) {
+        return _probe_and_extract_slow(video_path, config, stop, frame_vf, ctx);
     }
     _probe_and_extract_direct(video_path, config, stop, frame_vf, ctx)
 }
@@ -1638,7 +1907,7 @@ mod tests {
                     *cap.lock().unwrap() = Some(std::fs::read_to_string(p).unwrap());
                 }
             }
-            Ok((Some(0), Some(jpeg.clone()), Some(Vec::new())))
+            Ok((Some(0), Some(jpeg.clone()), Some(showinfo_stderr(1))))
         }));
         let cfg = Config::default();
         let frames = _extract_frames_concat(
@@ -1691,7 +1960,7 @@ mod tests {
                     *cap.lock().unwrap() = Some(std::fs::read_to_string(p).unwrap());
                 }
             }
-            Ok((Some(0), Some(jpeg.clone()), Some(Vec::new())))
+            Ok((Some(0), Some(jpeg.clone()), Some(showinfo_stderr(1))))
         }));
         let cfg = Config::default();
         let frames = _extract_frames_concat(
@@ -1746,7 +2015,7 @@ mod tests {
                     *cap.lock().unwrap() = Some(std::fs::read_to_string(p).unwrap());
                 }
             }
-            Ok((Some(0), Some(jpeg.clone()), Some(Vec::new())))
+            Ok((Some(0), Some(jpeg.clone()), Some(showinfo_stderr(1))))
         }));
         let cfg = Config::default();
         let _ = _extract_frames_concat(
@@ -1787,6 +2056,182 @@ mod tests {
         .unwrap();
         assert!(r.is_none());
         assert!(runner.calls.lock().unwrap().is_empty());
+    }
+
+    /// n 条 showinfo 行（pts 递增），供 concat 校验通过的 mock stderr。
+    fn showinfo_stderr(n: usize) -> Vec<u8> {
+        let mut s = String::new();
+        for i in 0..n {
+            s.push_str(&format!(
+                "[Parsed_showinfo_0 @ 0] n: {i} pts: {i} pts_time:{:.4}\n",
+                i as f64 * 0.01
+            ));
+        }
+        s.into_bytes()
+    }
+
+    // ═══ showinfo 段序修复（开放 GOP HEVC 配对错位）═══
+
+    #[test]
+    fn concat_pts_out_of_order_repaired() {
+        // 输出 [J1, J0] + pts [0.9, 0.1] → 按重基 pts 还原 [J0, J1]
+        let tools = empty_tools();
+        let j0 = noise_jpeg_variant(0);
+        let j1 = noise_jpeg_variant(1);
+        let out: Vec<u8> = [j1.clone(), j0.clone()].concat();
+        let stderr = b"[Parsed_showinfo_0 @ 0] n: 0 pts: 0 pts_time:0.9000\n\
+[Parsed_showinfo_0 @ 0] n: 1 pts: 1 pts_time:0.1000\n"
+            .to_vec();
+        let runner =
+            MockRunner::new(Box::new(move |_, _| Ok((Some(0), Some(out.clone()), Some(stderr.clone())))));
+        let cfg = Config::default();
+        let frames = _extract_frames_concat(
+            "Z:\\v.mkv",
+            &[(0.0, 0), (50.0, 1)],
+            &cfg,
+            &crate::similarity::AtomicCancel::new(),
+            30.0,
+            None,
+            0.0,
+            &ctx(&tools, &runner),
+        )
+        .unwrap()
+        .unwrap();
+        let enc = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
+        assert_eq!(frames[0].b64, enc(&j0));
+        assert_eq!(frames[1].b64, enc(&j1));
+    }
+
+    #[test]
+    fn concat_pts_count_mismatch_returns_none() {
+        // 2 帧 1 行 pts → 校验失败 → None（回退 bisect/逐帧）
+        let tools = empty_tools();
+        let out: Vec<u8> = [noise_jpeg_variant(0), noise_jpeg_variant(1)].concat();
+        let stderr = showinfo_stderr(1);
+        let runner =
+            MockRunner::new(Box::new(move |_, _| Ok((Some(0), Some(out.clone()), Some(stderr.clone())))));
+        let cfg = Config::default();
+        let r = _extract_frames_concat(
+            "Z:\\v.mkv",
+            &[(0.0, 0), (50.0, 1)],
+            &cfg,
+            &crate::similarity::AtomicCancel::new(),
+            30.0,
+            None,
+            0.0,
+            &ctx(&tools, &runner),
+        )
+        .unwrap();
+        assert!(r.is_none());
+    }
+
+    // ═══ 慢速路径路由（弱索引容器 + RealMedia）═══
+
+    #[test]
+    fn routing_slow_mpg_uses_select() {
+        let tools = FFmpegTools {
+            ffmpeg: "ffmpeg-mock".into(),
+            ffprobe: "ffprobe-mock".into(),
+        };
+        let meta = meta_json("mpeg", "0.0");
+        let j0 = noise_jpeg_variant(0);
+        let j1 = noise_jpeg_variant(1);
+        let kf_stderr = b"[Parsed_showinfo_0 @ 0] n: 0 pts: 0 pts_time:0.000000\n\
+[Parsed_showinfo_0 @ 0] n: 1 pts: 1 pts_time:50.000000\n"
+            .to_vec();
+        let runner = MockRunner::new(Box::new(move |cmd: &[String], _| {
+            if cmd.iter().any(|c| c == "-print_format") {
+                return Ok((Some(0), Some(serde_json::to_vec(&meta).unwrap()), Some(Vec::new())));
+            }
+            if cmd.iter().any(|c| c == "-read_intervals") {
+                return Ok((Some(0), Some(Vec::new()), Some(Vec::new())));
+            }
+            if cmd.iter().any(|c| c == "rawvideo") {
+                // nokey 解码发现关键帧（showinfo pts 为内容时间）
+                return Ok((Some(0), Some(Vec::new()), Some(kf_stderr.clone())));
+            }
+            if cmd.iter().any(|c| c.contains("select='")) {
+                let out: Vec<u8> = [j0.clone(), j1.clone()].concat();
+                return Ok((Some(0), Some(out), Some(Vec::new())));
+            }
+            Ok((Some(0), Some(Vec::new()), Some(Vec::new())))
+        }));
+        let (info, frames) = probe_and_extract_keyframes(
+            "Z:\\v.mpg",
+            &routing_cfg(3, 1),
+            &crate::similarity::AtomicCancel::new(),
+            None,
+            &ctx(&tools, &runner),
+        )
+        .unwrap();
+        assert_eq!(info.duration, 100.0);
+        assert_eq!(frames.len(), 2);
+        let calls = runner.calls.lock().unwrap();
+        // nokey 解码丢帧至空设备
+        assert!(
+            calls
+                .iter()
+                .any(|(c, _)| c.iter().any(|x| x == "rawvideo") && c.iter().any(|x| x == "nul"))
+        );
+        // select 单遍抽取，且不走 concat / 不 skip_frame
+        assert!(calls.iter().any(|(c, _)| c.iter().any(|x| x.contains("select='"))));
+        assert!(!calls.iter().any(|(c, _)| c.iter().any(|x| x == "concat")));
+        assert!(
+            !calls
+                .iter()
+                .any(|(c, _)| c.iter().any(|x| x.contains("select='"))
+                    && c.iter().any(|x| x == "nokey"))
+        );
+    }
+
+    #[test]
+    fn routing_rm_uses_packet_scan() {
+        let tools = FFmpegTools {
+            ffmpeg: "ffmpeg-mock".into(),
+            ffprobe: "ffprobe-mock".into(),
+        };
+        let meta = meta_json("rm", "0.0");
+        let j0 = noise_jpeg_variant(0);
+        let j1 = noise_jpeg_variant(1);
+        let runner = MockRunner::new(Box::new(move |cmd: &[String], _| {
+            if cmd.iter().any(|c| c == "-print_format") {
+                return Ok((Some(0), Some(serde_json::to_vec(&meta).unwrap()), Some(Vec::new())));
+            }
+            if cmd.iter().any(|c| c == "-read_intervals") {
+                return Ok((Some(0), Some(Vec::new()), Some(Vec::new())));
+            }
+            if cmd.iter().any(|c| c == "csv=p=0") {
+                // rm 包扫描关键帧（无 -read_intervals 的全量 csv）
+                return Ok((Some(0), Some(b"0.0,K_\n50.0,K_\n".to_vec()), Some(Vec::new())));
+            }
+            if cmd.iter().any(|c| c.contains("select='")) {
+                let out: Vec<u8> = [j0.clone(), j1.clone()].concat();
+                return Ok((Some(0), Some(out), Some(Vec::new())));
+            }
+            Ok((Some(0), Some(Vec::new()), Some(Vec::new())))
+        }));
+        let (info, frames) = probe_and_extract_keyframes(
+            "Z:\\v.rm",
+            &routing_cfg(3, 1),
+            &crate::similarity::AtomicCancel::new(),
+            None,
+            &ctx(&tools, &runner),
+        )
+        .unwrap();
+        assert_eq!(info.duration, 100.0);
+        assert_eq!(frames.len(), 2);
+        let calls = runner.calls.lock().unwrap();
+        // 包扫描（全量 csv，非 intervals）
+        assert!(
+            calls
+                .iter()
+                .any(|(c, _)| c.iter().any(|x| x == "csv=p=0")
+                    && !c.iter().any(|x| x == "-read_intervals"))
+        );
+        // rv 不走 nokey 解码
+        assert!(!calls.iter().any(|(c, _)| c.iter().any(|x| x == "rawvideo")));
+        // select 抽取
+        assert!(calls.iter().any(|(c, _)| c.iter().any(|x| x.contains("select='"))));
     }
 
     /// python_round 银行家舍入锁定。
@@ -1885,10 +2330,11 @@ mod tests {
                     })
                     .unwrap_or_default();
                 let mut out = Vec::new();
+                let n = inpoints.len().min(concat_jpegs);
                 for t in inpoints.iter().take(concat_jpegs) {
                     out.extend(noise_jpeg_variant((t * 1000.0) as u32 + 100));
                 }
-                return Ok((Some(0), Some(out), Some(Vec::new())));
+                return Ok((Some(0), Some(out), Some(showinfo_stderr(n))));
             }
             let seed = seq.fetch_add(1, std::sync::atomic::Ordering::SeqCst) as u32 + 1;
             Ok((
@@ -2066,7 +2512,8 @@ mod tests {
                         out.extend(noise_jpeg_variant((*t * 1000.0) as u32 + 100));
                     }
                 }
-                return Ok((Some(0), Some(out), Some(Vec::new())));
+                let n = if bad { 0 } else { inpoints.len() };
+                return Ok((Some(0), Some(out), Some(showinfo_stderr(n))));
             }
             let ts: f64 = cmd[cmd.iter().position(|c| c == "-ss").unwrap() + 1]
                 .parse()
@@ -2181,11 +2628,12 @@ mod tests {
                             .collect()
                     })
                     .unwrap_or_default();
+                let count = inpoints.len();
                 let mut out = Vec::new();
                 for t in inpoints {
                     out.extend(noise_jpeg_variant((t * 1000.0) as u32 + 100));
                 }
-                return Ok((Some(0), Some(out), Some(Vec::new())));
+                return Ok((Some(0), Some(out), Some(showinfo_stderr(count))));
             }
             Ok((Some(0), Some(Vec::new()), Some(Vec::new())))
         }))
