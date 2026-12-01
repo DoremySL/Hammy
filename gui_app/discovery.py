@@ -27,9 +27,9 @@ from .constants import (
 )
 from .env import FFMPEG_EXE, FFPROBE_EXE
 from batch_rename.env import SUBPROCESS_KWARGS
-from batch_rename.utils import norm_path, path_stat
+from batch_rename.utils import norm_path, path_stat, to_long_path
 from batch_rename.collector import VideoCollector, is_video_file, is_mpeg_ts
-from batch_rename.format_fix import STREAM_EXTS
+from batch_rename.format_fix import CONVERT_EXTS
 from batch_rename.dedup import DUPLICATES_DIR
 
 
@@ -450,18 +450,37 @@ def make_entry(path: str, info: Optional[Dict[str, Any]] = None,
     return entry
 
 
+_PS_PACK_START = b"\x00\x00\x01\xba"
+_TS_EXTS = (".ts", ".mts", ".m2ts")
+
+
+def _sniff_weak_container(path: str) -> bool:
+    """文件头嗅探弱索引封装（MPEG-TS / MPEG-PS / FLV）。"""
+    ext = Path(path).suffix.lower()
+    if ext in _TS_EXTS:
+        return is_mpeg_ts(path)
+    try:
+        with open(to_long_path(path), "rb") as f:
+            head = f.read(4)
+    except OSError:
+        return False
+    if ext == ".flv":
+        return head[:3] == b"FLV"
+    return head == _PS_PACK_START
+
+
 def _is_stream_video(path: str) -> bool:
-    """流式封装（.ts/.mts/.m2ts 且内容为 MPEG-TS）：不进处理管线，走格式修复。"""
-    return Path(path).suffix.lower() in STREAM_EXTS and is_mpeg_ts(path)
+    """弱索引封装：不进处理管线，先走格式修复转封装。"""
+    return Path(path).suffix.lower() in CONVERT_EXTS and _sniff_weak_container(path)
 
 
 def processable_videos() -> List[str]:
-    """可处理视频：collect_all 去除流式封装（走格式修复，不进任何处理型扫描）。"""
+    """可处理视频：collect_all 去除弱索引封装（走格式修复，不进任何处理型扫描）。"""
     return [v for v in collect_all() if not _is_stream_video(v)]
 
 
 def scan_all() -> Dict[str, Any]:
-    """全量扫描：合并根 + 零散 + 失败目录；流式封装单列 stream 桶。"""
+    """全量扫描：合并根 + 零散 + 失败目录；弱索引封装单列 stream 桶。"""
     done_paths, failed_paths, history_by_path = _build_history_path_index()
 
     pending: List[Dict[str, Any]] = []

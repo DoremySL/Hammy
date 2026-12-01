@@ -7,7 +7,8 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from . import discovery
-from .workspace_paths import NFO_DIR, PROBE_CACHE_FILE, SIMILAR_CACHE_FILE, THUMB_DIR
+from .workspace_paths import (NFO_DIR, PROBE_CACHE_FILE, PROBE_KF_CACHE_FILE,
+                              SIMILAR_CACHE_FILE, THUMB_DIR)
 from .workspace_store import (
     _lock,
     load_history,
@@ -18,6 +19,7 @@ from .workspace_store import (
     update_adhoc_path,
 )
 from batch_rename.utils import norm_path, path_exists, to_long_path
+from batch_rename.video import clear_probe_cache as clear_kf_probe_cache
 
 
 # ── 缓存路径解析 ──
@@ -243,6 +245,7 @@ def clear_workspace_cache(clear_history: bool = True,
             cleared["manifest"] = True
         if clear_probe:
             discovery.clear_probe_cache()
+            clear_kf_probe_cache()
             cleared["probe"] = True
         if clear_similar:
             try:
@@ -338,6 +341,12 @@ def _json_stats(p: Path) -> Dict[str, int]:
     return {"count": cached, "size": size}
 
 
+def _sum_stats(a: Dict[str, int], b: Dict[str, int]) -> Dict[str, int]:
+    """合并两个缓存统计；count=-1（过大未解析）保持 -1。"""
+    count = -1 if a["count"] < 0 or b["count"] < 0 else a["count"] + b["count"]
+    return {"count": count, "size": a["size"] + b["size"]}
+
+
 def workspace_stats() -> Dict[str, Any]:
     """缓存清理页统计：已处理/失效记录 + 四类缓存的条数与体积。"""
     rec = reconcile_history()
@@ -347,6 +356,7 @@ def workspace_stats() -> Dict[str, Any]:
         "missing_count": rec["missing"],
         "thumb": _dir_stats(THUMB_DIR),
         "nfo": _dir_stats(NFO_DIR),
-        "probe": _json_stats(PROBE_CACHE_FILE),
+        "probe": _sum_stats(_json_stats(PROBE_CACHE_FILE),
+                            _json_stats(PROBE_KF_CACHE_FILE)),
         "similar": _json_stats(SIMILAR_CACHE_FILE),
     }

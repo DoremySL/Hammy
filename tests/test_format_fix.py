@@ -38,5 +38,32 @@ class TestDecodable(unittest.TestCase):
                 self.assertFalse(format_fix._decodable("v.mp4"))
 
 
+class TestConvertContainer(unittest.TestCase):
+    def _run(self, name, info):
+        format_fix.reset_cancel()
+        with mock.patch.object(format_fix, "path_exists", lambda p: True), \
+             mock.patch.object(format_fix, "_probe_json", lambda p: info), \
+             mock.patch.object(format_fix, "_ensure_tools", lambda: None):
+            return format_fix.convert_container(name)
+
+    def test_extension_not_listed_is_skipped(self):
+        r = self._run("a.mp4", {"format": {"format_name": "mov,mp4"}})
+        self.assertTrue(r.get("skipped"))
+        self.assertFalse(r.get("ok"))
+
+    def test_format_mismatch_is_skipped(self):
+        r = self._run("a.ts", {"format": {"format_name": "matroska,webm"},
+                               "streams": [{"codec_type": "video"}]})
+        self.assertTrue(r.get("skipped"))
+
+    def test_unprobeable_is_skipped(self):
+        self.assertTrue(self._run("a.ts", None).get("skipped"))
+
+    def test_no_video_stream_is_skipped(self):
+        r = self._run("a.ts", {"format": {"format_name": "mpegts"}, "streams": []})
+        self.assertTrue(r.get("skipped"))
+        self.assertIn("无视频流", r["reason"])
+
+
 if __name__ == "__main__":
     unittest.main()

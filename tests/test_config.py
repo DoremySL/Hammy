@@ -40,6 +40,10 @@ class TestConfigValidate(unittest.TestCase):
         c = Config(frames_per_point=-2); c.validate()
         self.assertEqual(c.frames_per_point, 1)
 
+    def test_frames_per_point_max(self):
+        c = Config(frames_per_point=20); c.validate()
+        self.assertEqual(c.frames_per_point, 11)
+
     def test_ai_workers_min(self):
         c = Config(ai_workers=0); c.validate()
         self.assertEqual(c.ai_workers, 1)

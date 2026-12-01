@@ -5,7 +5,7 @@
 const CW_CACHES = [
   { key: 'thumb',   title: '缩略图',   unit: '个', desc: '删除后查看视频时重新生成' },
   { key: 'nfo',     title: 'NFO',      unit: '个', desc: '详情页数据源，删除后需重新生成' },
-  { key: 'probe',   title: '探针缓存', unit: '个', desc: '时长 / 分辨率 / 编码探测结果，自动重建' },
+  { key: 'probe',   title: '探针缓存', unit: '个', desc: '时长 / 分辨率 / 编码与关键帧探测结果，自动重建' },
   { key: 'similar', title: '去重指纹', unit: '条', desc: '「移除重复视频」的比对依据，自动重建' },
 ];
 
@@ -106,7 +106,7 @@ function renderWorkspaceTab(stats) {
       `确定清理 ${cwFmtCount(caches.find(c => c.key === 'nfo').count)} 个 NFO 缓存吗？\n\n「自动输出 NFO 至目录」关闭时，详情页依赖此缓存。`,
       r => `已清理 ${r.cleared.nfo} 个 NFO`),
     probe: () => workspaceAction('clear_workspace', cwClearArgs('probe'),
-      '确定清理探针缓存吗？\n\n视频的时长 / 分辨率 / 编码等信息下次使用时会自动重新探测。',
+      '确定清理探针缓存吗？\n\n视频的时长 / 分辨率 / 编码等信息与抽帧关键帧点位下次使用时会自动重新探测。',
       '已清理探针缓存'),
     similar: () => workspaceAction('clear_workspace', cwClearArgs('similar'),
       '确定清理去重指纹缓存吗？\n\n下次使用「移除重复视频」时会自动重建指纹。',

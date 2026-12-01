@@ -1018,9 +1018,12 @@ class ExperimentalMixin:
         st = get_status()
         ensure_model_configs(st.get("models") or [])
         llama_cfg = load_llama_config()
+        target = str(llama_cfg.get("last_model") or llama_cfg.get("model") or "")
+        mcfg = load_llama_model_configs().get(target, {}) or {}
         st["config"] = {
             **DEFAULTS,
             **llama_cfg,
+            **({"parallel": mcfg["parallel"]} if mcfg.get("parallel") is not None else {}),
             "integrate": bool(llama_cfg.get("integrate", False)),
         }
         st["model_configs"] = load_llama_model_configs()

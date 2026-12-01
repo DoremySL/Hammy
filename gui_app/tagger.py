@@ -10,7 +10,6 @@ import tempfile
 import threading
 import time
 from collections import deque
-from dataclasses import replace
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -18,7 +17,7 @@ from batch_rename.subprocess_registry import register_subprocess, unregister_sub
 from batch_rename.env import SUBPROCESS_KWARGS
 from batch_rename.config import Config
 from batch_rename.utils import fmt_size, safe_int
-from batch_rename.video import probe_and_extract_keyframes
+from batch_rename.video import probe_and_extract_point_keyframes
 from .env import APP_ROOT, PYTHON_EXE, make_logger
 from . import installer
 from .installer import (
@@ -451,13 +450,13 @@ def per_point_frames(frames):
 def extract_frames_for_tagger(video_path: str,
                               stop_event: Optional[threading.Event] = None,
                               config: Optional[Config] = None) -> List[str]:
-    """复用公用抽帧（点位同设置页）；固定每点 1 帧（分区取离点位最近的关键帧）。"""
+    """复用公用抽帧（点位同设置页）；每点位取落点关键帧，由 per_point_frames 限为一帧。"""
     if stop_event is None:
         stop_event = _NO_STOP
     if stop_event.is_set():
         return []
-    cfg = replace(config or video_sampling_config(), frames_per_point=1)
-    _, frames = probe_and_extract_keyframes(video_path, cfg, stop_event)
+    _, frames = probe_and_extract_point_keyframes(
+        video_path, config or video_sampling_config(), stop_event)
     return [f.b64 for f in per_point_frames(frames)]
 
 

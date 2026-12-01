@@ -18,7 +18,6 @@ class Config:
     frames_per_point: int = 3
     frame_max_side: int = 672
     frame_time_tags: int = 2  # 0=不添加 1=添加时间标签 2=添加并用于优化缩略图
-    frame_extract_mode: str = "auto"  # auto=关键帧concat+回退逐帧 / per_frame=全部逐帧
     debug_log: bool = False  # debug 模式：日志界面放行引擎明细 + LLM 输入摘要
     ai_workers: int = 4
     retry_times: int = 2
@@ -45,10 +44,9 @@ class Config:
         self.top_p = max(0.0, min(1.0, self.top_p))
         self.max_tokens = max(1, self.max_tokens)
         self.sampling_points = max(1, self.sampling_points)
-        self.frames_per_point = max(1, self.frames_per_point)
+        # 错位探针每点位目标封顶 12 → per_point 有效上限 11
+        self.frames_per_point = max(1, min(11, self.frames_per_point))
         self.frame_max_side = max(64, self.frame_max_side)
-        if self.frame_extract_mode not in ("auto", "per_frame"):
-            self.frame_extract_mode = "auto"
         self.ai_workers = max(1, self.ai_workers)
         self.ai_timeout = max(1, self.ai_timeout)
         self.retry_times = max(0, self.retry_times)

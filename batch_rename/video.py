@@ -1,13 +1,13 @@
 """视频探测、关键帧抽取。"""
 import base64
-import bisect
+import hashlib
 import json
 import os
 import subprocess
 import tempfile
 import threading
 import time
-from concurrent import futures
+from copy import deepcopy
 from pathlib import Path
 from typing import List, Tuple, Optional, Dict, Any
 
@@ -16,17 +16,25 @@ from .subprocess_registry import register_subprocess, unregister_subprocess
 from .dependencies import ffmpeg_tools
 from .config import Config
 from .preprocess import preprocess_frames
-from .utils import safe_int, safe_float
+from .utils import safe_int, safe_float, path_stat, to_long_path
 from .types import Frame
 
 
 # ── 抽帧策略常量 ──
-_KF_PAIR_FRAMES = 8            # 目标后极近邻关键帧数阈值（命中则 concat 配帧不齐）
-_PER_FRAME_WORKERS = 4         # 逐帧抽取的并发进程数
+_NUDGE_SEC = 0.05              # 逐帧 seek 越过关键帧边界的偏移
+_STAGGER_TARGET_MAX = 12       # 错位探针每点位目标数上限（含点位本身）
+# 按输出顺序重编 pts，避免相邻段 dts 撞同一刻度
+_CONCAT_PTS_FIX = ",setpts=N/FRAME_RATE/TB"
+# 弱索引容器：须先经格式修复转封装，抽取层直接拒绝
+_UNSUPPORTED_SEEK_EXTS = (".ts", ".mts", ".m2ts", ".mpg", ".mpeg", ".vob", ".flv")
+
+# ── 探针缓存 ──
+_PROBE_CACHE_SCHEMA = 2          # 缓存结构/算法版本
+_PROBE_FP_CHUNK = 256 * 1024     # 内容指纹读取的头尾字节数
 
 # ── 子进程超时（秒）──
 _PROBE_META_TIMEOUT_SEC = 15.0    # ffprobe 元数据 JSON 探测
-_PROBE_KEYFRAMES_TIMEOUT_SEC = 60.0  # 关键帧窗口采样探测超时
+_PROBE_KEYFRAMES_TIMEOUT_SEC = 60.0  # 关键帧短读探针超时
 _EXTRACT_FRAME_TIMEOUT_SEC = 30.0    # ffmpeg 单帧抽取
 _EXTRACT_CONCAT_TIMEOUT_SEC = 120.0  # ffmpeg concat 多段一次出全部帧
 
@@ -90,7 +98,7 @@ def _parse_format(fmt: Dict[str, Any]) -> Dict[str, Any]:
         "video": {}, "audio": [],
     }
     meta["duration"] = safe_float(fmt.get("duration"))
-    # 流时间基（探测边界换算用）
+    # 流时间基（容器 pts = 内容时间 + start_time）
     meta["start_time"] = max(0.0, safe_float(fmt.get("start_time")))
     meta["size"] = safe_int(fmt.get("size"))
     meta["bit_rate"] = safe_int(fmt.get("bit_rate"))
@@ -153,6 +161,140 @@ def _parse_metadata(data: Dict[str, Any]) -> Dict[str, Any]:
     return meta
 
 
+def _probe_meta(video_path: str, stop_event: threading.Event) -> Dict[str, Any]:
+    """ffprobe 元数据 JSON → meta dict；失败/取消返回 {}。"""
+    entries = ("format=duration,start_time,size,bit_rate,format_name:"
+               "format_tags=creation_time,title,encoder:"
+               "stream=codec_name,codec_type,width,height,r_frame_rate,"
+               "bit_rate,pix_fmt,profile,field_order,duration,"
+               "display_aspect_ratio,color_space,color_range,color_transfer,"
+               "color_primaries,level,"
+               "sample_rate,channels,channel_layout:"
+               "stream_tags=language")
+    # 不限定 -select_streams，以获取音频流信息
+    cmd = [
+        ffmpeg_tools.ffprobe, "-v", "quiet", "-print_format", "json",
+        "-show_entries", entries, video_path,
+    ]
+    try:
+        rc, stdout, _ = run_subprocess_with_cancel(cmd, _PROBE_META_TIMEOUT_SEC, stop_event)
+        if rc == 0 and stdout:
+            return _parse_metadata(json.loads(stdout))
+    except ValueError:
+        logger.debug(f"ffprobe 元数据解析失败 ({Path(video_path).name})", exc_info=True)
+    return {}
+
+
+# ── 探针缓存（meta + 关键帧时间，抽取结果不缓存）──
+
+_probe_cache: Dict[str, Dict[str, Any]] = {}
+_probe_cache_path: Optional[Path] = None
+_probe_cache_lock = threading.Lock()
+
+
+def init_probe_cache(path: str) -> None:
+    """加载探针缓存（GUI 启动时调用）。"""
+    global _probe_cache_path
+    with _probe_cache_lock:
+        _probe_cache_path = Path(path)
+        _probe_cache.clear()
+        try:
+            with open(_probe_cache_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except (OSError, ValueError):
+            return
+        if not isinstance(data, dict):
+            return
+        suffix = f":{_PROBE_CACHE_SCHEMA}"
+        _probe_cache.update((k, v) for k, v in data.items()
+                            if k.endswith(suffix) and isinstance(v, dict))
+
+
+def clear_probe_cache() -> None:
+    """清空探针缓存（内存 + 磁盘）。"""
+    with _probe_cache_lock:
+        _probe_cache.clear()
+        if _probe_cache_path is not None:
+            try:
+                _probe_cache_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def _save_probe_cache_locked() -> None:
+    if _probe_cache_path is None:
+        return
+    try:
+        _probe_cache_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = _probe_cache_path.with_suffix(_probe_cache_path.suffix + ".tmp")
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(_probe_cache, f, ensure_ascii=False)
+        os.replace(tmp, _probe_cache_path)
+    except (OSError, ValueError, TypeError):
+        logger.debug("探针缓存写入失败", exc_info=True)
+
+
+def _file_fingerprint(video_path: str, size: int) -> Optional[str]:
+    """文件头尾各 256KB 的 MD5，用于缓存命中的内容校验。"""
+    try:
+        with open(to_long_path(video_path), "rb") as f:
+            h = hashlib.md5()
+            h.update(f.read(_PROBE_FP_CHUNK))
+            if size > _PROBE_FP_CHUNK:
+                f.seek(size - _PROBE_FP_CHUNK)
+                h.update(f.read(_PROBE_FP_CHUNK))
+    except OSError:
+        return None
+    return h.hexdigest()
+
+
+def _cache_key(video_path: str, config: Config, kind: str) -> Optional[Tuple[str, int]]:
+    """缓存键：文件大小/mtime + 采样配置 + 探针种类 + schema。"""
+    try:
+        st = path_stat(video_path)
+    except OSError:
+        return None
+    key = ":".join(str(x) for x in (st.st_size, st.st_mtime_ns,
+                                    config.sampling_points, config.frames_per_point,
+                                    kind, _PROBE_CACHE_SCHEMA))
+    return key, st.st_size
+
+
+def _cache_lookup(video_path: str, config: Config,
+                  kind: str) -> Optional[Tuple[Dict[str, Any], List[float]]]:
+    """命中且内容指纹一致时返回 (meta, key_ts)；否则 None。"""
+    got = _cache_key(video_path, config, kind)
+    if got is None:
+        return None
+    key, size = got
+    with _probe_cache_lock:
+        ent = _probe_cache.get(key)
+    if not ent:
+        return None
+    fp = _file_fingerprint(video_path, size)
+    if fp is None or fp != ent.get("fp"):
+        return None
+    meta, key_ts = ent.get("meta"), ent.get("key_ts")
+    if not isinstance(meta, dict) or not isinstance(key_ts, list):
+        return None
+    return deepcopy(meta), list(key_ts)
+
+
+def _cache_store(video_path: str, config: Config, kind: str,
+                 meta: Dict[str, Any], key_ts: List[float]) -> None:
+    """成功探针结果写入缓存；meta 存副本，避免调用方后续修改污染条目。"""
+    got = _cache_key(video_path, config, kind)
+    if got is None:
+        return
+    key, size = got
+    fp = _file_fingerprint(video_path, size)
+    if fp is None:
+        return
+    with _probe_cache_lock:
+        _probe_cache[key] = {"fp": fp, "meta": deepcopy(meta), "key_ts": list(key_ts)}
+        _save_probe_cache_locked()
+
+
 def _kf_from_csv_line(raw: bytes) -> Optional[float]:
     """解析关键帧 CSV 行 "pts_time,flags" → 关键帧时间戳；非关键帧/无效行返回 None。"""
     parts = raw.decode("utf-8", errors="replace").strip().split(",")
@@ -196,107 +338,33 @@ def _probe_csv(video_path: str, spec: str,
         "-read_intervals", spec,
         video_path,
     ]
-    _, stdout, _ = run_subprocess_with_cancel(cmd, _PROBE_KEYFRAMES_TIMEOUT_SEC, stop_event)
+    rc, stdout, _ = run_subprocess_with_cancel(cmd, _PROBE_KEYFRAMES_TIMEOUT_SEC, stop_event)
+    if rc != 0 or not stdout:
+        return None
     return stdout
 
 
-def _probe_interval_anchors(video_path: str, merged: List[List[float]],
-                            stop_event: threading.Event) -> Optional[List[float]]:
-    """定位各区间起读关键帧锚点；无法按区间对齐返回 None。"""
-    spec = ",".join(f"{lo:.3f}%+0.001" for lo, _ in merged)
+def _staggered_keyframe_probe(video_path: str, config: Config, stop_event: threading.Event,
+                              duration: float, start_time: float) -> Optional[List[float]]:
+    """每点位分区内均匀取 n 个目标并附上点位本身，各读落点 3 包；
+    返回关键帧内容时间，探针失败返回 None。"""
+    regions = _point_regions(duration, config.sampling_points)
+    n = min(_STAGGER_TARGET_MAX - 1, max(2, config.frames_per_point + 1))
+    targets: List[float] = []
+    for _, p, lo, hi in regions:
+        w = hi - lo
+        targets.append(p)
+        if w > 1e-6:
+            targets += [lo + w * i / (n - 1) for i in range(n)]
+    # 目标按毫秒去重（与 read_intervals 精度一致），坐标换算为容器 pts
+    spec = ",".join(f"{t + start_time:.3f}%+#3"
+                    for t in sorted({round(t, 3) for t in targets}))
     stdout = _probe_csv(video_path, spec, stop_event)
-    pts: List[float] = []
-    for ln in (stdout or b"").splitlines():
-        if not ln.strip():
-            continue
-        try:
-            pts.append(float(ln.decode("utf-8", "replace").split(",")[0]))
-        except (ValueError, IndexError):
-            return None
-    out: List[float] = []
-    i = 0
-    for lo, _ in merged:
-        if i >= len(pts):
-            return None
-        out.append(pts[i])      # 每区间至少一行
-        i += 1
-        while i < len(pts) and pts[i] <= lo + 0.05:   # 同簇重复 pts 归入本区间
-            i += 1
-    if i != len(pts):
+    if stdout is None:
         return None
-    return out
-
-
-def _probe_keyframes_intervals(video_path: str, duration: float, points: int,
-                               stop_event: threading.Event,
-                               start_time: float = 0.0) -> List[float]:
-    """按点位分区采样关键帧时间戳（内容基准），相邻分区合并后读取，去重排序返回。"""
-    if duration <= 0:
-        return []
-    windows = [(lo + start_time, hi + start_time)
-               for _, _, lo, hi in _point_regions(duration, points)]
-    merged: List[List[float]] = []
-    for lo, hi in windows:
-        if merged and lo <= merged[-1][1]:
-            merged[-1][1] = max(merged[-1][1], hi)
-        else:
-            merged.append([lo, hi])
-    if len(merged) == 1:
-        # 单区间整段直读
-        spec = f"{merged[0][0]:.3f}%+{merged[0][1] - merged[0][0]:.3f}"
-    else:
-        # 先定位锚点再从锚点精读
-        anchors = _probe_interval_anchors(video_path, merged, stop_event)
-        if anchors is not None:
-            spec = ",".join(f"{k:.3f}%+{max(0.06, hi - k + 0.05):.3f}"
-                            for k, (_, hi) in zip(anchors, merged))
-        else:
-            # 锚点定位失败兜底：时长翻倍
-            spec = ",".join(f"{lo:.3f}%+{(hi - lo) * 2:.3f}" for lo, hi in merged)
-    stdout = _probe_csv(video_path, spec, stop_event)
-    key_ts = set()
-    for raw in (stdout or b"").splitlines():
-        v = _kf_from_csv_line(raw)
-        if v is not None:
-            key_ts.add(v)
-    return sorted(t - start_time for t in key_ts)
-
-
-def probe_video(video_path: str, stop_event: threading.Event,
-                points: int) -> Tuple[Dict[str, Any], List[float]]:
-    """ffprobe 元数据 JSON + 点位分区关键帧时间戳（内容基准）。"""
-    meta: Dict[str, Any] = {}
-    key_ts: List[float] = []
-
-    try:
-        entries = ("format=duration,start_time,size,bit_rate,format_name:"
-                   "format_tags=creation_time,title,encoder:"
-                   "stream=codec_name,codec_type,width,height,r_frame_rate,"
-                   "bit_rate,pix_fmt,profile,field_order,duration,"
-                   "display_aspect_ratio,color_space,color_range,color_transfer,"
-                   "color_primaries,level,"
-                   "sample_rate,channels,channel_layout:"
-                   "stream_tags=language")
-        # 不限定 -select_streams，以获取音频流信息
-        meta_cmd = [
-            ffmpeg_tools.ffprobe, "-v", "quiet", "-print_format", "json",
-            "-show_entries", entries, video_path,
-        ]
-        _, stdout, _ = run_subprocess_with_cancel(meta_cmd, _PROBE_META_TIMEOUT_SEC, stop_event)
-        if stdout:
-            data = json.loads(stdout)
-            meta = _parse_metadata(data)
-
-        if stop_event.is_set():
-            return meta, []
-
-        key_ts = _probe_keyframes_intervals(video_path, meta.get("duration") or 0.0,
-                                            points, stop_event,
-                                            meta.get("start_time") or 0.0)
-    except Exception as e:
-        logger.debug(f"ffprobe 解析失败 ({Path(video_path).name}): {e}", exc_info=True)
-
-    return meta, key_ts
+    found = {v for raw in stdout.splitlines()
+             if (v := _kf_from_csv_line(raw)) is not None}
+    return sorted(t - start_time for t in found)
 
 
 def _extract_single_frame(video_path: str, ts: float, vf: str,
@@ -306,15 +374,16 @@ def _extract_single_frame(video_path: str, ts: float, vf: str,
         return None
     cmd = [
         ffmpeg_tools.ffmpeg, "-y",
-        "-ss", f"{ts:.6f}",
+        # -ss 为内容相对时间，偏移越过关键帧边界
+        "-ss", f"{ts + _NUDGE_SEC:.6f}",
         "-i", video_path,
         "-vframes", "1",
         "-vf", vf,
         "-q:v", "2",
         "-f", "image2", "pipe:1",
     ]
-    _, stdout, stderr = run_subprocess_with_cancel(cmd, _EXTRACT_FRAME_TIMEOUT_SEC, stop_event)
-    if stdout and stdout[:2] == b"\xff\xd8":
+    rc, stdout, stderr = run_subprocess_with_cancel(cmd, _EXTRACT_FRAME_TIMEOUT_SEC, stop_event)
+    if rc == 0 and stdout and stdout[:2] == b"\xff\xd8":
         return stdout
     if stdout is not None:
         if stderr:
@@ -342,32 +411,9 @@ def _extract_frame(video_path: str, ts: float, point_index: int, config: Config,
     return None
 
 
-def _extract_per_frame(video_path: str, samples: List[Tuple[float, int]], config: Config,
-                       stop_event: threading.Event,
-                       frame_vf: Optional[str] = None) -> List[Frame]:
-    """逐帧抽取兜底：并发单帧进程，结果按样本顺序保留；单帧失败/取消跳过。"""
-    with futures.ThreadPoolExecutor(max_workers=_PER_FRAME_WORKERS) as ex:
-        results = list(ex.map(
-            lambda s: _extract_frame(video_path, s[0], s[1], config, stop_event,
-                                     frame_vf=frame_vf),
-            samples))
-    return [f for f in results if f]
-
-
 def _frame_tau(frame_rate: float) -> float:
     """帧间隔估计；帧率未知取 0.033s。"""
     return 1.0 / frame_rate if frame_rate > 1 else 0.033
-
-
-def _concat_vulnerable(key_ts: List[float], timestamps: List[float],
-                        frame_rate: float) -> bool:
-    """目标关键帧后极近处还有关键帧（成对插入）时 concat 会配帧不齐。"""
-    limit = _KF_PAIR_FRAMES * _frame_tau(frame_rate)
-    for t in timestamps:
-        i = bisect.bisect_right(key_ts, t)
-        if i < len(key_ts) and key_ts[i] - t <= limit:
-            return True
-    return False
 
 
 def _split_jpegs(data: bytes) -> List[bytes]:
@@ -388,10 +434,10 @@ def _split_jpegs(data: bytes) -> List[bytes]:
 
 
 def _pair_samples(video_path: str, samples: List[Tuple[float, int]],
-                 jpegs: List[bytes], kind: str) -> Optional[List[Frame]]:
-    """样本与 JPEG 按序配对成 Frame；数量不齐返回 None（调用方回退逐帧）。"""
+                 jpegs: List[bytes]) -> Optional[List[Frame]]:
+    """样本与 JPEG 按序配对成 Frame；数量不齐返回 None（调用方拆分重试）。"""
     if len(jpegs) != len(samples):
-        logger.debug(f"{kind} 抽帧配帧不齐，回退逐帧 ({Path(video_path).name}): "
+        logger.debug(f"concat 抽帧配帧不齐 ({Path(video_path).name}): "
                      f"jpegs={len(jpegs)} targets={len(samples)}")
         return None
     return [Frame(t, base64.b64encode(j).decode(), pi)
@@ -421,27 +467,27 @@ def _extract_frames_concat(video_path: str, samples: List[Tuple[float, int]], co
                            stop_event: threading.Event, frame_rate: float,
                            frame_vf: Optional[str] = None,
                            start_time: float = 0.0) -> Optional[List[Frame]]:
-    """关键帧点位单进程多段抽取：出帧数与样本一一配对成功才交付，否则 None 回退逐帧。"""
+    """单进程多段 concat：每段只覆盖目标关键帧；按序计数配对，不齐返回 None。"""
     if stop_event.is_set():
         return None
-    # ffconcat 按流 pts 解释，需换算内容时间
-    epochs = [(t + start_time, t + start_time + 0.5 * _frame_tau(frame_rate))
+    # inpoint/outpoint 是容器 pts（inpoint +1ms 使 seek 命中目标关键帧）
+    epochs = [(t + start_time + 0.001, t + start_time + 0.5 * _frame_tau(frame_rate))
               for t, _ in samples]
     script = _write_ffconcat_script(video_path, epochs)
     try:
         cmd = [
             ffmpeg_tools.ffmpeg, "-y",
-            "-threads", "1",  # 解码单线程：多线程与 concat 段丢弃有竞态
+            "-threads", "1",  # nokey 稀疏解码无法流水化
             "-skip_frame", "nokey",
             "-f", "concat", "-safe", "0", "-i", script,
             "-fps_mode", "passthrough",
-            "-vf", frame_vf or _default_frame_vf(config),
+            "-vf", (frame_vf or _default_frame_vf(config)) + _CONCAT_PTS_FIX,
             "-q:v", "2", "-f", "image2pipe", "-vcodec", "mjpeg", "pipe:1",
         ]
-        _, stdout, _ = run_subprocess_with_cancel(cmd, _EXTRACT_CONCAT_TIMEOUT_SEC, stop_event)
-        if not stdout:
+        rc, stdout, _ = run_subprocess_with_cancel(cmd, _EXTRACT_CONCAT_TIMEOUT_SEC, stop_event)
+        if rc != 0 or not stdout:
             return None
-        return _pair_samples(video_path, samples, _split_jpegs(stdout), "concat")
+        return _pair_samples(video_path, samples, _split_jpegs(stdout))
     finally:
         try:
             os.unlink(script)
@@ -449,19 +495,32 @@ def _extract_frames_concat(video_path: str, samples: List[Tuple[float, int]], co
             pass
 
 
+def _extract_frames_resilient(video_path: str, samples: List[Tuple[float, int]],
+                              config: Config, stop_event: threading.Event,
+                              frame_rate: float, frame_vf: Optional[str] = None,
+                              start_time: float = 0.0) -> List[Frame]:
+    """concat 抽帧；配帧不齐则对半重试，单段才退逐帧。"""
+    if stop_event.is_set() or not samples:
+        return []
+    frames = _extract_frames_concat(video_path, samples, config, stop_event,
+                                    frame_rate, frame_vf=frame_vf, start_time=start_time)
+    if frames is not None:
+        return frames
+    if len(samples) == 1:
+        frame = _extract_frame(video_path, samples[0][0], samples[0][1], config,
+                               stop_event, frame_vf=frame_vf)
+        return [frame] if frame else []
+    mid = len(samples) // 2
+    return (_extract_frames_resilient(video_path, samples[:mid], config, stop_event,
+                                      frame_rate, frame_vf=frame_vf, start_time=start_time)
+            + _extract_frames_resilient(video_path, samples[mid:], config, stop_event,
+                                        frame_rate, frame_vf=frame_vf, start_time=start_time))
+
+
 def _anchor_keyframe_indices(n_keyframes: int, points: int) -> List[int]:
     """关键帧充足时，均匀采样出 points 个关键帧索引。"""
     step = (n_keyframes - 1) / (points - 1) if points > 1 else 0
     return [int(round(i * step)) for i in range(points)]
-
-
-def _fill_positions(p: float, lo: float, hi: float, per_point: int,
-                    end: float) -> List[float]:
-    """分区内无关键帧时的普通帧位置：单点取点位，多点取分区内均匀位。"""
-    if per_point == 1:
-        return [min(p, end)]
-    step = (hi - lo) / (per_point + 1)
-    return [min(lo + step * (i + 1), end) for i in range(per_point)]
 
 
 _KF_MIN_GAP_SEC = 1.0  # 选中关键帧的最小间隔
@@ -478,9 +537,8 @@ def _kf_gap_filter(cand: List[float], last: Optional[float]) -> List[float]:
 
 
 def select_point_samples(duration: float, key_ts: List[float],
-                         points: int, per_point: int,
-                         frame_rate: float = 0.0) -> List[Tuple[float, int]]:
-    """按点位分区选帧（优先关键帧，缺失补普通帧位置）；返回 (时间戳, 点位索引)，key_ts 需升序。"""
+                         points: int, per_point: int) -> List[Tuple[float, int]]:
+    """按点位分区选关键帧，无关键帧的分区跳过；返回 (时间戳, 点位索引)，key_ts 需升序。"""
     if duration <= 0:
         if not key_ts:
             return [(0.0, 0)]
@@ -489,8 +547,6 @@ def select_point_samples(duration: float, key_ts: List[float],
             return [(t, i) for i, t in enumerate(key_ts)]
         return [(key_ts[i], r)
                 for r, i in enumerate(_anchor_keyframe_indices(len(key_ts), points))]
-    # 片尾内收一个帧间隔
-    end = max(0.0, duration - _frame_tau(frame_rate))
     regions = _point_regions(duration, points)
     out: List[Tuple[float, int]] = []
     seen: set = set()
@@ -501,8 +557,8 @@ def select_point_samples(duration: float, key_ts: List[float],
         if near:
             near = _kf_gap_filter(near, last_kf)
         if not near:
-            chosen = _fill_positions(p, lo, hi, per_point, end)
-        elif len(near) <= per_point:
+            continue   # 分区内无关键帧：跳过（高 GOP ≈ 画面变化少，不补普通帧）
+        if len(near) <= per_point:
             chosen = near
         elif per_point == 1:
             chosen = [min(near, key=lambda t: abs(t - p))]
@@ -510,9 +566,100 @@ def select_point_samples(duration: float, key_ts: List[float],
             chosen = [near[i] for i in _anchor_keyframe_indices(len(near), per_point)]
         seen.update(chosen)
         out.extend((t, pi) for t in chosen)
-        if near:
-            last_kf = max(chosen)
+        last_kf = max(chosen)
     return out
+
+
+def _point_key_ts(video_path: str, config: Config, stop_event: threading.Event,
+                  duration: float, start_time: float) -> Optional[List[float]]:
+    """点位短读关键帧（内容时间）；探针失败返回 None。"""
+    positions = _point_positions(duration, config.sampling_points)
+    spec = ",".join(f"{p + start_time:.3f}%+#3" for p in positions)
+    stdout = _probe_csv(video_path, spec, stop_event)
+    if stdout is None:
+        return None
+    found = {v for raw in stdout.splitlines()
+             if (v := _kf_from_csv_line(raw)) is not None}
+    return sorted(t - start_time for t in found)
+
+
+def _probe_and_extract_direct(video_path: str, config: Config, stop_event: threading.Event,
+                              frame_vf: Optional[str] = None) -> Tuple[Dict[str, Any], List[Frame]]:
+    """错位短读探针 → 选点 → concat 抽取。"""
+    cached = _cache_lookup(video_path, config, "direct")
+    if cached is not None:
+        meta, key_ts = cached
+    else:
+        meta = _probe_meta(video_path, stop_event)
+        if stop_event.is_set():
+            return meta, []
+        duration = meta.get("duration") or (meta.get("video") or {}).get("duration") or 0.0
+        start_time = meta.get("start_time", 0.0)
+        key_ts = None
+        if duration > 0:
+            key_ts = _staggered_keyframe_probe(video_path, config, stop_event,
+                                               duration, start_time)
+            if stop_event.is_set():
+                return meta, []
+        if key_ts is not None and meta:
+            _cache_store(video_path, config, "direct", meta, key_ts)
+        key_ts = key_ts or []
+    duration = meta.get("duration") or (meta.get("video") or {}).get("duration") or 0.0
+    start_time = meta.get("start_time", 0.0)
+    if duration <= 0:
+        samples = [(0.0, 0)]
+    else:
+        samples = select_point_samples(duration, key_ts,
+                                       config.sampling_points, config.frames_per_point)
+    frame_rate = (meta.get("video") or {}).get("frame_rate") or 0.0
+    logger.info(f"[direct] {Path(video_path).name}: 错位探针完成，concat ×{len(samples)}")
+    frames = _extract_frames_resilient(video_path, samples, config, stop_event,
+                                       frame_rate, frame_vf=frame_vf,
+                                       start_time=start_time)
+    if not stop_event.is_set():
+        frames = preprocess_frames(frames)
+    return meta, frames
+
+
+def probe_and_extract_point_keyframes(video_path: str, config: Config,
+                                      stop_event: threading.Event,
+                                      frame_vf: Optional[str] = None) -> Tuple[Dict[str, Any], List[Frame]]:
+    """Tagger 点位短读：每点位读落点关键帧，作为该点位样本。"""
+    if stop_event.is_set() or not ffmpeg_tools.ffprobe or not ffmpeg_tools.ffmpeg:
+        return {}, []
+    if Path(video_path).suffix.lower() in _UNSUPPORTED_SEEK_EXTS:
+        logger.warning(f"弱索引容器未转换，跳过抽帧: {video_path}")
+        return _probe_meta(video_path, stop_event), []
+    cached = _cache_lookup(video_path, config, "point")
+    if cached is not None:
+        meta, key_ts = cached
+    else:
+        meta = _probe_meta(video_path, stop_event)
+        if stop_event.is_set():
+            return meta, []
+        duration = meta.get("duration") or (meta.get("video") or {}).get("duration") or 0.0
+        start_time = meta.get("start_time", 0.0)
+        if duration <= 0:
+            return probe_and_extract_keyframes(video_path, config, stop_event, frame_vf)
+        key_ts = _point_key_ts(video_path, config, stop_event, duration, start_time)
+        if stop_event.is_set():
+            return meta, []
+        if key_ts is not None and meta:
+            _cache_store(video_path, config, "point", meta, key_ts)
+        key_ts = key_ts or []
+    duration = meta.get("duration") or (meta.get("video") or {}).get("duration") or 0.0
+    start_time = meta.get("start_time", 0.0)
+    positions = _point_positions(duration, config.sampling_points)
+    # 关键帧归到最近点位，供同点去重与每点取帧
+    samples = [(t, min(range(len(positions)), key=lambda i: abs(t - positions[i])))
+               for t in key_ts]
+    frame_rate = (meta.get("video") or {}).get("frame_rate") or 0.0
+    frames = _extract_frames_resilient(video_path, samples, config, stop_event,
+                                       frame_rate, frame_vf=frame_vf,
+                                       start_time=start_time)
+    if not stop_event.is_set():
+        frames = preprocess_frames(frames)
+    return meta, frames
 
 
 def probe_and_extract_keyframes(video_path: str, config: Config, stop_event: threading.Event,
@@ -525,36 +672,7 @@ def probe_and_extract_keyframes(video_path: str, config: Config, stop_event: thr
         logger.error("ffmpeg/ffprobe 不可用（依赖未加载或未安装），无法处理视频。"
                      "请先调用 ensure_dependencies() 或安装 ffmpeg。")
         return {}, []
-    points = config.sampling_points
-    per_point = config.frames_per_point
-    info, key_ts = probe_video(video_path, stop_event, points)
-    # 视频流时长兜底
-    duration = info.get("duration") or (info.get("video") or {}).get("duration") or 0.0
-    start_time = info.get("start_time", 0.0)
-    if stop_event.is_set():
-        return info, []
-
-    frame_rate = (info.get("video") or {}).get("frame_rate") or 0.0
-    samples = select_point_samples(duration, key_ts, points, per_point, frame_rate)
-    mode = config.frame_extract_mode
-    key_set = set(key_ts)
-    kf_samples = [(t, pi) for t, pi in samples if t in key_set]
-
-    # ── 抽帧路由 ──
-    if mode == "auto" and kf_samples \
-            and not _concat_vulnerable(key_ts, [t for t, _ in kf_samples], frame_rate):
-        # auto：关键帧样本走 concat，失败则全部样本逐帧兜底
-        frames = _extract_frames_concat(video_path, kf_samples, config, stop_event,
-                                        frame_rate, frame_vf=frame_vf,
-                                        start_time=start_time) or []
-        if not frames:
-            frames = _extract_per_frame(video_path, samples, config, stop_event,
-                                         frame_vf=frame_vf)
-    else:
-        # per_frame / 无关键帧 / 成对关键帧：逐帧
-        frames = _extract_per_frame(video_path, samples, config, stop_event,
-                                     frame_vf=frame_vf)
-
-    if not stop_event.is_set():
-        frames = preprocess_frames(frames)
-    return info, frames
+    if Path(video_path).suffix.lower() in _UNSUPPORTED_SEEK_EXTS:
+        logger.warning(f"弱索引容器未转换，跳过抽帧: {video_path}")
+        return _probe_meta(video_path, stop_event), []
+    return _probe_and_extract_direct(video_path, config, stop_event, frame_vf)

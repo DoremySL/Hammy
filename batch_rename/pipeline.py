@@ -567,8 +567,8 @@ class BatchPipeline:
         n = len(videos)
         stats = PipelineStats(total=n)
 
-        # 熔断阈值：下限防偶发失败误熔断，上限防大并发迟迟不熔断
-        stats.ai_failure_threshold = max(2, min(self.config.ai_workers + 1, _AI_FAILURE_THRESHOLD))
+        # 熔断阈值：下限防偶发失败误熔断（-np=1 连续2次太敏感），上限防大并发迟迟不熔断
+        stats.ai_failure_threshold = max(3, min(self.config.ai_workers + 1, _AI_FAILURE_THRESHOLD))
 
         # 失败窗口 = 连续失败所需轮数 × 每轮耗时，下限取熔断器基础窗口
         cycles_needed = (stats.ai_failure_threshold + self.config.ai_workers - 1) // self.config.ai_workers

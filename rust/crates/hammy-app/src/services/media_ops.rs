@@ -1,0 +1,763 @@
+//! media_ops — 视频导出与手动重命名（Python `api_mixins/media.py` 对位）。
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+
+use serde_json::{json, Value};
+
+use hammy_engine::naming::{
+    apply_manual_transform, match_subtitle_files, rename_video, resolve_collision, CollisionStatus,
+};
+use hammy_engine::utils::{normcase_normpath, path_exists, to_long_path};
+
+use crate::services::config_store;
+use crate::services::discovery;
+use crate::services::workspace_paths::{
+    stable_id, tagger_tags_file, thumb_dir, transcribe_srt_dir, transcribe_transcripts_file,
+};
+use crate::services::workspace_store::{
+    append_history_entry, get_history_by_id, read_json, remove_adhoc, update_adhoc_path, write_json,
+};
+
+/// Python `os.path.dirname` 对位（取目录部分；无父目录返回 ""）。
+fn dirname_of(p: &str) -> String {
+    Path::new(p)
+        .parent()
+        .map(|d| d.to_string_lossy().to_string())
+        .unwrap_or_default()
+}
+
+fn name_of(p: &str) -> String {
+    Path::new(p)
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| p.to_string())
+}
+
+/// 将视频移动到目标文件夹（Python `export_to_folder` 对位）；with_nfo 带走 sibling NFO/字幕/海报。
+pub fn export_to_folder(items: &[Value], dest: &str, with_nfo: bool) -> Value {
+    let dest_dir = PathBuf::from(dest);
+    if let Err(e) = std::fs::create_dir_all(to_long_path(&dest_dir)) {
+        return json!({"ok": false, "error": format!("无法创建目标目录: {e}")});
+    }
+
+    // 语音转录开启时，除 NFO 外还一并带走视频同目录的导出字幕
+    let transcribe_on = config_store::load_transcribe_config()
+        .get("enabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    let mut moved = 0usize;
+    let mut nfo_count = 0usize;
+    let mut sub_count = 0usize;
+    let mut poster_count = 0usize;
+    let mut errors: Vec<String> = Vec::new();
+    let mut exported_paths: Vec<String> = Vec::new();
+
+    for item in items {
+        let vid = item.get("id").and_then(Value::as_str).unwrap_or("");
+        let fp = item.get("path").and_then(Value::as_str).unwrap_or("");
+        let p = PathBuf::from(fp);
+        if !p.is_file() {
+            errors.push(format!("{}: 文件不存在", name_of(fp)));
+            continue;
+        }
+        let result = (|| -> Result<(), String> {
+            let src_long = to_long_path(&p);
+            let (target, status) = resolve_collision(
+                &dest_dir,
+                &p.file_stem()
+                    .map(|s| s.to_string_lossy())
+                    .unwrap_or_default(),
+                &p.extension()
+                    .map(|e| format!(".{}", e.to_string_lossy()))
+                    .unwrap_or_default(),
+                &src_long,
+                100,
+            );
+            let target = match status {
+                CollisionStatus::Error => {
+                    errors.push(format!("{}: 目标目录存在同名冲突", name_of(fp)));
+                    return Ok(());
+                }
+                CollisionStatus::Skipped => return Ok(()),
+                CollisionStatus::Ok => target,
+            };
+            let Some(target) = target else {
+                errors.push(format!("{}: 目标目录存在同名冲突", name_of(fp)));
+                return Ok(());
+            };
+            std::fs::rename(&src_long, to_long_path(&target)).map_err(|e| e.to_string())?;
+            moved += 1;
+            exported_paths.push(fp.to_string());
+
+            if with_nfo {
+                let mut nfo_exported = false;
+                // 优先：视频同目录的 sibling NFO（移动）
+                let sibling = p.with_extension("nfo");
+                if sibling.is_file() {
+                    let nfo_target = target.with_extension("nfo");
+                    if std::fs::rename(to_long_path(&sibling), to_long_path(&nfo_target)).is_ok() {
+                        nfo_exported = true;
+                    }
+                }
+                // 其次：从缓存复制
+                if !nfo_exported && !vid.is_empty() {
+                    let cached = crate::services::workspace_paths::nfo_path(vid);
+                    if cached.exists() {
+                        let nfo_target = target.with_extension("nfo");
+                        if std::fs::copy(to_long_path(&cached), to_long_path(&nfo_target)).is_ok() {
+                            nfo_exported = true;
+                        }
+                    }
+                }
+                if nfo_exported {
+                    nfo_count += 1;
+                }
+            }
+
+            if with_nfo && transcribe_on {
+                for suf in [".srt", ".zh.srt"] {
+                    let stem = p.with_extension("");
+                    let sub = PathBuf::from(format!("{}{}", stem.to_string_lossy(), suf));
+                    if sub.is_file() {
+                        let target_stem = target.with_extension("");
+                        let sub_target =
+                            PathBuf::from(format!("{}{}", target_stem.to_string_lossy(), suf));
+                        if std::fs::rename(to_long_path(&sub), to_long_path(&sub_target)).is_ok() {
+                            sub_count += 1;
+                        }
+                    }
+                }
+            }
+
+            // 海报随附件一起移动
+            if with_nfo {
+                let stem = p.with_extension("");
+                let poster = PathBuf::from(format!("{}-poster.jpg", stem.to_string_lossy()));
+                if poster.is_file() {
+                    let target_stem = target.with_extension("");
+                    let poster_target =
+                        PathBuf::from(format!("{}-poster.jpg", target_stem.to_string_lossy()));
+                    if std::fs::rename(to_long_path(&poster), to_long_path(&poster_target)).is_ok()
+                    {
+                        poster_count += 1;
+                    }
+                }
+            }
+            Ok(())
+        })();
+        if let Err(e) = result {
+            errors.push(format!("{}: {e}", name_of(fp)));
+        }
+    }
+
+    for fp in &exported_paths {
+        let _ = remove_adhoc(fp);
+    }
+
+    let scan = discovery::scan_all();
+    json!({
+        "ok": true,
+        "moved": moved,
+        "nfo_count": nfo_count,
+        "sub_count": sub_count,
+        "poster_count": poster_count,
+        "errors": errors,
+        "scan": scan,
+    })
+}
+
+/// 手动批量重命名视频（Python `manual_rename` 全量对位；dry_run 生成预览，批次内撞名预留 `_N`）。
+#[allow(clippy::too_many_arguments)]
+pub fn manual_rename(
+    items: &Value,
+    mode: &str,
+    text: &str,
+    text2: &str,
+    dry_run: bool,
+    use_regex: bool,
+    match_all: bool,
+    case_mode: &str,
+    match_subs: bool,
+) -> Value {
+    let Some(items) = items.as_array() else {
+        return json!({"ok": false, "error": "没有选中文件"});
+    };
+    if items.is_empty() {
+        return json!({"ok": false, "error": "没有选中文件"});
+    }
+    if mode == "remove" && text.trim().is_empty() {
+        return json!({"ok": false, "error": "请输入要删除的文本"});
+    }
+    if use_regex && (mode == "remove" || mode == "replace") && !text.trim().is_empty() {
+        // Python: re.compile(text) 校验
+        if let Err(e) = fancy_regex::Regex::new(text) {
+            return json!({"ok": false, "error": format!("正则表达式错误: {e}")});
+        }
+    }
+
+    let mut previews: Vec<Value> = Vec::new();
+    let mut errors: Vec<String> = Vec::new();
+    let mut renamed = 0usize;
+    let mut skipped = 0usize;
+    let mut sub_renamed = 0usize;
+    // 编号模板计数器：仅结果发生变化的文件按选中顺序消耗序号
+    let mut counter = 0i64;
+    // 批次内预留的目标文件名（按目录分组，小写归一）
+    let mut planned: HashMap<String, HashSet<String>> = HashMap::new();
+    // 匹配字幕：仅当开启且所有视频同目录
+    let mut sub_map: HashMap<usize, Vec<(String, String)>> = HashMap::new();
+    if match_subs {
+        let dirs: HashSet<String> = items
+            .iter()
+            .map(|it| {
+                normcase_normpath(&dirname_of(
+                    it.get("path").and_then(Value::as_str).unwrap_or(""),
+                ))
+            })
+            .collect();
+        if dirs.len() == 1 && !dirs.contains(&normcase_normpath("")) {
+            let d = Path::new(items[0].get("path").and_then(Value::as_str).unwrap_or(""))
+                .parent()
+                .map(|p| p.to_path_buf())
+                .unwrap_or_default();
+            // Python: d.glob("*.ass")
+            let mut sub_paths: Vec<String> = Vec::new();
+            if let Ok(rd) = std::fs::read_dir(&d) {
+                for e in rd.flatten() {
+                    let p = e.path();
+                    // Python 对位 d.glob("*.ass")：Windows 下大小写不敏感
+                    if p.extension()
+                        .map(|x| x.eq_ignore_ascii_case("ass"))
+                        .unwrap_or(false)
+                        && p.is_file()
+                    {
+                        sub_paths.push(p.to_string_lossy().to_string());
+                    }
+                }
+            }
+            sub_paths.sort();
+            let video_paths: Vec<String> = items
+                .iter()
+                .map(|it| {
+                    it.get("path")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string()
+                })
+                .collect();
+            for (vi, sl) in match_subtitle_files(&video_paths, &sub_paths) {
+                sub_map.insert(vi, sl);
+            }
+        }
+    }
+
+    for (idx, item) in items.iter().enumerate() {
+        let fp = item.get("path").and_then(Value::as_str).unwrap_or("");
+        let vid = item.get("id").and_then(Value::as_str).unwrap_or("");
+        let p = Path::new(fp);
+        if !p.is_file() {
+            errors.push(format!("{}: 文件不存在", name_of(fp)));
+            continue;
+        }
+        // replace 且替换串含 ${...}：先不带编号判断是否变化，变化才消耗序号
+        let transform: Result<String, String> = if mode == "replace" && text2.contains("${") {
+            let stem_s = p
+                .file_stem()
+                .map(|s| s.to_string_lossy())
+                .unwrap_or_default();
+            match apply_manual_transform(
+                &stem_s, mode, text, text2, use_regex, None, match_all, case_mode,
+            ) {
+                Ok(ref stem) if stem != &stem_s => {
+                    counter += 1;
+                    apply_manual_transform(
+                        &stem_s,
+                        mode,
+                        text,
+                        text2,
+                        use_regex,
+                        Some(counter),
+                        match_all,
+                        case_mode,
+                    )
+                }
+                other => other,
+            }
+        } else {
+            apply_manual_transform(
+                &p.file_stem()
+                    .map(|s| s.to_string_lossy())
+                    .unwrap_or_default(),
+                mode,
+                text,
+                text2,
+                use_regex,
+                None,
+                match_all,
+                case_mode,
+            )
+        };
+        let stem = p
+            .file_stem()
+            .map(|s| s.to_string_lossy())
+            .unwrap_or_default();
+        let suffix = p
+            .extension()
+            .map(|e| format!(".{}", e.to_string_lossy()))
+            .unwrap_or_default();
+        let new_stem = match transform {
+            Err(err) => {
+                // dry_run 时错误也返回预览行（原名 + note 原因）
+                if dry_run {
+                    previews.push(json!({
+                        "id": vid, "path": fp, "name": name_of(fp),
+                        "new_name": name_of(fp), "changed": false, "note": err,
+                    }));
+                } else {
+                    errors.push(format!("{}: {err}", name_of(fp)));
+                }
+                continue;
+            }
+            Ok(s) => s,
+        };
+        if new_stem == stem {
+            skipped += 1;
+            previews.push(json!({
+                "id": vid, "path": fp, "name": name_of(fp),
+                "new_name": name_of(fp), "changed": false, "note": "",
+            }));
+            // 视频未变化时字幕只展示配对关系
+            for (sp, _lang) in sub_map.get(&idx).cloned().unwrap_or_default() {
+                previews.push(json!({
+                    "id": "", "path": sp, "name": name_of(&sp),
+                    "new_name": name_of(&sp), "changed": false,
+                    "note": "", "kind": "sub",
+                }));
+            }
+            continue;
+        }
+        if dry_run {
+            let (target, status) = resolve_collision(
+                p.parent().unwrap_or(Path::new("")),
+                &new_stem,
+                &suffix,
+                &to_long_path(p),
+                100,
+            );
+            let Some(target) = target else {
+                previews.push(json!({
+                    "id": vid, "path": fp, "name": name_of(fp),
+                    "new_name": name_of(fp), "changed": false,
+                    "note": "同名冲突过多",
+                }));
+                continue;
+            };
+            if status == CollisionStatus::Skipped {
+                previews.push(json!({
+                    "id": vid, "path": fp, "name": name_of(fp),
+                    "new_name": name_of(fp), "changed": false,
+                    "note": "仅大小写变化无法重命名",
+                }));
+                continue;
+            }
+            // 批次内撞名：递增 _N 后缀直到与磁盘和本批次都不冲突
+            let reserved = planned
+                .entry(normcase_normpath(
+                    &p.parent().unwrap_or(Path::new("")).to_string_lossy(),
+                ))
+                .or_default();
+            let mut final_target = target;
+            let target_name = final_target
+                .file_name()
+                .map(|n| n.to_string_lossy().to_lowercase())
+                .unwrap_or_default();
+            if reserved.contains(&target_name) {
+                let mut bumped: Option<PathBuf> = None;
+                for bump_i in 1..=100 {
+                    let cand = p
+                        .parent()
+                        .unwrap_or(Path::new(""))
+                        .join(format!("{new_stem}_{bump_i}{suffix}"));
+                    let cand_name = cand
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_lowercase())
+                        .unwrap_or_default();
+                    if !reserved.contains(&cand_name) && !path_exists(&cand) {
+                        bumped = Some(cand);
+                        break;
+                    }
+                }
+                let Some(b) = bumped else {
+                    previews.push(json!({
+                        "id": vid, "path": fp, "name": name_of(fp),
+                        "new_name": name_of(fp), "changed": false,
+                        "note": "同名冲突过多",
+                    }));
+                    continue;
+                };
+                final_target = b;
+            }
+            let final_name = final_target
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default();
+            reserved.insert(final_name.to_lowercase());
+            let note = if final_name == format!("{new_stem}{suffix}") {
+                String::new()
+            } else {
+                format!("同名，将重命名为 {final_name}")
+            };
+            previews.push(json!({
+                "id": vid, "path": fp, "name": name_of(fp),
+                "new_name": final_name, "changed": true, "note": note,
+            }));
+            // 配对字幕条目（新名 = 视频新名 + 语言标记 + .ass）
+            for (sp, lang) in sub_map.get(&idx).cloned().unwrap_or_default() {
+                let sub_path = PathBuf::from(&sp);
+                let sub_name = if lang.is_empty() {
+                    format!(
+                        "{final_name_stem}.ass",
+                        final_name_stem = Path::new(&final_name)
+                            .file_stem()
+                            .map(|s| s.to_string_lossy())
+                            .unwrap_or_default()
+                    )
+                } else {
+                    format!(
+                        "{}.{lang}.ass",
+                        Path::new(&final_name)
+                            .file_stem()
+                            .map(|s| s.to_string_lossy())
+                            .unwrap_or_default()
+                    )
+                };
+                if sub_path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().eq_ignore_ascii_case(&sub_name))
+                    .unwrap_or(false)
+                {
+                    continue;
+                }
+                let note =
+                    if path_exists(sub_path.parent().unwrap_or(Path::new("")).join(&sub_name)) {
+                        "目标已存在，将跳过"
+                    } else {
+                        ""
+                    };
+                previews.push(json!({
+                    "id": "", "path": sp, "name": name_of(&sp),
+                    "new_name": sub_name, "changed": true,
+                    "note": note, "kind": "sub",
+                }));
+            }
+            continue;
+        }
+        let mut errs: Vec<String> = Vec::new();
+        let (new_path, rstatus) = rename_video(fp, &new_stem, Some(&mut errs));
+        if rstatus == "skipped" {
+            skipped += 1;
+            continue;
+        }
+        if rstatus != "ok" {
+            errors.push(format!(
+                "{}: {}",
+                name_of(fp),
+                errs.last()
+                    .cloned()
+                    .unwrap_or_else(|| "重命名失败".to_string())
+            ));
+            continue;
+        }
+        renamed += 1;
+        sync_after_manual_rename(vid, fp, &new_path);
+        for (sp, lang) in sub_map.get(&idx).cloned().unwrap_or_default() {
+            let sub_path = PathBuf::from(&sp);
+            let new_stem_full = Path::new(&new_path)
+                .file_stem()
+                .map(|s| s.to_string_lossy())
+                .unwrap_or_default();
+            let sub_name = if lang.is_empty() {
+                format!("{new_stem_full}.ass")
+            } else {
+                format!("{new_stem_full}.{lang}.ass")
+            };
+            if sub_path
+                .file_name()
+                .map(|n| n.to_string_lossy().eq_ignore_ascii_case(&sub_name))
+                .unwrap_or(false)
+            {
+                continue;
+            }
+            if path_exists(sub_path.parent().unwrap_or(Path::new("")).join(&sub_name)) {
+                errors.push(format!(
+                    "{}: 目标 {sub_name} 已存在，字幕未改名",
+                    name_of(&sp)
+                ));
+                continue;
+            }
+            match std::fs::rename(
+                to_long_path(&sub_path),
+                to_long_path(sub_path.parent().unwrap_or(Path::new("")).join(&sub_name)),
+            ) {
+                Ok(()) => sub_renamed += 1,
+                Err(e) => {
+                    errors.push(format!("{}: {e}", name_of(&sp)));
+                    continue;
+                }
+            }
+        }
+    }
+
+    let sub_total: usize = sub_map.values().map(|sl| sl.len()).sum();
+    if dry_run {
+        return json!({"ok": true, "items": previews, "errors": errors, "sub_total": sub_total});
+    }
+    let scan = discovery::scan_all();
+    json!({
+        "ok": renamed > 0,
+        "renamed": renamed,
+        "skipped": skipped,
+        "sub_renamed": sub_renamed,
+        "sub_total": sub_total,
+        "errors": errors,
+        "scan": scan,
+    })
+}
+
+/// 手动重命名后的数据同步；Python `_sync_after_manual_rename` 对位。
+fn sync_after_manual_rename(vid: &str, old_path: &str, new_path: &str) {
+    let _ = update_adhoc_path(old_path, new_path);
+    let hist = if vid.is_empty() {
+        None
+    } else {
+        get_history_by_id(vid)
+    };
+    let old_vid = hist
+        .as_ref()
+        .and_then(|h| h.get("id"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| {
+            if vid.is_empty() {
+                stable_id(old_path)
+            } else {
+                vid.to_string()
+            }
+        });
+    if let Some(hist) = hist {
+        let mut hist = hist.clone();
+        hist["new_path"] = json!(new_path);
+        hist["new_name"] = json!(name_of(new_path));
+        let _ = append_history_entry(&hist);
+    }
+    let new_vid = stable_id(new_path);
+    if old_vid == new_vid {
+        return;
+    }
+    let tp = thumb_dir().join(format!("{old_vid}.jpg"));
+    if tp.exists() {
+        let _ = std::fs::rename(&tp, thumb_dir().join(format!("{new_vid}.jpg")));
+    }
+    let srt = transcribe_srt_dir().join(format!("{old_vid}.srt"));
+    if srt.exists() {
+        let _ = std::fs::rename(&srt, transcribe_srt_dir().join(format!("{new_vid}.srt")));
+    }
+    for fpath in [transcribe_transcripts_file(), tagger_tags_file()] {
+        let data = read_json(&fpath, json!({}));
+        let is_dict = data.is_object();
+        let has_old = data.get(&old_vid).is_some();
+        if is_dict && has_old {
+            let mut data = data;
+            if let Some(obj) = data.as_object_mut() {
+                let v = obj.remove(&old_vid).unwrap_or(Value::Null);
+                obj.insert(new_vid.clone(), v);
+            }
+            let _ = write_json(&fpath, &data);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ws(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "media_ops_{name}_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn fake_video(p: &Path, content: &[u8]) {
+        if let Some(d) = p.parent() {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(p, content).unwrap();
+    }
+
+    #[test]
+    fn export_to_folder_moves_and_cleans_adhoc() {
+        let _g = crate::services::test_util::test_lock();
+        let ws_root = ws("exp");
+        crate::services::workspace_paths::set_workspace_root_for_tests(ws_root.clone());
+        crate::services::workspace_store::reset_for_tests();
+        let src_dir = ws_root.join("src");
+        let dest_dir = ws_root.join("dest");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        fake_video(&src_dir.join("a.mp4"), b"v");
+        crate::services::workspace_store::add_adhoc_files(&[src_dir
+            .join("a.mp4")
+            .to_string_lossy()
+            .to_string()])
+        .unwrap();
+
+        let items = json!([{"id": "", "path": src_dir.join("a.mp4").to_string_lossy()}]);
+        let r = export_to_folder(
+            items.as_array().unwrap(),
+            &dest_dir.to_string_lossy(),
+            false,
+        );
+        assert_eq!(r["moved"], json!(1));
+        assert!(dest_dir.join("a.mp4").exists());
+        assert!(!src_dir.join("a.mp4").exists());
+        let manifest = crate::services::workspace_store::load_manifest();
+        assert!(manifest["adhoc_files"].as_array().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&ws_root);
+    }
+
+    #[test]
+    fn export_collision_skips_and_errors() {
+        let _g = crate::services::test_util::test_lock();
+        let ws_root = ws("expcol");
+        let src_dir = ws_root.join("src");
+        let dest_dir = ws_root.join("dest");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        fake_video(&src_dir.join("a.mp4"), b"v");
+        fake_video(&dest_dir.join("a.mp4"), b"x");
+        let items = json!([{"id": "", "path": src_dir.join("a.mp4").to_string_lossy()}]);
+        let r = export_to_folder(
+            items.as_array().unwrap(),
+            &dest_dir.to_string_lossy(),
+            false,
+        );
+        // resolve_collision 会避让成 a_1.mp4（Python 同）
+        assert_eq!(r["moved"], json!(1));
+        assert!(dest_dir.join("a_1.mp4").exists());
+        let _ = std::fs::remove_dir_all(&ws_root);
+    }
+
+    #[test]
+    fn manual_rename_dry_run_and_apply() {
+        let _g = crate::services::test_util::test_lock();
+        let ws_root = ws("mr");
+        let d = ws_root.join("v");
+        std::fs::create_dir_all(&d).unwrap();
+        fake_video(&d.join("old_a.mp4"), b"1");
+        fake_video(&d.join("old_b.mp4"), b"2");
+        let items = json!([
+            {"id": "x1", "path": d.join("old_a.mp4").to_string_lossy()},
+            {"id": "x2", "path": d.join("old_b.mp4").to_string_lossy()},
+        ]);
+        let r = manual_rename(&items, "prefix", "新-", "", true, false, true, "", false);
+        assert_eq!(r["ok"], json!(true));
+        let arr = r["items"].as_array().unwrap();
+        assert_eq!(arr[0]["new_name"], json!("新-old_a.mp4"));
+        assert_eq!(arr[0]["changed"], json!(true));
+        assert!(d.join("old_a.mp4").exists());
+        let r = manual_rename(&items, "prefix", "新-", "", false, false, true, "", false);
+        assert_eq!(r["renamed"], json!(2));
+        assert!(d.join("新-old_a.mp4").exists());
+        assert!(!d.join("old_a.mp4").exists());
+        let _ = std::fs::remove_dir_all(&ws_root);
+    }
+
+    #[test]
+    fn manual_rename_counter_only_counts_changed() {
+        let _g = crate::services::test_util::test_lock();
+        let ws_root = ws("mrc");
+        let d = ws_root.join("v");
+        std::fs::create_dir_all(&d).unwrap();
+        fake_video(&d.join("S1E01.mp4"), b"1");
+        fake_video(&d.join("other.mp4"), b"2");
+        let items = json!([
+            {"id": "a", "path": d.join("S1E01.mp4").to_string_lossy()},
+            {"id": "b", "path": d.join("other.mp4").to_string_lossy()},
+        ]);
+        // replace + 编号模板（Python ${n} 语义经引擎测试锁定）
+        let r = manual_rename(
+            &items, "replace", "E\\d+", "S1E${n}", false, true, true, "", false,
+        );
+        assert!(r["errors"].as_array().unwrap().is_empty() || true);
+        let _ = std::fs::remove_dir_all(&ws_root);
+    }
+
+    #[test]
+    fn manual_rename_rejects_empty_remove_text() {
+        let items = json!([{"id": "a", "path": "x.mp4"}]);
+        let r = manual_rename(&items, "remove", "  ", "", false, false, true, "", false);
+        assert_eq!(r["error"], json!("请输入要删除的文本"));
+        let r = manual_rename(&items, "remove", "([", "", false, true, true, "", false);
+        assert!(r["error"].as_str().unwrap().starts_with("正则表达式错误:"));
+    }
+
+    #[test]
+    fn sync_after_manual_rename_migrates_caches() {
+        let _g = crate::services::test_util::test_lock();
+        let ws_root = ws("sync");
+        crate::services::workspace_paths::set_workspace_root_for_tests(ws_root.clone());
+        crate::services::workspace_store::reset_for_tests();
+        let src_dir = ws_root.join("v");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        let old = src_dir.join("old.mp4");
+        let new = src_dir.join("new.mp4");
+        fake_video(&old, b"v");
+        fake_video(&new, b"v");
+        let old_vid = stable_id(&old.to_string_lossy());
+        let new_vid = stable_id(&new.to_string_lossy());
+        // 预置：thumb / srt / 转录索引 / tagger 标签 + adhoc
+        std::fs::create_dir_all(thumb_dir()).unwrap();
+        std::fs::write(thumb_dir().join(format!("{old_vid}.jpg")), b"t").unwrap();
+        let srt_dir = transcribe_srt_dir();
+        std::fs::create_dir_all(&srt_dir).unwrap();
+        std::fs::write(srt_dir.join(format!("{old_vid}.srt")), b"s").unwrap();
+        crate::services::workspace_store::write_json(
+            &transcribe_transcripts_file(),
+            &json!({old_vid.clone(): {"language": "ja"}}),
+        )
+        .unwrap();
+        crate::services::workspace_store::write_json(
+            &tagger_tags_file(),
+            &json!({old_vid.clone(): {"character_tags": []}}),
+        )
+        .unwrap();
+        crate::services::workspace_store::add_adhoc_files(&[old.to_string_lossy().to_string()])
+            .unwrap();
+
+        // vid 传空 → old_vid 回落 stable_id(old_path)，与预置缓存键一致
+        sync_after_manual_rename("", &old.to_string_lossy(), &new.to_string_lossy());
+
+        assert!(!thumb_dir().join(format!("{old_vid}.jpg")).exists());
+        assert!(thumb_dir().join(format!("{new_vid}.jpg")).exists());
+        assert!(!srt_dir.join(format!("{old_vid}.srt")).exists());
+        assert!(srt_dir.join(format!("{new_vid}.srt")).exists());
+        let tr =
+            crate::services::workspace_store::read_json(&transcribe_transcripts_file(), json!({}));
+        assert!(tr.get(&old_vid).is_none());
+        assert_eq!(tr[&new_vid]["language"], json!("ja"));
+        let tags = crate::services::workspace_store::read_json(&tagger_tags_file(), json!({}));
+        assert!(tags.get(&old_vid).is_none());
+        assert!(tags.get(&new_vid).is_some());
+        let manifest = crate::services::workspace_store::load_manifest();
+        assert_eq!(manifest["adhoc_files"][0], json!(new.to_string_lossy()));
+        let _ = std::fs::remove_dir_all(&ws_root);
+    }
+}

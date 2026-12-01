@@ -1,0 +1,13 @@
+# Rust
+/target/
+**/*.rs.bk
+
+# Tauri 生成物
+src-tauri/gen/
+
+# 引擎测试产物（golden fixtures 中的视频副本不进仓）
+crates/hammy-engine/tests/fixtures/golden/work/
+
+# 本地临时
+*.log
+__pycache__/

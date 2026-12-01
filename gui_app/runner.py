@@ -169,7 +169,6 @@ def build_engine_config(cfg_dict: Dict[str, Any],
     cfg.frames_per_point = safe_get(video, "frames_per_point", cfg.frames_per_point)
     cfg.frame_max_side = safe_get(video, "frame_max_side", cfg.frame_max_side)
     cfg.frame_time_tags = safe_get(video, "frame_time_tags", cfg.frame_time_tags)
-    cfg.frame_extract_mode = str(video.get("frame_extract_mode", cfg.frame_extract_mode) or "auto")
 
     naming = _section("naming")
     cfg.naming_mode = str(naming.get("naming_mode", cfg.naming_mode) or "date")

@@ -52,7 +52,7 @@ function renderSources() {
   const fx = document.createElement('button');
   fx.className = 'src-action';
   fx.innerHTML = '格式修复';
-  fx.dataset.tip = '补全无后缀视频，待处理流式封装视频转 MP4';
+  fx.dataset.tip = '补全无后缀视频，待处理弱索引封装视频转 MP4';
   fx.onclick = openFormatFix;
   fx.classList.toggle('has-fix', (state.stream || []).length > 0);
   actions.appendChild(fx);
@@ -601,7 +601,7 @@ function renderFixResult(renamedList, skipList, converted, mp4Cnt, mkvCnt, skipp
   const lines = [];
   if (renamedList.length) lines.push(`已补全 ${renamedList.length} 个后缀`);
   if (converted.length) {
-    lines.push(`已转换 ${converted.length} 个流式封装视频（MP4 ${mp4Cnt}${mkvCnt ? ` · MKV ${mkvCnt}` : ''}）`);
+    lines.push(`已转换 ${converted.length} 个弱索引封装视频（MP4 ${mp4Cnt}${mkvCnt ? ` · MKV ${mkvCnt}` : ''}）`);
   }
   if (!lines.length) lines.push('未执行任何修复');
   let html = `<div>${lines.map(esc).join('，')}</div>`;

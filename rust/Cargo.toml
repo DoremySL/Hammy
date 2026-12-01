@@ -1,0 +1,44 @@
+[workspace]
+resolver = "2"
+members = ["crates/hammy-engine", "crates/hammy-infra", "crates/hammy-app", "src-tauri"]
+
+[workspace.package]
+edition = "2024"
+version = "0.3.2"
+license = "MIT"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+# preserve_order：Python dict 插入序即文件内容（config.json 键序契约，
+# 计划书 §7.3）；同时 json! 字面量顺序与 Python dict 字面量一致。
+# float_roundtrip：浮点解析正确舍入（golden 对拍要求 Python JSON 浮点位级一致）
+serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
+thiserror = "2"
+log = { version = "0.4", features = ["std"] }
+walkdir = "2"
+unicode-normalization = "0.1"
+fancy-regex = "0.14"
+md-5 = "0.10"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+filetime = "0.2"
+base64 = "0.22"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Storage",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+    "Win32_Graphics_Dwm",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Shell",
+] }
+
+# 对齐 hammy-tauri-0.2.2 的 release 配置：opt-level="s" + fat LTO + CGU1 +
+# panic=abort + strip，exe 体积 ~20MB → ~8MB。panic=abort 使 catch_unwind
+# 兜底失效（runner/installer 的异常归一退化为崩溃日志+退出），属已登记偏差
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = "s"
+panic = "abort"
+strip = true

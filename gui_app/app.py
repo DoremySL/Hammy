@@ -108,15 +108,17 @@ except ImportError:
 
 from gui_app.api import Api
 from gui_app.env import check_all_startup_deps
+from gui_app.workspace_paths import PROBE_KF_CACHE_FILE
 from gui_app.workspace_store import clear_sources, ensure_workspace
 from gui_app import ui_loader
+from batch_rename.video import init_probe_cache
 
 # ── 配置 ──
 WINDOW_TITLE = "Hammy"
 WINDOW_WIDTH = 1280
 WINDOW_HEIGHT = 860
 
-HTML_PATH = SCRIPT_DIR / "ui" / "index.html"
+HTML_PATH = APP_ROOT / "ui" / "index.html"
 
 
 # ── 启动期依赖检测 ──
@@ -232,6 +234,7 @@ def _init_workspace() -> str:
         sys.exit(1)
 
     ensure_workspace()
+    init_probe_cache(str(PROBE_KF_CACHE_FILE))
     # 启动时清空源记录（缩略图/NFO 保留）
     try:
         clear_sources()
@@ -340,8 +343,8 @@ def _bind_window_events(window, api: "Api"):
 
 
 def _find_window_icon_file():
-    """任务栏/标题栏图标：与托盘同一查找规则（gui_app/ui 下 hammy.ico / icon.ico）。"""
-    uidir = SCRIPT_DIR / "ui"
+    """任务栏/标题栏图标：与托盘同一查找规则（应用根目录 ui 下 hammy.ico / icon.ico）。"""
+    uidir = APP_ROOT / "ui"
     for name in ("hammy.ico", "icon.ico"):
         p = uidir / name
         if p.is_file():

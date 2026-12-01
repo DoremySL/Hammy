@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import sys
 import threading
-from pathlib import Path
 
 _WINDOW_TITLE = "Hammy"  # 与 app.WINDOW_TITLE 一致（避免循环导入）
 
@@ -33,10 +32,11 @@ def _find_hwnd() -> int | None:
 
 
 def _load_icon_image():
-    """托盘图标：优先 gui_app/ui 下的 hammy.ico / icon.ico，否则生成占位图。"""
+    """托盘图标：优先应用根目录 ui 下的 hammy.ico / icon.ico，否则生成占位图。"""
     from PIL import Image, ImageDraw, ImageFont
 
-    uidir = Path(__file__).resolve().parent / "ui"
+    from .env import APP_ROOT
+    uidir = APP_ROOT / "ui"
     for name in ("hammy.ico", "icon.ico"):
         p = uidir / name
         if p.is_file():

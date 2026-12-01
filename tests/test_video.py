@@ -7,13 +7,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import unittest
 
 from batch_rename import video as video_mod
+from batch_rename.config import Config
 from batch_rename.video import (select_point_samples,
                                 _parse_frame_rate, _parse_format,
                                 _anchor_keyframe_indices,
-                                _kf_from_csv_line, _point_regions,
-                                _probe_keyframes_intervals,
-                                _write_ffconcat_script,
-                                _PROBE_KEYFRAMES_TIMEOUT_SEC, probe_video)
+                                _kf_from_csv_line, _point_positions, _point_regions,
+                                _probe_meta, _staggered_keyframe_probe,
+                                _write_ffconcat_script)
 
 
 class TestParseFormatCreationTime(unittest.TestCase):
@@ -52,24 +52,15 @@ class TestParseFrameRate(unittest.TestCase):
 
 
 class TestSelectPointSamplesNoKeyframes(unittest.TestCase):
-    """无关键帧/空分区：同一套点位分区，补普通帧位置。"""
+    """无关键帧/空分区：跳过该点位，不补普通帧。"""
 
-    def test_per_point_one_uses_point_positions(self):
-        ts = [t for t, _ in select_point_samples(100.0, [], 5, 1)]
-        self.assertEqual([round(t, 3) for t in ts], [0.0, 25.0, 50.0, 75.0, 99.967])
+    def test_no_keyframes_no_samples(self):
+        self.assertEqual(select_point_samples(100.0, [], 5, 1), [])
+        self.assertEqual(select_point_samples(100.0, [], 5, 3), [])
 
-    def test_per_point_multi_even_inside_region(self):
-        ts = [t for t, _ in select_point_samples(100.0, [], 5, 3)]
-        self.assertEqual([round(t, 2) for t in ts],
-                         [1.25, 2.5, 3.75, 22.5, 25.0, 27.5, 47.5, 50.0, 52.5,
-                          72.5, 75.0, 77.5, 96.25, 97.5, 98.75])
-        self.assertEqual([pi for _, pi in select_point_samples(100.0, [], 5, 3)],
-                         [0] * 3 + [1] * 3 + [2] * 3 + [3] * 3 + [4] * 3)
-
-    def test_mixed_regions_kf_and_fill(self):
+    def test_mixed_regions_kf_and_skip(self):
         s = select_point_samples(100.0, [1.0], 5, 1)
-        self.assertEqual([(round(t, 3), pi) for t, pi in s],
-                         [(1.0, 0), (25.0, 1), (50.0, 2), (75.0, 3), (99.967, 4)])
+        self.assertEqual(s, [(1.0, 0)])
 
     def test_no_duration_uniform_over_keyframes(self):
         self.assertEqual(select_point_samples(0.0, [2.0, 4.0, 6.0, 8.0], 3, 1),
@@ -100,90 +91,6 @@ class TestKfFromCsvLine(unittest.TestCase):
         self.assertIsNone(_kf_from_csv_line(b"-0.5,K"))
 
 
-class TestProbeKeyframesIntervals(unittest.TestCase):
-    def test_duration_nonpositive(self):
-        self.assertEqual(
-            _probe_keyframes_intervals("Z:\\a.mkv", 0.0, 10, threading.Event()), [])
-
-    def test_parses_and_dedups(self):
-        out = b"1.0,K_\n2.0,__\n3.0,K_\n1.0,K_\n"
-        with mock.patch.object(video_mod, "run_subprocess_with_cancel",
-                               return_value=(0, out, b"")):
-            kf = _probe_keyframes_intervals("Z:\\a.mkv", 100.0, 10, threading.Event())
-        self.assertEqual(kf, [1.0, 3.0])
-
-    def test_none_stdout(self):
-        with mock.patch.object(video_mod, "run_subprocess_with_cancel",
-                               return_value=(None, None, None)):
-            self.assertEqual(
-                _probe_keyframes_intervals("Z:\\a.mkv", 100.0, 10,
-                                           threading.Event()), [])
-
-    def test_start_time_converted_at_boundary(self):
-        # 非零 start_time：位置按 pts 换入，出口换回内容时间
-        out = b"101.442,K_\n103.442,K_\n"
-        specs = []
-
-        def fake_run(cmd, timeout, stop_event):
-            specs.append(cmd[cmd.index("-read_intervals") + 1])
-            return 0, out, b""
-
-        with mock.patch.object(video_mod, "run_subprocess_with_cancel",
-                               side_effect=fake_run):
-            kf = _probe_keyframes_intervals("Z:\\a.ts", 90.0, 10, threading.Event(),
-                                            start_time=1.442)
-        self.assertEqual(specs, ["1.442%+90.000"])
-        self.assertEqual(kf, [100.0, 102.0])
-
-    def _read_intervals(self, duration, points, anchors=None):
-        specs = []
-
-        def fake_run(cmd, timeout, stop_event):
-            spec = cmd[cmd.index("-read_intervals") + 1]
-            specs.append(spec)
-            if spec.endswith("%+0.001"):
-                if anchors is None:
-                    return (0, b"", b"")  # 模拟锚点定位失败
-                return (0, "".join(f"{a:.3f},K__\n" for a in anchors).encode(), b"")
-            return (0, b"", b"")
-
-        with mock.patch.object(video_mod, "run_subprocess_with_cancel",
-                               side_effect=fake_run):
-            _probe_keyframes_intervals("Z:\\a.mkv", duration, points,
-                                       threading.Event())
-        return specs
-
-    def test_short_video_windows_merge_to_one(self):
-        # 90s、10 点位 → 单区间整段直读（EOF 截断）
-        specs = self._read_intervals(90.0, 10)
-        self.assertEqual(specs, ["0.000%+90.000"])
-
-    def test_long_video_reads_from_anchors(self):
-        # 1000s、5 点位：先锚点定位，再从锚点精确读到分区右界
-        specs = self._read_intervals(1000.0, 5,
-                                      anchors=[0.0, 205.0, 455.0, 705.0, 955.0])
-        self.assertEqual(specs[0],
-                         "0.000%+0.001,208.333%+0.001,458.333%+0.001,"
-                         "708.333%+0.001,958.333%+0.001")
-        self.assertEqual(
-            specs[-1], "0.000%+41.717,205.000%+86.717,455.000%+86.717,"
-                       "705.000%+86.717,955.000%+45.050")
-
-    def test_anchor_mismatch_falls_back_to_doubled(self):
-        # 锚点定位失败 → 时长翻倍兜底
-        specs = self._read_intervals(1000.0, 5)
-        self.assertEqual(
-            specs[-1], "0.000%+83.333,208.333%+166.667,458.333%+166.667,"
-                       "708.333%+166.667,958.333%+83.333")
-
-    def test_radius_independent_of_frame_quota(self):
-        # 分区半径只由点位间距决定（间距 250s → 半径 = 间距/6），与每点帧数无关
-        regions = _point_regions(1000.0, 5)
-        self.assertEqual([(round(lo, 3), round(hi, 3)) for _, _, lo, hi in regions],
-                         [(0.0, 41.667), (208.333, 291.667), (458.333, 541.667),
-                          (708.333, 791.667), (958.333, 1000.0)])
-
-
 class TestPointRegions(unittest.TestCase):
     def test_short_video_tiles(self):
         # 20s、5 点位：间距 5s，半径 2.5s，分区连续且互斥
@@ -197,6 +104,13 @@ class TestPointRegions(unittest.TestCase):
         regions = _point_regions(6.0, 1)
         self.assertEqual([(round(lo, 3), round(hi, 3)) for _, _, lo, hi in regions],
                          [(0.0, 6.0)])
+
+    def test_radius_independent_of_frame_quota(self):
+        # 分区半径只由点位间距决定（间距 250s → 半径 = 间距/6），与每点帧数无关
+        regions = _point_regions(1000.0, 5)
+        self.assertEqual([(round(lo, 3), round(hi, 3)) for _, _, lo, hi in regions],
+                         [(0.0, 41.667), (208.333, 291.667), (458.333, 541.667),
+                          (708.333, 791.667), (958.333, 1000.0)])
 
     def test_radius_grows_with_spacing(self):
         # 30min、9 点位：间距 225s → 半径 = 间距/6 = 37.5s（未顶格）
@@ -241,18 +155,15 @@ class TestSelectPointSamples(unittest.TestCase):
         self.assertEqual(ts, [(0.0, 0), (50.5, 1), (99.0, 2)])
 
     def test_short_video_points_do_not_collapse(self):
-        # 20s、5 点位：分区互斥，关键帧按最近点位归属；末分区无关键帧补普通帧位
+        # 20s、5 点位：分区互斥，关键帧按最近点位归属；末分区无关键帧跳过
         ts = select_point_samples(20.0, [0.0, 5.0, 10.0, 15.0], 5, 3)
         self.assertEqual([(round(t, 3), pi) for t, pi in ts],
-                         [(0.0, 0), (5.0, 1), (10.0, 2), (15.0, 3),
-                          (18.125, 4), (18.75, 4), (19.375, 4)])
+                         [(0.0, 0), (5.0, 1), (10.0, 2), (15.0, 3)])
 
-    def test_gap_filter_falls_back_to_fill(self):
-        # 20s/3 点位相邻分区共享边界：区域 1 唯一关键帧与 4.9 间隔不足 1s → 被过滤回退普通帧位
+    def test_gap_filter_skips_partition(self):
+        # 20s/3 点位相邻分区共享边界：区域 1 唯一关键帧与 4.9 间隔不足 1s → 被过滤后跳过
         ts = select_point_samples(20.0, [4.9, 5.2], 3, 2)
-        self.assertEqual([(round(t, 3), pi) for t, pi in ts],
-                         [(4.9, 0), (8.333, 1), (11.667, 1),
-                          (16.667, 2), (18.333, 2)])
+        self.assertEqual(ts, [(4.9, 0)])
 
     def test_no_duration_gap_filter(self):
         # duration 缺失：关键帧先经 1s 间隔过滤再分配点位
@@ -282,26 +193,75 @@ class TestWriteFfconcatScript(unittest.TestCase):
                       self._read(script))
 
 
-class TestProbeVideoSampling(unittest.TestCase):
-    def test_sampling_probe_used(self):
+class TestProbeMeta(unittest.TestCase):
+    def test_parses_meta(self):
         meta_json = json.dumps(
-            {"format": {"duration": "90.0", "format_name": "matroska"}}).encode()
-        calls = []
+            {"format": {"duration": "90.0", "format_name": "matroska"},
+             "streams": []}).encode()
+        with mock.patch.object(video_mod, "run_subprocess_with_cancel",
+                               return_value=(0, meta_json, b"")):
+            meta = _probe_meta("Z:\\a.mkv", threading.Event())
+        self.assertEqual(meta["duration"], 90.0)
+
+    def test_nonzero_rc_returns_empty(self):
+        with mock.patch.object(video_mod, "run_subprocess_with_cancel",
+                               return_value=(1, b"{}", b"")):
+            self.assertEqual(_probe_meta("Z:\\a.mkv", threading.Event()), {})
+
+    def test_cancel_returns_empty(self):
+        with mock.patch.object(video_mod, "run_subprocess_with_cancel",
+                               return_value=(None, None, None)):
+            self.assertEqual(_probe_meta("Z:\\a.mkv", threading.Event()), {})
+
+
+class TestStaggeredKeyframeProbe(unittest.TestCase):
+    def test_targets_and_coordinates(self):
+        cfg = Config(sampling_points=2, frames_per_point=3)  # 每点位 n=4 个目标
+        specs = []
 
         def fake_run(cmd, timeout, stop_event):
-            calls.append((cmd, timeout))
-            if "-read_intervals" not in cmd:
-                return 0, meta_json, b""
-            return 0, b"1.0,K_\n5.0,K_\n", b""
+            specs.append(cmd[cmd.index("-read_intervals") + 1])
+            return 0, b"101.442,K_\n151.442,K_\n", b""
 
         with mock.patch.object(video_mod, "run_subprocess_with_cancel",
                                side_effect=fake_run):
-            info, kf = probe_video("Z:\\a.mkv", threading.Event(), 10)
-        self.assertEqual(info["duration"], 90.0)
-        self.assertEqual(kf, [1.0, 5.0])
-        self.assertEqual(len(calls), 2)  # 90s 单区间：元数据 + 整段直读
-        self.assertIn("-read_intervals", calls[1][0])
-        self.assertEqual(calls[1][1], _PROBE_KEYFRAMES_TIMEOUT_SEC)
+            kf = _staggered_keyframe_probe("Z:\\a.ts", cfg, threading.Event(),
+                                           100.0, 1.442)
+        self.assertEqual(kf, [100.0, 150.0])
+        # 2 个分区 × 4 个目标，坐标换算为容器 pts
+        self.assertEqual(len(specs[0].split(",")), 8)
+        self.assertTrue(specs[0].startswith("1.442%+#3"))
+        self.assertTrue(specs[0].endswith("101.442%+#3"))
+
+    def test_probe_failure_returns_none(self):
+        cfg = Config(sampling_points=2, frames_per_point=3)
+        with mock.patch.object(video_mod, "run_subprocess_with_cancel",
+                               return_value=(1, b"", b"")):
+            self.assertIsNone(_staggered_keyframe_probe("Z:\\a.mkv", cfg,
+                                                        threading.Event(), 100.0, 0.0))
+
+    def _targets(self, cfg, duration, start_time):
+        specs = []
+
+        def fake_run(cmd, timeout, stop_event):
+            specs.append(cmd[cmd.index("-read_intervals") + 1])
+            return 0, b"", b""
+
+        with mock.patch.object(video_mod, "run_subprocess_with_cancel",
+                               side_effect=fake_run):
+            _staggered_keyframe_probe("Z:\\a.ts", cfg, threading.Event(),
+                                      duration, start_time)
+        return [round(float(x.split("%")[0]) - start_time, 3)
+                for x in specs[0].split(",")]
+
+    def test_point_itself_probed(self):
+        # 每点一帧时点位本身必须被探测，否则取到的是分区边缘关键帧
+        targets = self._targets(Config(sampling_points=7, frames_per_point=1),
+                                3600.0, 1.442)
+        for p in _point_positions(3600.0, 7):
+            self.assertIn(round(p, 3), targets)
+        # 5 个内部点位各 3 个目标 + 两端点位各 2 个（点位与端点重合已去重）
+        self.assertEqual(len(targets), 19)
 
 
 if __name__ == "__main__":

@@ -1,8 +1,8 @@
 """UI 装配：把 ui/ 目录资源拼接进 index.html 模板。"""
 
-from pathlib import Path
+from .env import APP_ROOT
 
-UI_DIR = Path(__file__).resolve().parent / "ui"
+UI_DIR = APP_ROOT / "ui"
 INDEX_PATH = UI_DIR / "index.html"
 CSS_PATH = UI_DIR / "styles.css"
 JS_DIR = UI_DIR / "js"

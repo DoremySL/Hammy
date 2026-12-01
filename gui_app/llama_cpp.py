@@ -1315,13 +1315,6 @@ def launch(model_path: str, params: Dict[str, Any], log_fn=None,
             return {"ok": False, "cancelled": True, "error": "启动已手动停止"}
         return {"ok": False, "error": fail_msg}
     log_fn("模型加载完成，服务已就绪。")
-    # 记录生效 -np，供本地推理集成接管 ai_workers
-    try:
-        from .config_store import update_llama_config
-        update_llama_config(
-            lambda c: c.update(parallel=safe_int(merged.get("parallel"), DEFAULTS["parallel"])))
-    except Exception:
-        pass
     with _state_lock:
         _llama_state["starting"] = False   # 健康检查通过 → 「运行中」
     _notify_state_change()

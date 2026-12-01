@@ -28,32 +28,30 @@ def _noise(size):
 
 class TestSelectPointSamples(unittest.TestCase):
     def test_window_sampling_with_point_index(self):
-        # duration=100, 5 点位 → positions [0,25,50,75,100], half=5
+        # duration=100, 5 点位 → positions [0,25,50,75,100], half=5；点位 75 无关键帧跳过
         s = select_point_samples(100.0, [1.0, 24.9, 51.0, 99.0], 5, 1)
-        self.assertEqual(s, [(1.0, 0), (24.9, 1), (51.0, 2), (75.0, 3), (99.0, 4)])
+        self.assertEqual(s, [(1.0, 0), (24.9, 1), (51.0, 2), (99.0, 4)])
 
-    def test_empty_window_filled_with_frame_position(self):
-        # 点位 75 分区无关键帧 → 补点位位置
+    def test_empty_window_skipped(self):
+        # 点位 75 分区无关键帧 → 跳过，不补普通帧
         s = select_point_samples(100.0, [1.0, 24.9, 51.0, 99.0], 5, 1)
-        self.assertIn((75.0, 3), s)
+        self.assertNotIn((75.0, 3), s)
 
     def test_per_point_one_takes_nearest(self):
-        # 点位 50 附近两个关键帧 → 取最近者；空分区补点位位置
+        # 点位 50 附近两个关键帧 → 取最近者；空分区跳过
         s = select_point_samples(100.0, [45.0, 53.0], 3, 1)
-        self.assertEqual([(round(t, 3), pi) for t, pi in s],
-                         [(0.0, 0), (53.0, 1), (99.967, 2)])
+        self.assertEqual([(round(t, 3), pi) for t, pi in s], [(53.0, 1)])
 
     def test_per_point_multi_uses_anchors(self):
         self.assertEqual(_anchor_keyframe_indices(4, 2), [0, 3])
         s = select_point_samples(100.0, [45.0, 46.5, 53.5, 55.0], 3, 2)
         self.assertEqual([(round(t, 3), pi) for t, pi in s],
-                         [(2.778, 0), (5.556, 0), (45.0, 1), (55.0, 1),
-                          (94.444, 2), (97.222, 2)])
+                         [(45.0, 1), (55.0, 1)])
 
     def test_boundary_belongs_to_later_point(self):
-        # 10.0 是点位 1/2 分区的边界 → 归后一个点位；空分区补点位位置
+        # 10.0 是点位 1/2 分区的边界 → 归后一个点位；其余分区跳过
         s = select_point_samples(10.0, [10.0], 3, 1)
-        self.assertEqual(s, [(0.0, 0), (5.0, 1), (10.0, 2)])
+        self.assertEqual(s, [(10.0, 2)])
 
     def test_dense_keyframes_stay_chronological(self):
         # 60s、10 点位、每 2s 一个关键帧：输出升序，且每个点位都有帧
@@ -64,17 +62,13 @@ class TestSelectPointSamples(unittest.TestCase):
         self.assertEqual(points, sorted(points))
         self.assertEqual(len(set(points)), 10)
 
-    def test_no_keyframes_fill_point_positions(self):
-        # 8s、5 点位：同套点位分区补普通帧位置，尾点内收防越过末帧
-        s = select_point_samples(8.0, [], 5, 1)
-        self.assertEqual([(round(t, 3), pi) for t, pi in s],
-                         [(0.0, 0), (2.0, 1), (4.0, 2), (6.0, 3), (7.967, 4)])
+    def test_no_keyframes_skips_all(self):
+        # 8s、5 点位：无关键帧 → 全部点位跳过
+        self.assertEqual(select_point_samples(8.0, [], 5, 1), [])
 
-    def test_keyframes_outside_regions_fill_positions(self):
-        # 关键帧全部落在分区间隙 → 各分区补点位位置
-        s = select_point_samples(100.0, [50.0], 2, 1)
-        self.assertEqual([(round(t, 3), pi) for t, pi in s],
-                         [(0.0, 0), (99.967, 1)])
+    def test_keyframes_outside_regions_skipped(self):
+        # 关键帧全部落在分区间隙 → 各分区跳过
+        self.assertEqual(select_point_samples(100.0, [50.0], 2, 1), [])
 
     def test_invariant_ascending_and_monotonic(self):
         s = select_point_samples(90.0, [2.0, 30.5, 60.0, 60.9, 89.0], 4, 1)
@@ -184,6 +178,13 @@ class TestPreprocessDedup(unittest.TestCase):
                   self._frame(2.0, 0, b), self._frame(3.0, 1, a)]
         out = preprocess_frames(frames)
         self.assertEqual([f.ts for f in out], [0.0, 2.0, 3.0])
+
+    def test_black_first_keeps_later_frames(self):
+        # 点位首个关键帧为黑帧 → 剔除后仍能取到该点位的存活帧
+        black = Image.new("RGB", (320, 180), (0, 0, 0))
+        frames = [self._frame(49.0, 2, black), self._frame(50.5, 2, _noise((320, 180)))]
+        out = per_point_frames(preprocess_frames(frames))
+        self.assertEqual([f.ts for f in out], [50.5])
 
 
 class TestPerPointFrames(unittest.TestCase):

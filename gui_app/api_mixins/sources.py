@@ -377,9 +377,9 @@ class SourcesMixin:
             return {"error": f"扫描失败: {e}"}
         items: List[Dict[str, Any]] = []
         for e in extensionless:
-            # 检出流式封装 → 直接转换
+            # 检出弱索引封装 → 直接转换
             items.append({**e, "size_str": fmt_size(e.get("size", 0)),
-                          "convert": bool(e.get("ok")) and e.get("ext") in format_fix.STREAM_EXTS})
+                          "convert": bool(e.get("ok")) and e.get("ext") in format_fix.CONVERT_EXTS})
         for e in discovery.scan_all().get("stream", []):
             items.append({"path": e["path"], "name": e["name"], "dir": e["dir"],
                           "size": e.get("size", 0),
@@ -418,7 +418,7 @@ class SourcesMixin:
         done = discovery.processed_paths()
         if os.path.normcase(os.path.normpath(path)) in done:
             return {"ok": False, "skipped": True, "reason": "已处理，跳过"}
-        return format_fix.convert_ts(path)
+        return format_fix.convert_container(path)
 
     def cancel_format_fix(self) -> Dict[str, Any]:
         format_fix.request_cancel()
