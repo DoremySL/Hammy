@@ -529,7 +529,7 @@ pub fn install_dependencies(
             "当前模型已设为: {}",
             model_meta(model).map(|m| m.title).unwrap_or(""),
         )),
-        Err(e) => log(&format!("设置当前模型失败（忽略）: {e}")),
+        Err(e) => log(&format!("设置当前模型失败，继续安装: {e}")),
     }
     log("━━ 全部完成 ━━");
     json!({"ok": true, "error": null})

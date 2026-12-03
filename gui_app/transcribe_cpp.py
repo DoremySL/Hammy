@@ -307,7 +307,7 @@ def install_dependencies(pypi_mirror: str = DEFAULT_PYPI_MIRROR,
         update_transcribe_config(lambda c: c.update(model=model, inject_model=model))
         _log(f"当前模型已设为: {TRANSCRIBE_MODELS[model]['title']}", log_fn)
     except Exception as e:
-        _log(f"设置当前模型失败（忽略）: {e}", log_fn)
+        _log(f"设置当前模型失败，继续安装: {e}", log_fn)
     _log("━━ 全部完成 ━━", log_fn)
     return {"ok": True, "error": None}
 

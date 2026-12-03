@@ -717,7 +717,7 @@ def _log_network_fallback(log_fn) -> None:
     log_fn("网络原因导致失败时，请稍后再试；也可手动下载解压安装：")
     log_fn("打开 https://github.com/ggml-org/llama.cpp/releases 下载对应 zip"
            "（cuda 预编译包，内含 llama-server.exe）")
-    log_fn(f"解压后放入 {LLAMA_DIR} 文件夹，重新打开设置刷新状态即可（即「手动安装」模式）。")
+    log_fn(f"解压后放入 {LLAMA_DIR} 文件夹，重新打开设置刷新状态即可。")
 
 
 def _normalize_layout(target: Path) -> bool:
@@ -852,7 +852,7 @@ def install(build_sel: str, log_fn=None, proxy: str = "",
         log_fn(f"开始安装 llama.cpp（{ch['tag']} · {tag}）…")
         _check_cancel()
         if proxy:
-            log_fn(f"下载将使用加速代理：{proxy}（构建列表仍从官方获取）")
+            log_fn(f"下载将使用加速代理：{proxy}")
 
         items = [{"url": _proxy_url(proxy, build["precompiled_url"]),
                   "filename": pre_zip.name,
@@ -888,7 +888,7 @@ def install(build_sel: str, log_fn=None, proxy: str = "",
             _log_network_fallback(log_fn)
             if proxy:
                 # 代理只作用于下载：超时/失败时大概率是代理站本身失效
-                log_fn(f"提示：当前加速代理站 {proxy} 可能已失效或暂时不稳定（下载超时多为代理失效）。")
+                log_fn(f"提示：当前加速代理站 {proxy} 可能已失效或暂时不稳定。")
                 log_fn("可用浏览器/搜索引擎搜索「GitHub 加速代理」查找最新可用地址，")
                 log_fn("回到安装弹窗的「加速代理地址」中换一个再试；也可改用「GitHub 直连」或「手动安装」。")
             return {"ok": False, "error": f"下载失败: {errs or r.get('error') or '未知错误'}"}
@@ -902,7 +902,7 @@ def install(build_sel: str, log_fn=None, proxy: str = "",
             with zipfile.ZipFile(cu_zip) as z:
                 z.extractall(LLAMA_DIR)
         else:
-            log_fn("（该版本无独立 cudart 包，跳过）")
+            log_fn("该版本无独立 cudart 包，跳过")
 
         if not _normalize_layout(LLAMA_DIR):
             return {"ok": False, "error": "解压后未找到 llama-server.exe，目录结构可能异常"}
@@ -930,7 +930,7 @@ def remove(log_fn=None) -> Dict[str, Any]:
     try:
         stop(log_fn=log_fn)
     except Exception as e:
-        log_fn(f"停止服务时出错（继续尝试删除）: {e}")
+        log_fn(f"停止服务时出错，继续删除: {e}")
 
     if LLAMA_DIR.is_dir():
         last_err: Optional[Exception] = None

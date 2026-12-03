@@ -50,9 +50,9 @@ function renderTermsTab(lib) {
             <span id="tm-mode-seg" class="mode-switch">
               <button type="button" class="pill clickable${state.tmMode === 'off' ? ' active' : ''}" data-mode="off" data-tip="词条库不参与分析">关闭</button>
               <span class="pill-sep"></span>
-              <button type="button" class="pill clickable${state.tmMode === 'on' ? ' active' : ''}" data-mode="on" data-tip="按文件名与角色词条做字面检索，命中词条注入首轮提示词，只跑一轮">开启</button>
+              <button type="button" class="pill clickable${state.tmMode === 'on' ? ' active' : ''}" data-mode="on" data-tip="按文件名与角色词条做字面检索，命中词条注入提示词">开启</button>
               <span class="pill-sep"></span>
-              <button type="button" class="pill clickable${state.tmMode === 'enhanced' ? ' active' : ''}" data-mode="enhanced" data-tip="在开启档基础上，第二轮用嵌入模型按首轮输出语义检索候选词条让AI修订；未装嵌入模型时等同开启档">增强</button>
+              <button type="button" class="pill clickable${state.tmMode === 'enhanced' ? ' active' : ''}" data-mode="enhanced" data-tip="在开启档基础上，用嵌入模型按首轮输出语义检索进行第二轮修订">增强</button>
             </span>
             <div class="tag-seg">
               <button type="button" id="btn-tm-import">导入</button>

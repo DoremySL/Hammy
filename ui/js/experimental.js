@@ -1948,7 +1948,7 @@ function renderLlamaTab(llamaStatus) {
           <input type="range" id="llama-moe-range" min="0" max="${moeMax}" step="1" value="${moeInit}"/>
           <input type="hidden" id="llama-moe" value="${moeShow ? moeInit : ''}"/>
           <div class="slider-head" style="margin-top:6px">
-            <label data-tip="专家显存缓存：为留在 CPU 的专家权重在显存开一块缓存，反复命中的专家直接 GPU 计算，减少传输瓶颈；0 = 关闭">专家显存缓存 <code>--moe-cache-mib</code></label>
+            <label data-tip="专家缓存：为留在 CPU 的专家权重在显存开一块缓存，单位 MiB，建议 1024-4096；反复命中的专家直接 GPU 计算，减少传输瓶颈；0 = 关闭">专家缓存 <code>--moe-cache-mib</code></label>
             <input type="number" class="sval" id="llama-moe-cache" value="${moeShow ? moeCacheInit : 0}" min="0" step="64"/>
           </div>
         </div>

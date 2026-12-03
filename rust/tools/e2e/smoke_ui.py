@@ -168,8 +168,8 @@ def main():
         except cdp.CDPError:
             pass
         check("bootstrap 完成（#app-loading 隐藏）", boot_ok,
-              "未完成：页面停在『正在加载…』——疑似 bug：pywebview.api Proxy 未屏蔽 "
-              "then，Promise.resolve(api) 永不 resolve（详见 e2e_report.md）")
+              "未完成：页面停在『正在加载…』——疑似 pywebview.api Proxy 未屏蔽 "
+              "then，Promise.resolve(api) 永不 resolve")
 
         # 3. console error 观察：ready 后再等 5s，汇总启动窗口期错误
         time.sleep(5)

@@ -85,7 +85,7 @@ pub enum DownloadError {
     #[error("下载被取消")]
     Cancelled,
     /// Python 对位 `ChunkedFallback`：分片下载不可用（服务端忽略 Range），回退单流。
-    #[error("分片下载不可用（服务端忽略 Range），回退单流")]
+    #[error("分片下载不可用，回退单流")]
     ChunkedFallback,
     /// Python 对位私有 `_SegmentIncomplete`：单段未下满即连接提前关闭，触发该段重试。
     #[error("单段未下满即连接提前关闭，触发该段重试")]
@@ -2134,7 +2134,7 @@ impl Downloader {
         if !cleanup_dir.as_os_str().is_empty() && cleanup_on_cancel {
             // Python 对位 shutil.rmtree(cleanup_dir, ignore_errors=True)：尽力清理
             eng_utils::rmtree_ignore_errors(cleanup_dir);
-            log("已取消，未完成的下载文件已清理（下次安装将重新下载）");
+            log("已取消，未完成的下载文件已清理");
             return;
         }
         let mut removed = 0;
@@ -2144,7 +2144,7 @@ impl Downloader {
             }
         }
         log(if removed > 0 {
-            "已取消，未完成的文件已清理（下次重新下载）"
+            "已取消，未完成的文件已清理"
         } else {
             "已取消，无未完成的文件"
         });
@@ -2209,7 +2209,7 @@ impl Downloader {
                     ) {
                         Err(DownloadError::ChunkedFallback) => {
                             log(&format!(
-                                "  分片不可用（服务端忽略 Range），回退单流: {}",
+                                "  分片不可用，回退单流: {}",
                                 ent.display
                             ));
                             self.download_file(

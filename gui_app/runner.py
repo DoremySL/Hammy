@@ -518,7 +518,7 @@ class PipelineRunner:
                         if ort_status().get("ready"):
                             dense = OrtEmbedBackend(
                                 device=engine_cfg.rag_vec_device,
-                                log_fn=lambda m: engine_logger.info(f"[RAG] {m}"))
+                                log_fn=lambda m: engine_logger.debug(f"[RAG] {m}"))
                         else:
                             engine_logger.info("[RAG] 向量检索已启用但 ort-embedding 未就绪，"
                                                "增强档本次降级为开启（仅首轮字面召回）")
@@ -530,8 +530,8 @@ class PipelineRunner:
                                            vec_top_n=engine_cfg.rag_vec_top_n)
                     warm_thread: Optional[threading.Thread] = None
                     if dense is not None:
-                        engine_logger.info(f"[RAG] 正在后台加载嵌入模型: {dense.model_title}"
-                                           f"（device={dense.device}）…")
+                        engine_logger.debug(f"[RAG] 正在后台加载嵌入模型: {dense.model_title}"
+                                            f"（device={dense.device}）…")
 
                         def _warm() -> None:
                             if self._stop.is_set():
@@ -556,7 +556,7 @@ class PipelineRunner:
                         engine_logger.info(
                             f"[RAG] 词条检索模式: {mode_label} | 词条库 {term_recall.total_items} 条{skip_note}")
                     elif pt_mode != "off":
-                        engine_logger.info("[RAG] 词条检索已开启但启用组内无标签，本次不注入")
+                        engine_logger.debug("[RAG] 词条检索已开启但启用组内无标签，本次不注入")
                     pipeline = BatchPipeline(
                         paths, engine_cfg, self._client, self._stop,
                         on_file_done=_emit_file_done,

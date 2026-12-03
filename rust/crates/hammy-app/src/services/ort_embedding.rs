@@ -652,7 +652,7 @@ pub fn install_dependencies(
         Mutate::Modified
     }) {
         Ok(_) => {}
-        Err(e) => log(&format!("设置运行设备失败（忽略）: {e}")),
+        Err(e) => log(&format!("设置运行设备失败，继续安装: {e}")),
     }
     log("━━ 全部完成 ━━");
     json!({"ok": true, "error": null})

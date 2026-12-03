@@ -263,7 +263,7 @@ def install_dependencies(
 
         update_config(_set_device)
     except Exception as e:
-        _log(f"设置运行设备失败（忽略）: {e}", log_fn)
+        _log(f"设置运行设备失败，继续安装: {e}", log_fn)
     _log("━━ 全部完成 ━━", log_fn)
     return {"ok": True, "error": None}
 

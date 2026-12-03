@@ -7,7 +7,7 @@
     python run_all.py --only six   # 只跑六场景
     python run_all.py --exe <path> --port 9400
 
-退出码：0 = 全部场景 PASS；1 = 存在 FAIL（FAIL 明细见 e2e_report.md 与 out/*.json）。
+退出码：0 = 全部场景 PASS；1 = 存在 FAIL（FAIL 明细见 out/*.json）。
 运行前自动：构建桩 exe（若缺）、清扫残留进程。运行后自动：杀干净 hammy.exe /
 msedgewebview2（仅命令行含 hammy 的）/ 桩进程。
 """

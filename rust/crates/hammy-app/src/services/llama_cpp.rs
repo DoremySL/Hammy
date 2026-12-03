@@ -896,7 +896,7 @@ fn log_network_fallback(log: &LogFn) {
     log("网络原因导致失败时，请稍后再试；也可手动下载解压安装：");
     log("打开 https://github.com/ggml-org/llama.cpp/releases 下载对应 zip（cuda 预编译包，内含 llama-server.exe）");
     log(&format!(
-        "解压后放入 {} 文件夹，重新打开设置刷新状态即可（即「手动安装」模式）。",
+        "解压后放入 {} 文件夹，重新打开设置刷新状态即可。",
         py_path_str(&dir)
     ));
 }
@@ -1112,7 +1112,7 @@ pub fn install(
         }
         if !proxy.is_empty() {
             log(&format!(
-                "下载将使用加速代理：{proxy}（构建列表仍从官方获取）"
+                "下载将使用加速代理：{proxy}"
             ));
         }
 
@@ -1202,7 +1202,7 @@ pub fn install(
             log_network_fallback(&log);
             if !proxy.is_empty() {
                 log(&format!(
-                    "提示：当前加速代理站 {proxy} 可能已失效或暂时不稳定（下载超时多为代理失效）。"
+                    "提示：当前加速代理站 {proxy} 可能已失效或暂时不稳定。"
                 ));
                 log("可用浏览器/搜索引擎搜索「GitHub 加速代理」查找最新可用地址，");
                 log("回到安装弹窗的「加速代理地址」中换一个再试；也可改用「GitHub 直连」或「手动安装」。");
@@ -1233,7 +1233,7 @@ pub fn install(
             .unwrap_or("")
             .is_empty()
         {
-            log("（该版本无独立 cudart 包，跳过）");
+            log("该版本无独立 cudart 包，跳过");
         } else {
             if let Err(e) = check_cancel(&stop) {
                 return cancelled_result(&e, &log);

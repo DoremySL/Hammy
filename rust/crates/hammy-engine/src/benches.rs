@@ -181,13 +181,13 @@ fn bench_preprocess() {
 #[test]
 #[ignore]
 fn bench_naming_subtitle_match() {
-    let videos: Vec<String> = (0..200).map(|i| format!("D:/lib/视频_编号{i}.mp4")).collect();
+    let videos: Vec<String> = (0..200).map(|i| format!("视频库/视频_编号{i}.mp4")).collect();
     let mut seed = 0x1234ABCDu64;
     let mut subs: Vec<String> = Vec::new();
     for i in 0..400u64 {
         let v = (lcg(&mut seed) as usize) % 200;
         let lang = ["chi", "eng", "jpn"][i as usize % 3];
-        subs.push(format!("D:/lib/视频_编号{v}.{lang}.srt"));
+        subs.push(format!("视频库/视频_编号{v}.{lang}.srt"));
     }
     let t = Instant::now();
     let out = match_subtitle_files(&videos, &subs);
@@ -206,7 +206,7 @@ fn bench_collector_is_video_file() {
     let paths: Vec<String> = (0..20000)
         .map(|i| {
             let e = exts[(lcg(&mut seed) as usize) % exts.len()];
-            format!("D:/lib/file_{i}.{e}")
+            format!("视频库/file_{i}.{e}")
         })
         .collect();
     let t = Instant::now();

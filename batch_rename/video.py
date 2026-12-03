@@ -683,7 +683,7 @@ def _probe_and_extract_slow(video_path: str, config: Config, stop_event: threadi
         samples = select_point_samples(duration, key_ts,
                                        config.sampling_points, per_point)
     frame_rate = (meta.get("video") or {}).get("frame_rate") or 0.0
-    logger.info(f"[slow] {Path(video_path).name}: 关键帧×{len(key_ts)}，select ×{len(samples)}")
+    logger.debug(f"[slow] {Path(video_path).name}: 关键帧×{len(key_ts)}，select ×{len(samples)}")
     frames = _extract_frames_select(video_path, samples, config, stop_event,
                                     frame_rate, frame_vf=frame_vf) or []
     if not stop_event.is_set() and frames:
@@ -733,7 +733,7 @@ def _probe_and_extract_direct(video_path: str, config: Config, stop_event: threa
         samples = select_point_samples(duration, key_ts,
                                        config.sampling_points, config.frames_per_point)
     frame_rate = (meta.get("video") or {}).get("frame_rate") or 0.0
-    logger.info(f"[direct] {Path(video_path).name}: 错位探针完成，concat ×{len(samples)}")
+    logger.debug(f"[direct] {Path(video_path).name}: 错位探针完成，concat ×{len(samples)}")
     frames = _extract_frames_resilient(video_path, samples, config, stop_event,
                                        frame_rate, frame_vf=frame_vf,
                                        start_time=start_time)

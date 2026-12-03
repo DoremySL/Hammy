@@ -788,7 +788,7 @@ def _download_entries(entries: List[Dict[str, Any]], cleanup_dir: str,
     def _on_cancel() -> None:
         if cleanup_dir and cleanup_on_cancel:
             shutil.rmtree(cleanup_dir, ignore_errors=True)
-            log_fn("已取消，未完成的下载文件已清理（下次安装将重新下载）")
+            log_fn("已取消，未完成的下载文件已清理")
             return
         removed = 0
         for f in list(partial_files):
@@ -797,7 +797,7 @@ def _download_entries(entries: List[Dict[str, Any]], cleanup_dir: str,
                 removed += 1
             except OSError:
                 pass
-        log_fn("已取消，未完成的文件已清理（下次重新下载）" if removed
+        log_fn("已取消，未完成的文件已清理" if removed
                else "已取消，无未完成的文件")
 
     ok, failed, cancelled = 0, [], False
@@ -825,7 +825,7 @@ def _download_entries(entries: List[Dict[str, Any]], cleanup_dir: str,
                         _download_file_chunked(url, dest, display, log_fn, file_cb,
                                                cancel_event, expected_size=exp)
                     except ChunkedFallback:
-                        log_fn(f"  分片不可用（服务端忽略 Range），回退单流: {display}")
+                        log_fn(f"  分片不可用，回退单流: {display}")
                         _download_file(url, dest, display, log_fn, file_cb, cancel_event,
                                        expected_size=exp)
                 else:

@@ -21,8 +21,8 @@ Python 版更新后跑一次本脚本即完成同步）。
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
-# Python 真值源（bug修复版树；后续 Python 侧更新后改此路径）
-PY_SRC = REPO.parent / "Hammy-v0.3.1" / "gui_app" / "transcribe_worker.py"
+# Python 真值源
+PY_SRC = REPO.parent / "gui_app" / "transcribe_worker.py"
 OUT = REPO / "crates" / "hammy-app" / "tests" / "fixtures" / "transcribe_worker.py"
 RS = REPO / "crates" / "hammy-app" / "src" / "services" / "transcribe.rs"
 

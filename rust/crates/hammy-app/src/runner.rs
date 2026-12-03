@@ -932,7 +932,7 @@ fn run_pipeline(
             == Some(true)
         {
             let rag_log: hammy_infra::downloader::LogFn =
-                Arc::new(|m: &str| log::info!("[RAG] {m}"));
+                Arc::new(|m: &str| log::debug!("[RAG] {m}"));
             let backend = crate::services::ort_embedding::OrtEmbedBackend::new(
                 &engine_cfg.rag_vec_device,
                 Some(rag_log),
@@ -955,7 +955,7 @@ fn run_pipeline(
     let term_recall = Arc::new(term_recall);
     let (warm_tx, warm_rx) = std::sync::mpsc::channel::<()>();
     if let Some((title, device)) = dense_info {
-        log::info!("[RAG] 正在后台加载嵌入模型: {title}（device={device}）…");
+        log::debug!("[RAG] 正在后台加载嵌入模型: {title}（device={device}）…");
         let warm_tr = Arc::clone(&term_recall);
         let warm_stop = stop.clone();
         std::thread::Builder::new()
@@ -993,7 +993,7 @@ fn run_pipeline(
             term_recall.total_items
         );
     } else if pt_mode != "off" {
-        log::info!("[RAG] 词条检索已开启但启用组内无标签，本次不注入");
+        log::debug!("[RAG] 词条检索已开启但启用组内无标签，本次不注入");
     }
 
     // 3. 管线（NFO 以 stable_id 命名，防同 stem 互覆盖）

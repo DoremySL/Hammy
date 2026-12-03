@@ -208,9 +208,7 @@ def main():
               st0.get("ready") is True, "ready=%s dir=%s" % (st0.get("ready"), LLAMA_DIR))
 
         # ═══ S1 正常启停 ═══
-        # 已知 bug（见 e2e_report.md #2）：launch_llama 同步读子进程 stdout，
-        # 健康检查永不执行 → 桩活着时 launch 永不返回。此处 45s 超时取证后
-        # 强制 stop 收尾，S1 按实际行为判 FAIL。
+        # 45s 超时取证，防止 launch 卡住拖垮整轮；超时后强制 stop 收尾。
         print("── S1 正常启停 ──")
         set_stub_mode("ok")
         r1 = None

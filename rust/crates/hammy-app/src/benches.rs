@@ -20,8 +20,8 @@ fn lcg(seed: &mut u64) -> u64 {
 fn hist_entry(i: u64, seed: &mut u64) -> serde_json::Value {
     json!({
         "id": format!("vid_{:08x}", lcg(seed)),
-        "original_path": format!("D:/lib/视频_编号{i}.mp4"),
-        "new_path": format!("D:/lib/[2024.01] 标题示例 {i} [1280x720].mp4"),
+        "original_path": format!("视频库/视频_编号{i}.mp4"),
+        "new_path": format!("视频库/[2024.01] 标题示例 {i} [1280x720].mp4"),
         "title": format!("标题示例 {i}"),
         "plot": "这是一段用于填充 history 体积的剧情简介文本，长度接近真实记录。".repeat(3),
         "tags": ["标签A", "标签B", "标签C"],

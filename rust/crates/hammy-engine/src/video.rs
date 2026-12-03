@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use base64::Engine;
-use log::{debug, info, warn};
+use log::{debug, warn};
 use md5::{Digest, Md5};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -1247,7 +1247,7 @@ fn _probe_and_extract_slow(
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_default();
-    info!("[slow] {name}: 关键帧×{}，select ×{}", key_ts.len(), samples.len());
+    debug!("[slow] {name}: 关键帧×{}，select ×{}", key_ts.len(), samples.len());
     let mut frames = _extract_frames_select(
         video_path,
         &samples,
@@ -1323,7 +1323,7 @@ fn _probe_and_extract_direct(
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_default();
-    info!("[direct] {name}: 错位探针完成，concat ×{}", samples.len());
+    debug!("[direct] {name}: 错位探针完成，concat ×{}", samples.len());
     let mut frames = _extract_frames_resilient(
         video_path,
         &samples,
