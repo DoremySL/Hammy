@@ -33,7 +33,7 @@ _SLOW_EXTS = (".ts", ".mts", ".m2ts", ".mpg", ".mpeg", ".vob", ".flv", ".rm", ".
 _RV_EXTS = (".rm", ".rmvb")    # rv 解码器不支持 skip_frame nokey
 
 # ── 探针缓存 ──
-_PROBE_CACHE_SCHEMA = 2          # 缓存结构/算法版本
+_PROBE_CACHE_SCHEMA = 3          # 缓存结构/算法版本
 _PROBE_FP_CHUNK = 256 * 1024     # 内容指纹读取的头尾字节数
 
 # ── 子进程超时（秒）──
@@ -622,12 +622,12 @@ def _key_ts_packet_scan(video_path: str, stop_event: threading.Event) -> Optiona
 
 def _key_ts_slow(video_path: str, stop_event: threading.Event,
                  start_time: float) -> Optional[List[float]]:
-    """慢速路径关键帧（内容时间）：nokey 解码为主，rv 系（nokey 失效）回退包扫描。"""
+    """慢速路径关键帧（内容时间）：包扫描为主，非 rv 失败回退 nokey 解码。"""
+    ts = _key_ts_packet_scan(video_path, stop_event)
+    if ts is not None:
+        return sorted(round(t - start_time, 3) for t in ts)
     if Path(video_path).suffix.lower() in _RV_EXTS:
-        ts = _key_ts_packet_scan(video_path, stop_event)
-        if ts is None:
-            return None
-        return sorted(t - start_time for t in ts)
+        return None
     return _key_ts_nokey_decode(video_path, stop_event)
 
 
@@ -635,14 +635,16 @@ def _extract_frames_select(video_path: str, samples: List[Tuple[float, int]],
                            config: Config, stop_event: threading.Event,
                            frame_rate: float,
                            frame_vf: Optional[str] = None) -> Optional[List[Frame]]:
-    """select 单遍全解码抽帧；窗口按内容时间（select 的 t 为解码输出基）。"""
+    """select 单遍解码抽帧；非 rv 跳过非关键帧解码。"""
     if stop_event.is_set():
         return None
     tau = _frame_tau(frame_rate)
     wins = [(t - 0.001, t + 0.5 * tau) for t, _ in samples]
     expr = "+".join(f"gte(t\\,{lo:.6f})*lt(t\\,{hi:.6f})" for lo, hi in wins)
-    cmd = [
-        ffmpeg_tools.ffmpeg, "-y",
+    cmd = [ffmpeg_tools.ffmpeg, "-y"]
+    if Path(video_path).suffix.lower() not in _RV_EXTS:
+        cmd += ["-skip_frame", "nokey"]
+    cmd += [
         "-i", to_long_path(video_path),
         "-vf", f"select='{expr}'," + (frame_vf or _default_frame_vf(config)),
         "-fps_mode", "passthrough", "-q:v", "2",

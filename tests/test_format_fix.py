@@ -27,8 +27,8 @@ class TestDecodable(unittest.TestCase):
             self.assertTrue(format_fix._decodable("v.mp4"))
         cmd = captured["cmd"]
         self.assertEqual(cmd[cmd.index("-f") + 1], "null")
+        self.assertNotIn("-c:v", cmd)
         self.assertEqual(cmd[cmd.index("-frames:v") + 1], "1")
-        self.assertNotIn("rawvideo", cmd)
         self.assertEqual(captured["timeout"], format_fix._VALIDATE_TIMEOUT_SEC)
 
     def test_nonzero_or_none_is_undecodable(self):
@@ -63,6 +63,18 @@ class TestConvertContainer(unittest.TestCase):
         r = self._run("a.ts", {"format": {"format_name": "mpegts"}, "streams": []})
         self.assertTrue(r.get("skipped"))
         self.assertIn("无视频流", r["reason"])
+
+    def test_extensionless_weak_container_converts(self):
+        info = {"format": {"format_name": "mpegts"},
+                "streams": [{"codec_type": "video"}]}
+        with mock.patch.object(format_fix, "_remux",
+                               return_value={"ok": True, "out": "batch_04.mp4",
+                                             "container": "mp4"}) as remux, \
+             mock.patch.object(format_fix, "move_with_companion",
+                               return_value=(True, Path("dups/batch_04"), "")):
+            r = self._run("batch_04", info)
+        self.assertTrue(r.get("ok"))
+        self.assertEqual(remux.call_args.args[2], "batch_04")
 
 
 if __name__ == "__main__":

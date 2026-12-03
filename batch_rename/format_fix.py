@@ -317,10 +317,6 @@ def convert_container(path: str) -> Dict[str, Any]:
         out["skipped"] = True
         out["reason"] = "已取消"
         return out
-    if src.suffix.lower() not in CONVERT_EXTS:
-        out["skipped"] = True
-        out["reason"] = "扩展名不在弱封装清单"
-        return out
     _ensure_tools()
     info = _probe_json(path)
     if not info:

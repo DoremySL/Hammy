@@ -33,7 +33,7 @@ const _PROBE_WINDOW_HALF_MAX: f64 = 60.0; // 点位分区半径上限
 const _KF_MIN_GAP_SEC: f64 = 1.0; // 关键帧最小间隔（去密）
 
 // ── 探针缓存 ──
-const _PROBE_CACHE_SCHEMA: i64 = 2; // 缓存结构/算法版本
+const _PROBE_CACHE_SCHEMA: i64 = 3; // 缓存结构/算法版本
 const _PROBE_FP_CHUNK: u64 = 256 * 1024; // 内容指纹读取的头尾字节数
 
 // ── 子进程超时（秒）──
@@ -1057,6 +1057,10 @@ fn _is_slow_container(path: &str) -> bool {
     _ext_of(path).is_some_and(|ext| _SLOW_EXTS.contains(&ext.as_str()))
 }
 
+fn _is_rv(path: &str) -> bool {
+    _ext_of(path).is_some_and(|ext| _RV_EXTS.contains(&ext.as_str()))
+}
+
 /// nokey 解码读 I 帧内容时间（showinfo pts 为解码输出基；帧丢弃至空设备）。
 fn _key_ts_nokey_decode(
     video_path: &str,
@@ -1122,21 +1126,27 @@ fn _key_ts_packet_scan(
     Ok(if ts.is_empty() { None } else { Some(ts) })
 }
 
-/// 慢速路径关键帧（内容时间）：nokey 解码为主，rv 系（nokey 失效）回退包扫描。
+/// 慢速路径关键帧（内容时间）：包扫描为主，非 rv 失败回退 nokey 解码。
 fn _key_ts_slow(
     video_path: &str,
     stop: &dyn CancelFlag,
     ctx: &VideoCtx,
     start_time: f64,
 ) -> Result<Option<Vec<f64>>, String> {
-    if _ext_of(video_path).is_some_and(|ext| _RV_EXTS.contains(&ext.as_str())) {
-        let ts = _key_ts_packet_scan(video_path, stop, ctx)?;
-        return Ok(ts.map(|list| list.iter().map(|t| t - start_time).collect()));
+    if let Some(ts) = _key_ts_packet_scan(video_path, stop, ctx)? {
+        return Ok(Some(
+            ts.iter()
+                .map(|t| crate::utils::python_round((t - start_time) * 1000.0) as f64 / 1000.0)
+                .collect(),
+        ));
+    }
+    if _is_rv(video_path) {
+        return Ok(None);
     }
     _key_ts_nokey_decode(video_path, stop, ctx)
 }
 
-/// select 单遍全解码抽帧；窗口按内容时间（select 的 t 为解码输出基）。
+/// select 单遍解码抽帧；非 rv 跳过非关键帧解码。
 fn _extract_frames_select(
     video_path: &str,
     samples: &[(f64, i64)],
@@ -1161,9 +1171,11 @@ fn _extract_frames_select(
             .map(str::to_string)
             .unwrap_or_else(|| _default_frame_vf(config)),
     );
-    let cmd = vec![
-        ctx.tools.ffmpeg.clone(),
-        "-y".into(),
+    let mut cmd = vec![ctx.tools.ffmpeg.clone(), "-y".into()];
+    if !_is_rv(video_path) {
+        cmd.extend(["-skip_frame".into(), "nokey".into()]);
+    }
+    cmd.extend([
         "-i".into(),
         video_path.to_string(),
         "-vf".into(),
@@ -1177,7 +1189,7 @@ fn _extract_frames_select(
         "-vcodec".into(),
         "mjpeg".into(),
         "pipe:1".into(),
-    ];
+    ]);
     let (code, stdout, stderr) = ctx.runner.run(&cmd, _EXTRACT_SLOW_TIMEOUT_SEC, stop)?;
     if code != Some(0) {
         return Ok(None);
@@ -2136,19 +2148,12 @@ mod tests {
         let meta = meta_json("mpeg", "0.0");
         let j0 = noise_jpeg_variant(0);
         let j1 = noise_jpeg_variant(1);
-        let kf_stderr = b"[Parsed_showinfo_0 @ 0] n: 0 pts: 0 pts_time:0.000000\n\
-[Parsed_showinfo_0 @ 0] n: 1 pts: 1 pts_time:50.000000\n"
-            .to_vec();
         let runner = MockRunner::new(Box::new(move |cmd: &[String], _| {
             if cmd.iter().any(|c| c == "-print_format") {
                 return Ok((Some(0), Some(serde_json::to_vec(&meta).unwrap()), Some(Vec::new())));
             }
-            if cmd.iter().any(|c| c == "-read_intervals") {
-                return Ok((Some(0), Some(Vec::new()), Some(Vec::new())));
-            }
-            if cmd.iter().any(|c| c == "rawvideo") {
-                // nokey 解码发现关键帧（showinfo pts 为内容时间）
-                return Ok((Some(0), Some(Vec::new()), Some(kf_stderr.clone())));
+            if cmd.iter().any(|c| c == "csv=p=0") {
+                return Ok((Some(0), Some(b"0.0,K_\n50.0,K_\n".to_vec()), Some(Vec::new())));
             }
             if cmd.iter().any(|c| c.contains("select='")) {
                 let out: Vec<u8> = [j0.clone(), j1.clone()].concat();
@@ -2167,20 +2172,67 @@ mod tests {
         assert_eq!(info.duration, 100.0);
         assert_eq!(frames.len(), 2);
         let calls = runner.calls.lock().unwrap();
-        // nokey 解码丢帧至空设备
+        // 包扫描（全量 csv，非 intervals），不走 nokey 解码探针
+        assert!(
+            calls
+                .iter()
+                .any(|(c, _)| c.iter().any(|x| x == "csv=p=0")
+                    && !c.iter().any(|x| x == "-read_intervals"))
+        );
+        assert!(!calls.iter().any(|(c, _)| c.iter().any(|x| x == "rawvideo")));
+        // select 单遍抽取，非 rv 跳过非关键帧
+        assert!(calls.iter().any(|(c, _)| c.iter().any(|x| x.contains("select='"))));
+        assert!(!calls.iter().any(|(c, _)| c.iter().any(|x| x == "concat")));
+        assert!(
+            calls
+                .iter()
+                .any(|(c, _)| c.iter().any(|x| x.contains("select='"))
+                    && c.iter().any(|x| x == "-skip_frame"))
+        );
+    }
+
+    #[test]
+    fn routing_slow_probe_falls_back_to_nokey() {
+        let tools = FFmpegTools {
+            ffmpeg: "ffmpeg-mock".into(),
+            ffprobe: "ffprobe-mock".into(),
+        };
+        let meta = meta_json("mpeg", "0.0");
+        let j0 = noise_jpeg_variant(0);
+        let j1 = noise_jpeg_variant(1);
+        let kf_stderr = b"[Parsed_showinfo_0 @ 0] n: 0 pts: 0 pts_time:0.000000\n\
+[Parsed_showinfo_0 @ 0] n: 1 pts: 1 pts_time:50.000000\n"
+            .to_vec();
+        let runner = MockRunner::new(Box::new(move |cmd: &[String], _| {
+            if cmd.iter().any(|c| c == "-print_format") {
+                return Ok((Some(0), Some(serde_json::to_vec(&meta).unwrap()), Some(Vec::new())));
+            }
+            if cmd.iter().any(|c| c == "csv=p=0") {
+                return Ok((Some(1), Some(Vec::new()), Some(Vec::new())));
+            }
+            if cmd.iter().any(|c| c == "rawvideo") {
+                return Ok((Some(0), Some(Vec::new()), Some(kf_stderr.clone())));
+            }
+            if cmd.iter().any(|c| c.contains("select='")) {
+                let out: Vec<u8> = [j0.clone(), j1.clone()].concat();
+                return Ok((Some(0), Some(out), Some(Vec::new())));
+            }
+            Ok((Some(0), Some(Vec::new()), Some(Vec::new())))
+        }));
+        let (_, frames) = probe_and_extract_keyframes(
+            "Z:\\v.mpg",
+            &routing_cfg(3, 1),
+            &crate::similarity::AtomicCancel::new(),
+            None,
+            &ctx(&tools, &runner),
+        )
+        .unwrap();
+        assert_eq!(frames.len(), 2);
+        let calls = runner.calls.lock().unwrap();
         assert!(
             calls
                 .iter()
                 .any(|(c, _)| c.iter().any(|x| x == "rawvideo") && c.iter().any(|x| x == "nul"))
-        );
-        // select 单遍抽取，且不走 concat / 不 skip_frame
-        assert!(calls.iter().any(|(c, _)| c.iter().any(|x| x.contains("select='"))));
-        assert!(!calls.iter().any(|(c, _)| c.iter().any(|x| x == "concat")));
-        assert!(
-            !calls
-                .iter()
-                .any(|(c, _)| c.iter().any(|x| x.contains("select='"))
-                    && c.iter().any(|x| x == "nokey"))
         );
     }
 
@@ -2230,8 +2282,13 @@ mod tests {
         );
         // rv 不走 nokey 解码
         assert!(!calls.iter().any(|(c, _)| c.iter().any(|x| x == "rawvideo")));
-        // select 抽取
-        assert!(calls.iter().any(|(c, _)| c.iter().any(|x| x.contains("select='"))));
+        // select 抽取；rv 不加 skip_frame
+        assert!(
+            calls
+                .iter()
+                .any(|(c, _)| c.iter().any(|x| x.contains("select='"))
+                    && !c.iter().any(|x| x == "-skip_frame"))
+        );
     }
 
     /// python_round 银行家舍入锁定。

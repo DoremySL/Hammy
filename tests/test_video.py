@@ -264,5 +264,42 @@ class TestStaggeredKeyframeProbe(unittest.TestCase):
         self.assertEqual(len(targets), 19)
 
 
+class TestSlowPath(unittest.TestCase):
+    def test_key_ts_packet_scan_rounds_ms(self):
+        with mock.patch.object(video_mod, "_key_ts_packet_scan",
+                               return_value=[8.5416664, 9.0416664]):
+            kf = video_mod._key_ts_slow("a.ts", threading.Event(), 0.541667)
+        self.assertEqual(kf, [8.0, 8.5])
+
+    def test_key_ts_fallback_only_non_rv(self):
+        with mock.patch.object(video_mod, "_key_ts_packet_scan", return_value=None), \
+             mock.patch.object(video_mod, "_key_ts_nokey_decode",
+                               return_value=[0.5]) as nokey:
+            self.assertEqual(video_mod._key_ts_slow("a.ts", threading.Event(), 1.0),
+                             [0.5])
+            nokey.assert_called_once()
+        with mock.patch.object(video_mod, "_key_ts_packet_scan", return_value=None), \
+             mock.patch.object(video_mod, "_key_ts_nokey_decode") as nokey:
+            self.assertIsNone(video_mod._key_ts_slow("a.rm", threading.Event(), 1.0))
+            nokey.assert_not_called()
+
+    def test_select_skips_non_keyframes_except_rv(self):
+        def cmd_for(name):
+            calls = []
+
+            def fake_run(cmd, timeout, stop_event):
+                calls.append(cmd)
+                return 1, None, b""
+
+            with mock.patch.object(video_mod, "run_subprocess_with_cancel",
+                                   side_effect=fake_run):
+                video_mod._extract_frames_select(name, [(0.0, 0)], Config(),
+                                                 threading.Event(), 24.0)
+            return calls[0]
+
+        self.assertIn("-skip_frame", cmd_for("a.ts"))
+        self.assertNotIn("-skip_frame", cmd_for("a.rm"))
+
+
 if __name__ == "__main__":
     unittest.main()

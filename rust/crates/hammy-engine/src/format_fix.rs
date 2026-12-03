@@ -235,8 +235,8 @@ impl FormatFixer {
                 "-frames:v".into(),
                 "1".into(),
                 "-f".into(),
-                "rawvideo".into(),
-                "pipe:".into(),
+                "null".into(),
+                "-".into(),
             ],
             _VALIDATE_TIMEOUT_SEC,
         ) {
@@ -729,15 +729,6 @@ impl FormatFixer {
         if self.cancel.is_cancelled() {
             out.skipped = Some(true);
             out.reason = "已取消".to_string();
-            return out;
-        }
-        let ext = src
-            .extension()
-            .map(|e| format!(".{}", e.to_string_lossy().to_lowercase()))
-            .unwrap_or_default();
-        if !CONVERT_EXTS.contains(&ext.as_str()) {
-            out.skipped = Some(true);
-            out.reason = "扩展名不在弱封装清单".to_string();
             return out;
         }
         let Some(info) = self.probe_json(tools, path) else {
