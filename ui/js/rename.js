@@ -17,10 +17,8 @@ function _syncRegexUI() {
 }
 
 function openRenameDialog() {
-  _renameItems = [...state.selected].map(id => {
-    const v = findVideoById(id);
-    return v ? { id: v.id, path: v.path } : null;
-  }).filter(Boolean);
+  _renameItems = findVideosById([...state.selected])
+    .filter(Boolean).map(v => ({ id: v.id, path: v.path }));
   if (!_renameItems.length) return;
   if ($('#modal').open) closeSettings();
   $('#rename-find').value = '';

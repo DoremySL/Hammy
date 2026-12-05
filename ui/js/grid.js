@@ -316,7 +316,7 @@ function _renderVisible() {
 
   if (!_thumbLoader) {
     _thumbLoader = new ThumbLoader(6, (v) => {
-      if (!v.duration || !v.resolution || !v.codec) loadProbe(v);
+      if (!v.duration || !v.resolution || !v.codec) loadProbe(v, () => _cardMap.has(v.id));
     });
   }
 
@@ -331,22 +331,17 @@ function _renderVisible() {
   }
 
   const grid = $('#grid');
-  const newCards = [];
+  let anchor = grid.firstChild;
   for (let i = startIdx; i < endIdx; i++) {
     const v = _vsList[i];
-    if (_cardMap.has(v.id)) continue;
-    const card = makeCard(v);
-    _cardMap.set(v.id, card);
-    newCards.push([card, v]);
-  }
-  if (newCards.length) {
-    const ordered = [];
-    for (let i = startIdx; i < endIdx; i++) {
-      const c = _cardMap.get(_vsList[i].id);
-      if (c) ordered.push(c);
+    let card = _cardMap.get(v.id);
+    if (!card) {
+      card = makeCard(v);
+      _cardMap.set(v.id, card);
+      _thumbLoader.observe(card, v);
     }
-    grid.replaceChildren(...ordered);
-    for (const [card, v] of newCards) _thumbLoader.observe(card, v);
+    if (card !== anchor) grid.insertBefore(card, anchor);
+    else anchor = anchor.nextSibling;
   }
 }
 
@@ -479,15 +474,19 @@ class ThumbLoader {
     if (this._observer) return;
     this._observer = new IntersectionObserver((entries, obs) => {
       for (const en of entries) {
-        if (!en.isIntersecting) continue;
         const card = en.target;
-        obs.unobserve(card);
         const v = this._cardVideoMap.get(card.dataset.id);
         if (!v) continue;
-        this._queue.push(v);
-        this._pump();
-        if (this._onVisible) this._onVisible(v, card);
+        if (en.isIntersecting) {
+          this._queue.push(v);
+          if (this._onVisible) this._onVisible(v, card);
+        } else {
+          const i = this._queue.indexOf(v);
+          if (i >= 0) this._queue.splice(i, 1);
+          if (!card.isConnected) obs.unobserve(card);
+        }
       }
+      this._pump();
     }, { root: $('#gridWrap'), rootMargin: '200px', threshold: 0.01 });
   }
 
@@ -617,9 +616,9 @@ function _cardMeta(v) {
 
 const _probeLimit = createLimiter(4);
 const _probeInflight = new Map();
-function loadProbe(v) {
+function loadProbe(v, wanted) {
   if (_probeInflight.has(v.id)) return _probeInflight.get(v.id);
-  const p = _probeLimit(() => apiCall('get_probe', v.path, v.id)).then(r => {
+  const p = _probeLimit(() => wanted && !wanted() ? Promise.resolve(null) : apiCall('get_probe', v.path, v.id)).then(r => {
     if (r && r.info) {
       const info = r.info;
       v.duration = info.duration || 0;
@@ -710,6 +709,17 @@ function findVideoById(id) {
     if (v) return v;
   }
   return null;
+}
+function videoIndex() {
+  const byId = new Map();
+  for (const arr of [state.pending, state.failed, state.processed]) {
+    for (const v of arr) byId.set(v.id, v);
+  }
+  return byId;
+}
+function findVideosById(ids) {
+  const byId = videoIndex();
+  return ids.map(id => byId.get(id));
 }
 function updateSelectedInfo() {
   const el = $('#selectedInfo');

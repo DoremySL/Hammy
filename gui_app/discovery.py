@@ -26,9 +26,9 @@ from .constants import (
     THUMB_TIMEOUT,
 )
 from .env import FFMPEG_EXE, FFPROBE_EXE
-from batch_rename.env import SUBPROCESS_KWARGS
+from batch_rename.env import SUBPROCESS_KWARGS, VIDEO_EXTS_AMBIGUOUS, VIDEO_EXTS_CERTAIN
 from batch_rename.utils import norm_path, path_stat, to_long_path
-from batch_rename.collector import VideoCollector, is_video_file, is_mpeg_ts
+from batch_rename.collector import is_video_file, is_mpeg_ts
 from batch_rename.format_fix import CONVERT_EXTS
 from batch_rename.dedup import DUPLICATES_DIR
 
@@ -36,43 +36,108 @@ from batch_rename.dedup import DUPLICATES_DIR
 # ── 视频发现 ──
 
 
+_EXCLUDED_STATUS = {"_failed": "failed", DUPLICATES_DIR: "duplicate"}
+
+# 路径, mtime, size, 是否弱索引封装（仅 .ts 在入列时已确认，其余未知为 None）
+_Video = Tuple[str, int, int, Optional[bool]]
+
+
+def _video_item(path: str, name: str, st: Optional[os.stat_result]) -> Optional[_Video]:
+    """是视频则返回条目数据；.ts 入列时已通过 MPEG-TS 嗅探，不再二次读文件头。"""
+    ext = os.path.splitext(name)[1].lower()
+    if ext in VIDEO_EXTS_CERTAIN:
+        weak = None
+    elif ext in VIDEO_EXTS_AMBIGUOUS and is_mpeg_ts(path):
+        weak = True
+    else:
+        return None
+    mtime, size = (int(st.st_mtime), st.st_size) if st else (0, 0)
+    return path, mtime, size, weak
+
+
+def _walk_dir(top: str, status: Optional[str],
+              seen: Set[str]) -> Tuple[List[_Video], List[_Video], List[_Video]]:
+    """单遍枚举目录树，文件信息取自目录列表；返回 (视频, _failed 里的视频, 去重目录里的视频)。"""
+    videos: List[_Video] = []
+    failed: List[_Video] = []
+    dup: List[_Video] = []
+    try:
+        with os.scandir(top) as it:
+            entries = sorted(it, key=lambda e: e.name)
+    except OSError:
+        return videos, failed, dup
+    subdirs = []
+    for e in entries:
+        if e.is_dir():
+            subdirs.append(e)
+            continue
+        try:
+            st = e.stat()
+        except OSError:
+            st = None
+        item = _video_item(e.path, e.name, st)
+        if item is None:
+            continue
+        if status:
+            (failed if status == "failed" else dup).append(item)
+        else:
+            norm = norm_path(e.path)
+            if norm not in seen:
+                seen.add(norm)
+                videos.append(item)
+    if status:
+        return videos, failed, dup  # 排除目录不深入
+    for e in subdirs:
+        if e.is_symlink():
+            continue
+        v, f, d = _walk_dir(e.path, _EXCLUDED_STATUS.get(e.name.lower()), seen)
+        videos += v
+        failed += f
+        dup += d
+    return videos, failed, dup
+
+
+def _add_single(videos: List[_Video], seen: Set[str], path: str) -> None:
+    """单文件根 / 零散文件：不在目录遍历里，文件信息单独取。"""
+    try:
+        st = path_stat(path)
+    except OSError:
+        return
+    item = _video_item(path, os.path.basename(path), st)
+    if item:
+        norm = norm_path(path)
+        if norm not in seen:
+            seen.add(norm)
+            videos.append(item)
+
+
+def _collect_videos() -> Tuple[List[_Video], List[_Video], List[_Video]]:
+    """遍历 manifest 中所有根 + 零散文件；返回 (视频, _failed 里的视频, 去重目录里的视频)。"""
+    m = load_manifest()
+    videos: List[_Video] = []
+    failed: List[_Video] = []
+    dup: List[_Video] = []
+    seen: Set[str] = set()
+    for root in m.get("roots", []):
+        if not os.path.exists(root):
+            continue
+        root = str(Path(root))  # 斜杠形态归一，与旧实现一致
+        if os.path.isfile(root):
+            _add_single(videos, seen, root)
+            continue
+        v, f, d = _walk_dir(root, _EXCLUDED_STATUS.get(os.path.basename(root).lower()), seen)
+        videos += v
+        failed += f
+        dup += d
+    for path in m.get("adhoc_files", []):
+        if os.path.isfile(path):
+            _add_single(videos, seen, path)
+    return videos, failed, dup
+
+
 def collect_all() -> List[str]:
     """合并扫描 manifest 中所有根 + 零散文件。"""
-    m = load_manifest()
-    roots = [r for r in m.get("roots", []) if os.path.exists(r)]
-    adhoc = [f for f in m.get("adhoc_files", []) if os.path.isfile(f)]
-    videos = VideoCollector.collect(roots)
-    seen = {norm_path(v) for v in videos}
-    for f in adhoc:
-        n = norm_path(f)
-        if n not in seen and is_video_file(f):
-            videos.append(f)
-            seen.add(n)
-    return videos
-
-
-def collect_excluded() -> List[Tuple[str, str]]:
-    """递归扫描所有根文件夹下的 _failed/_duplicates，返回 (路径, status) 列表，失败在前。"""
-    m = load_manifest()
-    failed: List[Tuple[str, str]] = []
-    dup: List[Tuple[str, str]] = []
-    for root in m.get("roots", []):
-        if not os.path.isdir(root):
-            continue
-        for dirpath, dirnames, filenames in os.walk(root):
-            base = os.path.basename(dirpath).lower()
-            if base == "_failed":
-                status = "failed"
-            elif base == DUPLICATES_DIR:
-                status = "duplicate"
-            else:
-                continue
-            for f in filenames:
-                full = os.path.join(dirpath, f)
-                if is_video_file(full):
-                    (failed if status == "failed" else dup).append((full, status))
-            dirnames[:] = []  # 不深入排除目录的子目录
-    return failed + dup
+    return [vp for vp, _, _, _ in _collect_videos()[0]]
 
 
 def prune_excluded_dirs(dirs: List[str]) -> None:
@@ -423,26 +488,19 @@ def generate_thumbnail_from_jpeg(vid: str, jpeg: bytes,
 # ── 扫描入口 ──
 
 
-def make_entry(path: str, info: Optional[Dict[str, Any]] = None,
-               status: str = "pending", extra: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+def make_entry(path: str, fs: Tuple[int, int], status: str = "pending",
+               extra: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """fs = (mtime, size) 由目录遍历给出；时长和分辨率不在扫描时探针，由前端按需请求。"""
     p = Path(path)
-    info = info or {}
-    # mtime 供前端排序；size 探针缺失时 stat 兜底
-    try:
-        st = p.stat()
-        mtime = int(st.st_mtime)
-        fs_size = st.st_size
-    except OSError:
-        mtime, fs_size = 0, 0
     entry = {
         "id": stable_id(path),
         "path": str(path),
         "name": p.name,
         "dir": str(p.parent),
-        "size": info.get("size", 0) or fs_size,
-        "mtime": mtime,
-        "duration": info.get("duration", 0),
-        "resolution": info.get("resolution", ""),
+        "size": fs[1],
+        "mtime": fs[0],
+        "duration": 0,
+        "resolution": "",
         "status": status,
     }
     if extra:
@@ -489,16 +547,15 @@ def scan_all() -> Dict[str, Any]:
     failed: List[Dict[str, Any]] = []
     failed_norm: Set[str] = set()  # 已收录失败视频的归一化路径
 
-    all_videos = collect_all()
-    for vp in all_videos:
+    all_videos, failed_dir, dup_dir = _collect_videos()
+    for vp, mtime, size, weak in all_videos:
         norm = norm_path(vp)
-        info = {}  # 不在主线程同步探针；交给前端按需请求
+        fs = (mtime, size)
         if _is_processed(vp, done_paths):
             # 用 history 中的稳定 id（原路径哈希），保持改名后命中缓存
             hist = history_by_path.get(norm)
             vid = hist.get("id") if hist else stable_id(vp)
-            entry = make_entry(vp, info, "processed",
-                                extra={"id": vid})
+            entry = make_entry(vp, fs, "processed", extra={"id": vid})
             if hist:
                 entry["title"] = hist.get("title", "")
                 entry["plot"] = hist.get("plot", "")
@@ -517,22 +574,23 @@ def scan_all() -> Dict[str, Any]:
                     entry["size"] = hinfo["size"]
             processed.append(entry)
         elif norm in failed_paths:
-            entry = make_entry(vp, info, "failed")
+            entry = make_entry(vp, fs, "failed")
             failed.append(entry)
             failed_norm.add(norm)
-        elif _is_stream_video(vp):
+        elif weak or _is_stream_video(vp):
             # 弱索引封装可直接处理：同时列入待处理与格式修复桶
-            stream.append(make_entry(vp, info, "stream"))
-            pending.append(make_entry(vp, info, "pending"))
+            stream.append(make_entry(vp, fs, "stream"))
+            pending.append(make_entry(vp, fs, "pending"))
         else:
-            pending.append(make_entry(vp, info, "pending"))
+            pending.append(make_entry(vp, fs, "pending"))
 
-    for vp, status in collect_excluded():
-        norm = norm_path(vp)
-        if norm in failed_norm:
-            continue
-        failed.append(make_entry(vp, {}, status))
-        failed_norm.add(norm)
+    for group, status in ((failed_dir, "failed"), (dup_dir, "duplicate")):
+        for vp, mtime, size, _ in group:
+            norm = norm_path(vp)
+            if norm in failed_norm:
+                continue
+            failed.append(make_entry(vp, (mtime, size), status))
+            failed_norm.add(norm)
 
     m = load_manifest()
     return {

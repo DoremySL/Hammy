@@ -13,7 +13,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Map, Value};
 
-use hammy_engine::collector::{is_mpeg_ts, is_video_file, VideoCollector};
+use hammy_engine::collector::{is_mpeg_ts, is_video_file, py_norm_input};
+use hammy_engine::env::{VIDEO_EXTS_AMBIGUOUS, VIDEO_EXTS_CERTAIN};
 use hammy_engine::format_fix::CONVERT_EXTS;
 use hammy_engine::dedup::DUPLICATES_DIR;
 use hammy_engine::subprocess::{AtomicCancel, SubprocessRunner};
@@ -38,21 +39,21 @@ fn _norm(p: &str) -> String {
     normcase_normpath(p)
 }
 
-/// `(int(st.st_mtime), st.st_size)` 对位；stat 失败（OSError）→ `(0, 0)`。
+/// `(int(st.st_mtime), st.st_size)` 对位。
 /// mtime 取整秒（as_secs；Python `int(st_mtime)` 对正数同为截断）。
+fn md_mtime_size(md: &fs::Metadata) -> (i64, u64) {
+    let mtime = md
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    (mtime, md.len())
+}
+
+/// 同上；stat 失败（OSError）→ `(0, 0)`。
 fn stat_mtime_size(p: &Path) -> (i64, u64) {
-    match path_stat(p) {
-        Ok(md) => {
-            let mtime = md
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                .map(|d| d.as_secs() as i64)
-                .unwrap_or(0);
-            (mtime, md.len())
-        }
-        Err(_) => (0, 0),
-    }
+    path_stat(p).map(|md| md_mtime_size(&md)).unwrap_or((0, 0))
 }
 
 /// Python `time.time()` 对位（epoch 起秒，f64）。
@@ -105,126 +106,179 @@ fn manifest_str_list(m: &Value, key: &str) -> Vec<String> {
         .collect()
 }
 
-/// Python 对位 `collect_all`：合并扫描 manifest 中所有根 + 零散文件。
-pub fn collect_all() -> Vec<String> {
-    let m = load_manifest();
-    // os.path.exists 过滤（文件或目录均可）；os.path.isfile 过滤零散文件
-    let roots: Vec<String> = manifest_str_list(&m, "roots")
-        .into_iter()
-        .filter(|r| path_exists(r))
-        .collect();
-    let adhoc: Vec<String> = manifest_str_list(&m, "adhoc_files")
-        .into_iter()
-        .filter(|f| path_stat(f).is_ok_and(|md| md.is_file()))
-        .collect();
-    let mut videos = VideoCollector::collect(&roots);
-    let mut seen: HashSet<String> = videos.iter().map(|v| _norm(v)).collect();
-    for f in adhoc {
-        let n = _norm(&f);
-        if !seen.contains(&n) && is_video_file(&f) {
-            videos.push(f);
-            seen.insert(n);
+/// Python 对位 `_EXCLUDED_STATUS`：排除目录名（小写）→ 状态。
+fn excluded_status(dir_name_lower: &str) -> Option<&'static str> {
+    if dir_name_lower == "_failed" {
+        Some("failed")
+    } else if dir_name_lower == DUPLICATES_DIR {
+        Some("duplicate")
+    } else {
+        None
+    }
+}
+
+/// 目录遍历得到的视频：(路径, mtime, size, 是否弱索引封装)。
+/// weak：`.ts` 入列时已通过 MPEG-TS 嗅探记 `Some(true)`，其余未知为 `None`。
+struct VideoItem {
+    path: String,
+    mtime: i64,
+    size: u64,
+    weak: Option<bool>,
+}
+
+/// Python 对位 `_video_item`：是视频则返回条目数据；`.ts` 入列时已通过 MPEG-TS
+/// 嗅探，不再二次读文件头。`md` 为目录列表自带的元数据（None → mtime/size 记 0）。
+fn _video_item(path: &str, md: Option<&fs::Metadata>) -> Option<VideoItem> {
+    let ext = _ext_lower(path);
+    let weak = if VIDEO_EXTS_CERTAIN.contains(&ext.as_str()) {
+        None
+    } else if VIDEO_EXTS_AMBIGUOUS.contains(&ext.as_str()) && is_mpeg_ts(path) {
+        Some(true)
+    } else {
+        return None;
+    };
+    let (mtime, size) = md.map(md_mtime_size).unwrap_or((0, 0));
+    Some(VideoItem {
+        path: path.to_string(),
+        mtime,
+        size,
+        weak,
+    })
+}
+
+/// Python 对位 `_walk_dir`：单遍枚举目录树，文件信息取自目录列表；
+/// 返回 (视频, _failed 里的视频, 去重目录里的视频)。排除目录不深入。
+fn _walk_dir(
+    top: &Path,
+    status: Option<&'static str>,
+    seen: &mut HashSet<String>,
+) -> (Vec<VideoItem>, Vec<VideoItem>, Vec<VideoItem>) {
+    let (mut videos, mut failed, mut dup) = (Vec::new(), Vec::new(), Vec::new());
+    let (files, subdirs) = list_entries(top);
+    for (path, md) in files {
+        let full = path.to_string_lossy().into_owned();
+        let Some(item) = _video_item(&full, md.as_ref()) else {
+            continue;
+        };
+        match status {
+            Some("failed") => failed.push(item),
+            Some(_) => dup.push(item),
+            None => {
+                if seen.insert(_norm(&full)) {
+                    videos.push(item);
+                }
+            }
         }
     }
-    videos
+    if status.is_some() {
+        return (videos, failed, dup); // 排除目录不深入
+    }
+    for d in subdirs {
+        let name = d.file_name().map(|n| n.to_string_lossy().to_lowercase());
+        let (v, f, x) = _walk_dir(&d, name.as_deref().and_then(excluded_status), seen);
+        videos.extend(v);
+        failed.extend(f);
+        dup.extend(x);
+    }
+    (videos, failed, dup)
 }
 
-/// 列出目录下要递归的子目录（排序；junction 递归、真符号链接目录不递归）。
-fn list_subdirs(dir: &Path) -> Vec<PathBuf> {
-    let Ok(rd) = fs::read_dir(dir) else {
-        return Vec::new();
-    };
-    let mut out: Vec<PathBuf> = rd
-        .flatten()
-        .filter_map(|entry| {
-            let ft = entry.file_type().ok()?;
-            if ft.is_dir() && !ft.is_symlink() {
-                return Some(entry.path());
-            }
-            // readdir 对 reparse 点报 is_symlink：junction 归子目录
-            (ft.is_symlink() && is_junction(entry.path())).then_some(entry.path())
-        })
-        .collect();
-    out.sort();
-    out
-}
-
-/// 列出目录下的文件（排序；os.walk filenames 对位，链接目录不进此列）。
-fn list_files(dir: &Path) -> Vec<PathBuf> {
-    let Ok(rd) = fs::read_dir(dir) else {
-        return Vec::new();
-    };
-    let mut out: Vec<PathBuf> = rd
-        .flatten()
-        .filter_map(|entry| {
-            let ft = entry.file_type().ok()?;
-            if ft.is_dir() && !ft.is_symlink() {
-                return None;
-            }
-            // os.walk：scandir entry.is_dir() 跟随符号链接（stat 失败按文件计）；
-            // 悬空 junction 例外——其 stat 报目录（dirnames），不进 files
-            if ft.is_symlink() {
-                let md = fs::metadata(entry.path());
-                if md.is_err() && is_junction(entry.path()) {
-                    return None;
-                }
-                if md.map(|m| m.is_dir()).unwrap_or(false) {
-                    return None;
-                }
-            }
-            Some(entry.path())
-        })
-        .collect();
-    out.sort();
-    out
-}
-
-/// Python `collect_excluded` 的 os.walk 递归对位：命中 `_failed`/
-/// `_duplicates` 收录其视频文件且不再深入；未命中仅递归子目录。
-fn walk_excluded(dir: &Path, failed: &mut Vec<(String, String)>, dup: &mut Vec<(String, String)>) {
-    // os.path.basename(dirpath).lower() 对位
-    let base = dir
-        .file_name()
-        .map(|n| n.to_string_lossy().to_lowercase())
-        .unwrap_or_default();
-    let status: &str = if base == "_failed" {
-        "failed"
-    } else if base == DUPLICATES_DIR {
-        "duplicate"
-    } else {
-        for d in list_subdirs(dir) {
-            walk_excluded(&d, failed, dup);
-        }
+/// Python 对位 `_add_single`：单文件根 / 零散文件，不在目录遍历里，文件信息单独取。
+fn _add_single(videos: &mut Vec<VideoItem>, seen: &mut HashSet<String>, path: &str) {
+    let Ok(md) = path_stat(path) else {
         return;
     };
-    for f in list_files(dir) {
-        let full = f.to_string_lossy().into_owned();
-        if is_video_file(&full) {
-            let item = (full, status.to_string());
-            if status == "failed" {
-                failed.push(item);
-            } else {
-                dup.push(item);
-            }
+    if let Some(item) = _video_item(path, Some(&md)) {
+        if seen.insert(_norm(path)) {
+            videos.push(item);
         }
     }
 }
 
-/// Python 对位 `collect_excluded`：递归扫描所有根文件夹下的 _failed/_duplicates，
-/// 返回 (路径, status) 列表，失败在前。
-pub fn collect_excluded() -> Vec<(String, String)> {
+/// Python 对位 `_collect_videos`：遍历 manifest 中所有根 + 零散文件；
+/// 返回 (视频, _failed 里的视频, 去重目录里的视频)。
+fn _collect_videos() -> (Vec<VideoItem>, Vec<VideoItem>, Vec<VideoItem>) {
     let m = load_manifest();
-    let mut failed: Vec<(String, String)> = Vec::new();
-    let mut dup: Vec<(String, String)> = Vec::new();
+    let (mut videos, mut failed, mut dup) = (Vec::new(), Vec::new(), Vec::new());
+    let mut seen: HashSet<String> = HashSet::new();
     for root in manifest_str_list(&m, "roots") {
-        // os.path.isdir(root) 过滤
-        if !path_stat(&root).is_ok_and(|md| md.is_dir()) {
+        // os.path.exists 过滤（文件或目录均可）
+        if !path_exists(&root) {
             continue;
         }
-        walk_excluded(Path::new(&root), &mut failed, &mut dup);
+        let root = py_norm_input(&root);
+        if path_stat(&root).is_ok_and(|md| md.is_file()) {
+            _add_single(&mut videos, &mut seen, &root);
+            continue;
+        }
+        let base = Path::new(&root)
+            .file_name()
+            .map(|n| n.to_string_lossy().to_lowercase())
+            .unwrap_or_default();
+        let (v, f, d) = _walk_dir(Path::new(&root), excluded_status(&base), &mut seen);
+        videos.extend(v);
+        failed.extend(f);
+        dup.extend(d);
     }
-    failed.extend(dup); // 失败在前（failed + dup）
-    failed
+    for path in manifest_str_list(&m, "adhoc_files") {
+        // os.path.isfile 过滤零散文件
+        if path_stat(&path).is_ok_and(|md| md.is_file()) {
+            _add_single(&mut videos, &mut seen, &path);
+        }
+    }
+    (videos, failed, dup)
+}
+
+/// Python 对位 `collect_all`：合并扫描 manifest 中所有根 + 零散文件。
+pub fn collect_all() -> Vec<String> {
+    _collect_videos().0.into_iter().map(|v| v.path).collect()
+}
+
+/// 单次 read_dir 列出目录：返回 (文件 [(路径, 元数据)], 子目录)，均排序。
+/// 分类对位 os.walk：junction 归子目录并递归；指向目录的真符号链接两边都不收
+/// （dirnames 有其名但 islink 不递归，filenames 也不收）；scandir entry.is_dir()
+/// 跟随符号链接（stat 失败按文件计）。读取失败 → 两列皆空。
+/// Windows 上文件元数据取自目录列表，不逐个 stat。
+fn list_entries(dir: &Path) -> (Vec<(PathBuf, Option<fs::Metadata>)>, Vec<PathBuf>) {
+    let mut files = Vec::new();
+    let mut subdirs = Vec::new();
+    let Ok(rd) = fs::read_dir(dir) else {
+        return (files, subdirs);
+    };
+    for entry in rd.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        let path = entry.path();
+        if ft.is_dir() && !ft.is_symlink() {
+            subdirs.push(path);
+        } else if ft.is_symlink() {
+            // readdir 对 reparse 点报 is_symlink：junction 归子目录
+            if is_junction(&path) {
+                subdirs.push(path);
+            } else {
+                let md = fs::metadata(&path);
+                if !md.as_ref().map(|m| m.is_dir()).unwrap_or(false) {
+                    files.push((path, md.ok()));
+                }
+            }
+        } else {
+            files.push((path, entry.metadata().ok()));
+        }
+    }
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    subdirs.sort();
+    (files, subdirs)
+}
+
+/// 列出目录下要递归的子目录（排序；见 [`list_entries`]）。
+fn list_subdirs(dir: &Path) -> Vec<PathBuf> {
+    list_entries(dir).1
+}
+
+/// 列出目录下的文件（排序；见 [`list_entries`]）。
+fn list_files(dir: &Path) -> Vec<PathBuf> {
+    list_entries(dir).0.into_iter().map(|(p, _)| p).collect()
 }
 
 /// 全子树文件收集（os.walk(d) 无剪枝对位，供 has_video 存在性判断；顺序无关）。
@@ -977,31 +1031,15 @@ fn b64_encode(data: &[u8]) -> String {
 // ═══ 扫描入口 ══════════════════════════════════════════════════
 
 /// Python 对位 `make_entry`：扫描条目构造（键序 = Python dict 字面量序；
-/// size 探针值假值时 stat 兜底；extra 原位覆盖）。
+/// extra 原位覆盖）。`meta = (mtime, size)` 由目录遍历给出；时长和分辨率不在
+/// 扫描时探针，由前端按需请求。
 pub fn make_entry(
     path: &str,
-    info: Option<&Value>,
+    meta: (i64, u64),
     status: &str,
     extra: Option<&Map<String, Value>>,
 ) -> Value {
     let p = Path::new(path);
-    // 文件系统元数据：mtime 供前端按修改时间排序；size 探针值缺失时用 stat 兜底
-    let (mtime, fs_size) = stat_mtime_size(p);
-    // info.get("size", 0) or fs_size：info 的 size 真值优先，否则 stat 兜底
-    let size_val = match info.and_then(|i| i.get("size")) {
-        Some(v) if py_truthy(Some(v)) => v.clone(),
-        _ => json!(fs_size),
-    };
-    // info.get("duration", 0) / info.get("resolution", "")：键存在但为 null 时
-    // Python get 返回 None（JSON null），保留该语义
-    let duration_val = info
-        .and_then(|i| i.get("duration"))
-        .cloned()
-        .unwrap_or(json!(0));
-    let resolution_val = info
-        .and_then(|i| i.get("resolution"))
-        .cloned()
-        .unwrap_or(json!(""));
     let mut entry = Map::new();
     entry.insert("id".to_string(), json!(stable_id(path)));
     entry.insert("path".to_string(), json!(path));
@@ -1013,10 +1051,10 @@ pub fn make_entry(
             .unwrap_or_default()),
     );
     entry.insert("dir".to_string(), json!(py_parent_str(p)));
-    entry.insert("size".to_string(), size_val);
-    entry.insert("mtime".to_string(), json!(mtime));
-    entry.insert("duration".to_string(), duration_val);
-    entry.insert("resolution".to_string(), resolution_val);
+    entry.insert("size".to_string(), json!(meta.1));
+    entry.insert("mtime".to_string(), json!(meta.0));
+    entry.insert("duration".to_string(), json!(0));
+    entry.insert("resolution".to_string(), json!(""));
     entry.insert("status".to_string(), json!(status));
     if let Some(extra) = extra {
         for (k, v) in extra {
@@ -1089,19 +1127,21 @@ pub fn scan_all() -> Value {
     let mut failed: Vec<Value> = Vec::new();
     let mut failed_norm: HashSet<String> = HashSet::new(); // 已收录的失败视频，O(1) 去重
 
-    for vp in collect_all() {
-        let norm = _norm(&vp);
-        let info: Option<&Value> = None; // 不在主线程同步探针；交给前端按需请求
-        if _is_processed(&vp, &done_paths) {
+    let (all_videos, failed_dir, dup_dir) = _collect_videos();
+    for item in &all_videos {
+        let vp = &item.path;
+        let norm = _norm(vp);
+        let meta = (item.mtime, item.size);
+        if _is_processed(vp, &done_paths) {
             // 用 history 中的稳定 id（原路径哈希），保持改名后命中缓存
             let hist = history_by_path.get(&norm);
             let vid_val = match hist {
                 Some(h) => h.get("id").cloned().unwrap_or(Value::Null),
-                None => json!(stable_id(&vp)),
+                None => json!(stable_id(vp)),
             };
             let mut extra = Map::new();
             extra.insert("id".to_string(), vid_val);
-            let mut entry = make_entry(&vp, info, "processed", Some(&extra));
+            let mut entry = make_entry(vp, meta, "processed", Some(&extra));
             if let Some(h) = hist {
                 let obj = entry.as_object_mut().expect("make_entry 恒为 object");
                 obj.insert(
@@ -1143,24 +1183,31 @@ pub fn scan_all() -> Value {
             }
             processed.push(entry);
         } else if failed_paths.contains(&norm) {
-            failed.push(make_entry(&vp, info, "failed", None));
+            failed.push(make_entry(vp, meta, "failed", None));
             failed_norm.insert(norm);
-        } else if _is_stream_video(&vp) {
+        } else if item.weak.unwrap_or(false) || _is_stream_video(vp) {
             // 弱索引封装可直接处理：同时列入待处理与格式修复桶
-            stream.push(make_entry(&vp, info, "stream", None));
-            pending.push(make_entry(&vp, info, "pending", None));
+            stream.push(make_entry(vp, meta, "stream", None));
+            pending.push(make_entry(vp, meta, "pending", None));
         } else {
-            pending.push(make_entry(&vp, info, "pending", None));
+            pending.push(make_entry(vp, meta, "pending", None));
         }
     }
 
-    for (vp, status) in collect_excluded() {
-        let norm = _norm(&vp);
-        if failed_norm.contains(&norm) {
-            continue;
+    for (group, status) in [(&failed_dir, "failed"), (&dup_dir, "duplicate")] {
+        for item in group {
+            let norm = _norm(&item.path);
+            if failed_norm.contains(&norm) {
+                continue;
+            }
+            failed.push(make_entry(
+                &item.path,
+                (item.mtime, item.size),
+                status,
+                None,
+            ));
+            failed_norm.insert(norm);
         }
-        failed.push(make_entry(&vp, None, &status, None));
-        failed_norm.insert(norm);
     }
 
     let m = load_manifest();
@@ -1514,12 +1561,11 @@ mod tests {
     // ═══ make_entry ═══
 
     #[test]
-    fn make_entry_fields_key_order_and_size_fallback() {
-        let e = setup("make_entry");
-        let f = e.tree.join("movie.mp4");
-        let fstr = touch(&f, b"0123456789"); // 10 字节
+    fn make_entry_fields_key_order_and_extra_override() {
+        let tree = tempfile::tempdir().unwrap();
+        let fstr = touch(&tree.path().join("movie.mp4"), b"0123456789");
 
-        let entry = make_entry(&fstr, None, "pending", None);
+        let entry = make_entry(&fstr, (1700000000, 10), "pending", None);
         assert_eq!(
             keys(&entry),
             vec![
@@ -1537,35 +1583,19 @@ mod tests {
         assert_eq!(entry["id"], json!(stable_id(&fstr)));
         assert_eq!(entry["path"], json!(fstr));
         assert_eq!(entry["name"], json!("movie.mp4"));
-        assert_eq!(entry["dir"], json!(path_str(&e.tree)));
-        assert_eq!(entry["size"], json!(10)); // info 缺失 → stat 兜底
-        assert!(entry["mtime"].as_i64().unwrap() > 0);
+        assert_eq!(entry["dir"], json!(path_str(tree.path())));
+        assert_eq!(entry["size"], json!(10));
+        assert_eq!(entry["mtime"], json!(1700000000));
         assert_eq!(entry["duration"], json!(0));
         assert_eq!(entry["resolution"], json!(""));
         assert_eq!(entry["status"], json!("pending"));
 
-        // info 提供 size/duration/resolution（codec 不被 make_entry 拷贝——Python 同款）
-        let info = json!({"size": 555, "duration": 61, "resolution": "1x1", "codec": "h264"});
-        let entry2 = make_entry(&fstr, Some(&info), "processed", None);
-        assert_eq!(entry2["size"], json!(555));
-        assert_eq!(entry2["duration"], json!(61));
-        assert_eq!(entry2["resolution"], json!("1x1"));
-
-        // size 假值（0）→ stat 兜底（`0 or fs_size` 语义）
-        let entry3 = make_entry(&fstr, Some(&json!({"size": 0})), "pending", None);
-        assert_eq!(entry3["size"], json!(10));
-
         // extra 覆盖既有键：id 被覆盖但键位保持在首位（dict.update 语义）
         let mut extra = Map::new();
         extra.insert("id".to_string(), json!("hist-x"));
-        let entry4 = make_entry(&fstr, None, "processed", Some(&extra));
-        assert_eq!(keys(&entry4)[0], "id");
-        assert_eq!(entry4["id"], json!("hist-x"));
-
-        // 不存在的文件：mtime/size 兜底 0
-        let ghost = make_entry(&path_str(&e.tree.join("ghost.mp4")), None, "pending", None);
-        assert_eq!(ghost["mtime"], json!(0));
-        assert_eq!(ghost["size"], json!(0));
+        let entry2 = make_entry(&fstr, (0, 0), "processed", Some(&extra));
+        assert_eq!(keys(&entry2)[0], "id");
+        assert_eq!(entry2["id"], json!("hist-x"));
     }
 
     // ═══ collect_all ═══
@@ -1612,11 +1642,11 @@ mod tests {
         assert_eq!(names, vec!["a1.mp4", "a2.mp4", "b1.mkv", "loose.mp4"]);
     }
 
-    // ═══ collect_excluded ═══
+    // ═══ 排除目录 ═══
 
     #[test]
-    fn collect_excluded_order_and_no_deep_descent() {
-        let e = setup("collect_excluded");
+    fn scan_all_failed_bucket_from_excluded_dirs() {
+        let e = setup("scan_excluded");
         let f1 = touch(&e.tree.join("_failed").join("f1.mp4"), b"x");
         touch(&e.tree.join("_failed").join("f2.txt"), b"x"); // 非视频跳过
         touch(&e.tree.join("_failed").join("sub").join("deeper.mp4"), b"x"); // 不深入
@@ -1636,15 +1666,71 @@ mod tests {
 
         let result = retry_stable(|| {
             pin_root(&e);
-            collect_excluded()
+            scan_all()
         });
+        // 失败在前（同状态内按目录名、文件名排序），重复在后
+        let failed: Vec<(String, String)> = result["failed"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| {
+                (
+                    f["path"].as_str().unwrap().to_string(),
+                    f["status"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect();
         assert_eq!(
-            result,
+            failed,
             vec![
                 (f1, "failed".to_string()),
                 (sf1, "failed".to_string()),
                 (d1, "duplicate".to_string()),
             ]
+        );
+        assert_eq!(result["pending"].as_array().unwrap().len(), 1);
+    }
+
+    // ═══ 弱索引封装分桶 ═══
+
+    #[test]
+    fn scan_all_weak_container_goes_to_stream_and_pending() {
+        let e = setup("scan_stream");
+        let ts = vec![0x47u8; 188 * 4];
+        touch(&e.tree.join("a.mp4"), b"junk");
+        touch(&e.tree.join("b.ts"), &ts);
+        touch(&e.tree.join("c.mts"), &ts);
+        touch(
+            &e.tree.join("d.mpg"),
+            &[&[0u8, 0, 1, 0xba][..], &[0u8; 188]].concat(),
+        );
+        touch(&e.tree.join("f.flv"), b"FLV\x01\x05\x00\x00\x00\x09");
+        touch(&e.tree.join("g.mpg"), b"junk"); // 文件头不符：只进待处理
+        touch(&e.tree.join("script.ts"), b"export const x = 1;"); // 非 MPEG-TS：不收集
+
+        pin_root(&e);
+        save_manifest_checked(&json!({
+            "roots": [json!(path_str(&e.tree))],
+            "adhoc_files": [],
+        }));
+        save_history(&json!({"entries": []})).unwrap();
+
+        let result = retry_stable(|| {
+            pin_root(&e);
+            scan_all()
+        });
+        let names = |key: &str| -> Vec<String> {
+            result[key]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|x| x["name"].as_str().unwrap().to_string())
+                .collect()
+        };
+        assert_eq!(names("stream"), vec!["b.ts", "c.mts", "d.mpg", "f.flv"]);
+        assert_eq!(
+            names("pending"),
+            vec!["a.mp4", "b.ts", "c.mts", "d.mpg", "f.flv", "g.mpg"]
         );
     }
 
@@ -2240,7 +2326,7 @@ mod tests {
             "roots": [json!(path_str(&e.tree))],
             "adhoc_files": [
                 json!(fail_p), // adhoc 指向 _failed 内文件：主循环 failed 分支收录，
-                               // collect_excluded 的同路径条目被 failed_norm 去重
+                               // 排除目录的同路径条目被 failed_norm 去重
                 json!(loose_p),
             ],
         }));
@@ -2327,6 +2413,7 @@ mod tests {
                 ]
             );
             assert!(p["mtime"].as_i64().unwrap() > 0);
+            assert_eq!(p["size"], json!(1)); // 文件大小取自目录列表（adhoc 单独 stat）
         }
         assert_eq!(pend_list[0]["path"], json!(loose_in_tree));
         assert_eq!(pend_list[1]["path"], json!(pend_p));

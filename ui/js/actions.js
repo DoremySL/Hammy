@@ -107,8 +107,7 @@ $('#btn-start').addEventListener('click', async () => {
 async function processSelected() {
   if (state.processing || state.gpuBusy || state.installing || state.llamaPendingLaunch) return;
   if (!state.llamaIntegration && !state.aiConnected) return;
-  const pendingSel = [...state.selected]
-    .map(id => findVideoById(id))
+  const pendingSel = findVideosById([...state.selected])
     .filter(v => v && v.status === 'pending');
   if (!pendingSel.length) { toast('未选中待重命名视频', 'err'); return; }
   const paths = pendingSel.map(v => v.path);
@@ -116,8 +115,7 @@ async function processSelected() {
 }
 
 async function moveOut() {
-  const sel = [...state.selected]
-    .map(id => findVideoById(id))
+  const sel = findVideosById([...state.selected])
     .filter(v => v && (v.status === 'failed' || v.status === 'duplicate'));
   if (!sel.length) { toast('未选中排除视频', 'err'); return; }
   toastBusy(`正在移回 ${sel.length} 个视频…`);
@@ -137,7 +135,7 @@ async function recycleVideos(ids) {
   if (!n) return;
   if (!await showConfirm(`确定把 ${n} 个视频移入回收站吗？\n\n之后如需恢复，可从系统回收站还原。`, { okText: '移入回收站', danger: true })) return;
   toastBusy(`正在移入回收站 ${n} 个视频…`);
-  const paths = ids.map(id => findVideoById(id)).filter(Boolean).map(v => v.path);
+  const paths = findVideosById(ids).filter(Boolean).map(v => v.path);
   const r = await callApi('move_to_recycle', paths);
   if (!r) return;
   if (r.ok) {
@@ -206,7 +204,7 @@ async function openInExplorer(path) {
    导出到文件夹
    ════════════════════════════════════════════════════════════ */
 async function exportToFolder(withNfo) {
-  const sel = [...state.selected].map(id => findVideoById(id)).filter(Boolean);
+  const sel = findVideosById([...state.selected]).filter(Boolean);
   if (!sel.length) { toast('未选中视频', 'err'); return; }
   const folders = await callApi('pick_folders');
   if (!folders || !folders.length) return;
@@ -251,7 +249,7 @@ async function withGpuBusy(apiFn) {
    ════════════════════════════════════════════════════════════ */
 async function detectTags(ids) {
   if (state.gpuBusy) { toast('GPU 正忙，请等待当前操作完成', 'err'); return; }
-  const videos = ids.map(id => findVideoById(id)).filter(v => v && v.status === 'pending');
+  const videos = findVideosById(ids).filter(v => v && v.status === 'pending');
   if (!videos.length) { toast('未选中待处理视频', 'err'); return; }
   const items = videos.map(v => [v.id, v.path]);
   const r = await withGpuBusy(() => callApi('detect_ip_tags', items));
@@ -275,7 +273,7 @@ async function detectTags(ids) {
    ════════════════════════════════════════════════════════════ */
 async function detectSpeech(ids) {
   if (state.gpuBusy) { toast('GPU 正忙，请等待当前操作完成', 'err'); return; }
-  const videos = ids.map(id => findVideoById(id)).filter(v => v && v.path);
+  const videos = findVideosById(ids).filter(v => v && v.path);
   if (!videos.length) { toast('未选中有效视频', 'err'); return; }
   const items = videos.map(v => [v.id, v.path]);
   const r = await withGpuBusy(() => callApi('detect_speech', items));
@@ -308,7 +306,7 @@ async function detectSpeech(ids) {
 }
 
 async function ensureTranscribed(ids) {
-  const videos = ids.map(id => findVideoById(id)).filter(v => v && v.path);
+  const videos = findVideosById(ids).filter(v => v && v.path);
   const need = videos.filter(v => !state.transcribeTranscribedIds.has(v.id)
     && !state.transcribeSilentIds.has(v.id));
   if (need.length) {
@@ -319,7 +317,7 @@ async function ensureTranscribed(ids) {
 
 async function exportSrt(ids) {
   if (state.gpuBusy) { toast('GPU 正忙，请等待当前操作完成', 'err'); return; }
-  const videos = ids.map(id => findVideoById(id)).filter(v => v && v.path);
+  const videos = findVideosById(ids).filter(v => v && v.path);
   if (!videos.length) { toast('未选中有效视频', 'err'); return; }
   await ensureTranscribed(ids);
   const items = videos.map(v => [v.id, v.path]);
@@ -335,7 +333,7 @@ async function exportSrt(ids) {
 }
 
 async function exportSrtTranslated(ids) {
-  const videos = ids.map(id => findVideoById(id)).filter(v => v && v.path);
+  const videos = findVideosById(ids).filter(v => v && v.path);
   if (!videos.length) { toast('未选中有效视频', 'err'); return; }
   await ensureTranscribed(ids);
   if (state.llamaIntegration && !state.aiConnected) {
@@ -371,6 +369,7 @@ function showContextMenu(e, v) {
   }
   const m = $('#ctxmenu');
   const selIds = [...state.selected];
+  const byId = videoIndex();
   const multi = selIds.length > 1;
 
   const groups = [];
@@ -379,7 +378,7 @@ function showContextMenu(e, v) {
     { label: '使用默认播放器播放', fn: () => callApi('play_video', v.path) },
   ];
   const pendingIds = state.view === 'pending' ? selIds.filter(id => {
-    const vv = findVideoById(id);
+    const vv = byId.get(id);
     return vv && vv.status === 'pending';
   }) : [];
   const gTop = [];
@@ -407,7 +406,7 @@ function showContextMenu(e, v) {
   const gTagger = [];
   if (state.view === 'pending' && state.taggerEnabled) {
     const pendingIds2 = selIds.filter(id => {
-      const vv = findVideoById(id);
+      const vv = byId.get(id);
       return vv && vv.status === 'pending';
     });
     if (pendingIds2.length) {
@@ -419,7 +418,7 @@ function showContextMenu(e, v) {
   if (state.transcribeEnabled && (state.view === 'pending' || state.view === 'processed')) {
     const viewStatus = state.view;
     const matchIds = selIds.filter(id => {
-      const vv = findVideoById(id);
+      const vv = byId.get(id);
       return vv && vv.status === viewStatus;
     });
     if (matchIds.length) {
@@ -433,7 +432,7 @@ function showContextMenu(e, v) {
   if (gSpeech.length) groups.push(gSpeech);
   if (state.view === 'failed') {
     const exIds = selIds.filter(id => {
-      const vv = findVideoById(id);
+      const vv = byId.get(id);
       return vv && (vv.status === 'failed' || vv.status === 'duplicate');
     });
     if (exIds.length) {
@@ -446,7 +445,7 @@ function showContextMenu(e, v) {
   const gNfo = [], gRestore = [];
   if (multi) {
     const processedIds = selIds.filter(id => {
-      const vv = findVideoById(id);
+      const vv = byId.get(id);
       return vv && vv.status === 'processed';
     });
     if (processedIds.length) {

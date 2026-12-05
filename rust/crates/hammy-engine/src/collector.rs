@@ -70,7 +70,7 @@ pub fn is_video_file(path: &str) -> bool {
 
 /// Python `str(Path(s))` 入口归一对位：/ → \、折叠空段与 "." 段、去尾随分隔符
 /// （盘符/UNC 根形态保留）、空串 → "."。
-fn py_norm_input(s: &str) -> String {
+pub fn py_norm_input(s: &str) -> String {
     let t = s.replace('/', "\\");
     if t.is_empty() {
         return ".".to_string();
