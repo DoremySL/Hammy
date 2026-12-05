@@ -1,3 +1,4 @@
+"""无后缀视频补后缀、弱索引封装转 MP4/MKV。"""
 from __future__ import annotations
 
 import json
@@ -6,15 +7,16 @@ import subprocess
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
-from .collector import is_mpeg_ts, mpegts_packet_size
+from .collector import mpegts_packet_size
 from .dedup import DUPLICATES_DIR
 from .dependencies import ffmpeg_tools
-from .env import SUBPROCESS_KWARGS, logger
+from .env import logger
+from .video import run_subprocess_with_cancel
 from .failed import move_with_companion
 from .naming import resolve_collision
-from .utils import path_exists, path_stat, rename_file, to_long_path
+from .utils import norm_path, path_exists, path_stat, rename_file, to_long_path
 
 _SKIP_DIRS = frozenset({"_failed", DUPLICATES_DIR})
 
@@ -30,15 +32,15 @@ _FMT_EXT_MAP = {
     "mpeg": ".mpg",
     "vob": ".vob",
     "mpegvideo": ".mpg",
+    "rm": ".rm",
 }
 _MOV_FAMILY = "mov,mp4,m4a,3gp,3g2,mj2"
 _MATROSKA_FAMILY = "matroska,webm"
-_RM_FAMILY = "rm"
-_RMVB_CODECS = frozenset({"rv30", "rv40"})
 _MP4_LIKE_EXTS = (".mp4", ".mov", ".m4v", ".3gp")
 
-# 流式封装（抽帧 seek 不友好）：待处理时转 MP4 的目标格式
-STREAM_EXTS = (".ts", ".mts", ".m2ts")
+# 弱索引封装：处理前先转封装为有索引容器
+CONVERT_EXTS = (".ts", ".mts", ".m2ts", ".mpg", ".mpeg", ".vob", ".flv")
+_WEAK_FORMATS = frozenset({"mpegts", "mpeg", "flv"})
 
 
 def _ensure_tools() -> None:
@@ -47,21 +49,11 @@ def _ensure_tools() -> None:
         ffmpeg_tools.locate()
 
 
-_cancel = threading.Event()
-_procs: Set[subprocess.Popen] = set()
-_proc_lock = threading.Lock()
+_cancel = threading.Event()  # 转换任务取消标志（request_cancel 置位）
 
 
 def request_cancel() -> None:
     _cancel.set()
-    with _proc_lock:
-        procs = list(_procs)
-    for proc in procs:
-        if proc.poll() is None:
-            try:
-                proc.kill()
-            except OSError:
-                pass
 
 
 def reset_cancel() -> None:
@@ -69,31 +61,16 @@ def reset_cancel() -> None:
 
 
 def _run(cmd: List[str], timeout: float) -> Optional[subprocess.CompletedProcess]:
+    """统一子进程运行（文本模式）；取消/超时/启动失败返回 None。"""
     if _cancel.is_set():
         return None
     try:
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                encoding="utf-8", errors="replace", **SUBPROCESS_KWARGS)
+        rc, stdout, stderr = run_subprocess_with_cancel(cmd, timeout, _cancel, text=True)
     except OSError:
         return None
-    with _proc_lock:
-        _procs.add(proc)
-    try:
-        stdout, stderr = proc.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        proc.kill()
-        try:
-            stdout, stderr = proc.communicate(timeout=5)
-        except (subprocess.TimeoutExpired, OSError):
-            stdout, stderr = "", ""
-    except OSError:
+    if rc is None:
         return None
-    finally:
-        with _proc_lock:
-            _procs.discard(proc)
-    if _cancel.is_set():
-        return None
-    return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
+    return subprocess.CompletedProcess(cmd, rc, stdout, stderr)
 
 
 def _probe_json(path: str) -> Optional[Dict[str, Any]]:
@@ -121,8 +98,7 @@ def _matroska_doctype(path: str) -> str:
     return ""
 
 
-def _map_extension(fmt_name: str, major_brand: str, path: str,
-                   codec: str = "") -> Optional[str]:
+def _map_extension(fmt_name: str, major_brand: str, path: str) -> Optional[str]:
     fmt_name = (fmt_name or "").strip()
     if fmt_name == _MOV_FAMILY:
         brand = (major_brand or "").strip().upper()
@@ -135,8 +111,6 @@ def _map_extension(fmt_name: str, major_brand: str, path: str,
         return ".mp4"
     if fmt_name == _MATROSKA_FAMILY:
         return ".webm" if _matroska_doctype(path) == "webm" else ".mkv"
-    if fmt_name == _RM_FAMILY:
-        return ".rmvb" if codec in _RMVB_CODECS else ".rm"
     if fmt_name == "mpegts":
         return ".m2ts" if mpegts_packet_size(path) == 192 else ".ts"
     return _FMT_EXT_MAP.get(fmt_name)
@@ -153,9 +127,9 @@ def _sniff_mp4(path: str) -> bool:
 
 def _mp4_complete(path: str) -> bool:
     try:
-        long = to_long_path(path)
-        fsize = os.path.getsize(long)
-        with open(long, "rb") as f:
+        full = to_long_path(path)
+        fsize = os.path.getsize(full)
+        with open(full, "rb") as f:
             pos = 0
             while pos < fsize:
                 f.seek(pos)
@@ -179,9 +153,10 @@ def _mp4_complete(path: str) -> bool:
 
 
 def _decodable(path: str) -> bool:
+    # null muxer 验证可解码
     r = _run([ffmpeg_tools.ffmpeg, "-v", "error", "-nostats",
               "-i", to_long_path(path), "-map", "0:v:0", "-frames:v", "1",
-              "-f", "rawvideo", "pipe:"], _VALIDATE_TIMEOUT_SEC)
+              "-f", "null", "-"], _VALIDATE_TIMEOUT_SEC)
     return r is not None and r.returncode == 0
 
 
@@ -212,7 +187,7 @@ def detect_video(path: str) -> Dict[str, Any]:
     if not codecs:
         out["reason"] = "非视频（无视频流）"
         return out
-    ext = _map_extension(out["format_name"], brand, path, codecs[0])
+    ext = _map_extension(out["format_name"], brand, path)
     if not ext:
         out["reason"] = f"不支持的封装格式 {out['format_name']}"
         return out
@@ -243,7 +218,7 @@ def scan_extensionless(roots: List[str]) -> List[Dict[str, Any]]:
                 full = os.path.join(dirpath, f)
                 if Path(full).suffix:
                     continue
-                norm = os.path.normcase(os.path.normpath(full))
+                norm = norm_path(full)
                 if norm in seen:
                     continue
                 seen.add(norm)
@@ -326,14 +301,15 @@ def _remux(src: str, dest_dir: Path, stem: str, container: str) -> Dict[str, Any
                 pass
 
 
-def convert_ts(ts_path: str) -> Dict[str, Any]:
-    src = Path(ts_path)
-    out: Dict[str, Any] = {"path": ts_path, "name": src.name,
+def convert_container(path: str) -> Dict[str, Any]:
+    """弱索引封装转 MP4（失败回退 MKV），原件归档。"""
+    src = Path(path)
+    out: Dict[str, Any] = {"path": path, "name": src.name,
                            "ok": False, "reason": ""}
     if src.parent.name.lower() in _SKIP_DIRS:
         out["reason"] = "文件位于排除目录内"
         return out
-    if not path_exists(ts_path):
+    if not path_exists(path):
         out["skipped"] = True
         out["reason"] = "文件不存在（可能已被处理）"
         return out
@@ -341,36 +317,39 @@ def convert_ts(ts_path: str) -> Dict[str, Any]:
         out["skipped"] = True
         out["reason"] = "已取消"
         return out
-    if not is_mpeg_ts(ts_path):
-        out["skipped"] = True
-        out["reason"] = "内容不是 MPEG-TS"
-        return out
     _ensure_tools()
-    info = _probe_json(ts_path)
-    if info is not None and not any(s.get("codec_type") == "video"
-                                    for s in info.get("streams", [])):
+    info = _probe_json(path)
+    if not info:
+        out["skipped"] = True
+        out["reason"] = "无法识别封装"
+        return out
+    if (info.get("format") or {}).get("format_name", "") not in _WEAK_FORMATS:
+        out["skipped"] = True
+        out["reason"] = "内容不是弱索引封装"
+        return out
+    if not any(s.get("codec_type") == "video" for s in info.get("streams", [])):
         out["skipped"] = True
         out["reason"] = "无视频流，跳过"
         return out
-    mp4 = _remux(ts_path, src.parent, src.stem, "mp4")
+    mp4 = _remux(path, src.parent, src.stem, "mp4")
     if mp4["ok"]:
         result = mp4
     else:
         if _cancel.is_set():
             out["reason"] = "已取消"
             return out
-        mkv = _remux(ts_path, src.parent, src.stem, "mkv")
+        mkv = _remux(path, src.parent, src.stem, "mkv")
         if not mkv["ok"]:
             out["reason"] = f"{mp4['reason']}；{mkv['reason']}"
-            logger.warning(f"格式修复: TS 转换失败 {ts_path}: {out['reason']}")
+            logger.warning(f"格式修复: 弱封装转换失败 {path}: {out['reason']}")
             return out
         result = mkv
     out.update(ok=True, out=result["out"], container=result["container"])
-    archived, dest, err = move_with_companion(ts_path, DUPLICATES_DIR)
+    archived, dest, err = move_with_companion(path, DUPLICATES_DIR)
     if archived:
-        logger.info(f"格式修复: 已转换 {out['out']}，原 TS 已归档 "
+        logger.info(f"格式修复: 已转换 {out['out']}，原文件已归档 "
                     f"{dest.parent.name}/{dest.name}")
     else:
         out["reason"] = f"原文件归档失败: {err}"
-        logger.warning(f"格式修复: 已转换 {out['out']}，但原 TS 归档失败: {err}")
+        logger.warning(f"格式修复: 已转换 {out['out']}，但原文件归档失败: {err}")
     return out

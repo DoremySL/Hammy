@@ -1,0 +1,18 @@
+[package]
+name = "stub_llama"
+version = "0.1.0"
+edition = "2021"
+
+# 独立出 hammy 工作区（不改 hammy 的根 Cargo.toml）
+[workspace]
+
+
+[[bin]]
+name = "llama-server"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = "z"
+lto = false
+codegen-units = 16
+panic = "abort"

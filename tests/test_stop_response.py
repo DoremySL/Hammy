@@ -1,9 +1,9 @@
-"""手动停止响应速度优化的回归测试。
+"""手动停止（stop_event）响应行为的回归测试。
 
 覆盖：
-- 改动①：analyze_frames 在 AI 请求进行中收到 stop_event，立即返回 cancel
-- 改动②：AnalyzeStream.close 在 stop_event 置位时走快路径，unregister/unlink 仍执行
-- 改动④：llama_cpp.stop 把 grace 透传给 _terminate_process
+- analyze_frames 在 AI 请求进行中收到 stop_event，立即返回 cancel
+- AnalyzeStream.close 在 stop_event 置位时走快路径，unregister/unlink 仍执行
+- llama_cpp.stop 把 grace 透传给 _terminate_process
 """
 import sys
 import threading
@@ -21,7 +21,7 @@ from batch_rename.types import Frame
 
 
 class TestAnalyzeFramesCancel(unittest.TestCase):
-    """改动①：AI 调用进行中置位 stop_event，应立即返回 cancel。"""
+    """AI 调用进行中置位 stop_event，应立即返回 cancel。"""
 
     def test_cancel_during_request(self):
         blocker = threading.Event()
@@ -45,7 +45,7 @@ class TestAnalyzeFramesCancel(unittest.TestCase):
         config.frame_time_tags = False
         config.prompt = "p"
 
-        frames = [Frame(ts=0.0, b64="")]
+        frames = [Frame(ts=0.0, b64="", point_index=0)]
         stop_event = threading.Event()
         result_box = {}
 
@@ -69,10 +69,10 @@ class TestAnalyzeFramesCancel(unittest.TestCase):
 
 
 class TestAnalyzeStreamCloseFastPath(unittest.TestCase):
-    """改动②：stop_event 置位时 close 走快路径，unregister/unlink 仍执行。"""
+    """stop_event 置位时 close 走快路径，unregister/unlink 仍执行。"""
 
     def _mk_stream(self, stop_set, broken):
-        from gui_app.pixai_tagger import AnalyzeStream
+        from gui_app.tagger import AnalyzeStream
         stream = AnalyzeStream.__new__(AnalyzeStream)
         se = threading.Event()
         if stop_set:
@@ -90,19 +90,24 @@ class TestAnalyzeStreamCloseFastPath(unittest.TestCase):
 
     def test_close_fast_path_on_stop(self):
         stream = self._mk_stream(stop_set=True, broken=False)
-        with mock.patch("gui_app.pixai_tagger.unregister_subprocess") as mock_unreg, \
-             mock.patch("gui_app.pixai_tagger.os.unlink") as mock_unlink:
+        with mock.patch("gui_app.installer.subprocess.run") as mock_run, \
+             mock.patch("gui_app.tagger.unregister_subprocess") as mock_unreg, \
+             mock.patch("gui_app.tagger.os.unlink") as mock_unlink:
             r = stream.close()
         self.assertFalse(r["ok"])
         self.assertEqual(r["error"], "已停止")
-        stream.p.terminate.assert_called_once()
+        # 终止统一走 _terminate_proc 的 taskkill /T /F（连子树一起杀）
+        mock_run.assert_called_once()
+        self.assertEqual(mock_run.call_args.args[0][:4],
+                         ["taskkill", "/T", "/F", "/PID"])
+        stream.p.terminate.assert_not_called()
         mock_unreg.assert_called_once_with(stream.p)
         mock_unlink.assert_called_once_with(stream._params_path)
 
     def test_close_normal_path_when_no_stop(self):
         stream = self._mk_stream(stop_set=False, broken=False)
-        with mock.patch("gui_app.pixai_tagger.unregister_subprocess"), \
-             mock.patch("gui_app.pixai_tagger.os.unlink"):
+        with mock.patch("gui_app.tagger.unregister_subprocess"), \
+             mock.patch("gui_app.tagger.os.unlink"):
             r = stream.close()
         self.assertTrue(r["ok"])
         self.assertIsNone(r["error"])
@@ -110,7 +115,7 @@ class TestAnalyzeStreamCloseFastPath(unittest.TestCase):
 
 
 class TestStopGrace(unittest.TestCase):
-    """改动④：stop(grace=...) 透传给 _terminate_process(wait=...)。"""
+    """stop(grace=...) 透传给 _terminate_process(wait=...)。"""
 
     def setUp(self):
         from gui_app import llama_cpp

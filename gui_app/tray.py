@@ -1,13 +1,8 @@
-"""tray.py — 最小化隐藏到系统托盘（pystray）。
-
-pystray/PIL 未安装时 start_tray 返回 False，窗口保持普通最小化行为。
-有 hammy.ico / icon.ico 时用作托盘图标，否则程序生成占位图标。
-"""
+"""最小化隐藏到系统托盘（pystray）；pystray 缺失时保持普通最小化。"""
 from __future__ import annotations
 
 import sys
 import threading
-from pathlib import Path
 
 _WINDOW_TITLE = "Hammy"  # 与 app.WINDOW_TITLE 一致（避免循环导入）
 
@@ -37,10 +32,11 @@ def _find_hwnd() -> int | None:
 
 
 def _load_icon_image():
-    """托盘图标：优先 gui_app/ui 下的 hammy.ico / icon.ico，否则生成占位图。"""
+    """托盘图标：优先应用根目录 ui 下的 hammy.ico / icon.ico，否则生成占位图。"""
     from PIL import Image, ImageDraw, ImageFont
 
-    uidir = Path(__file__).resolve().parent / "ui"
+    from .env import APP_ROOT
+    uidir = APP_ROOT / "ui"
     for name in ("hammy.ico", "icon.ico"):
         p = uidir / name
         if p.is_file():

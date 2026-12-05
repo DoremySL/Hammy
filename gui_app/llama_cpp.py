@@ -1,4 +1,4 @@
-"""llama_cpp.py — 简易 llama.cpp 安装/启动器：拉起 llama-server 并注册到子进程表，主程序退出自动终止。"""
+"""llama.cpp 安装/启动器：拉起 llama-server 并注册子进程表，退出自动终止。"""
 from __future__ import annotations
 
 import gzip
@@ -23,11 +23,11 @@ from .installer import detect_gpu, pick_cuda_version, start_cancel_watcher, Inst
 from .js_push import js_pusher
 from batch_rename.env import SUBPROCESS_KWARGS
 from batch_rename.subprocess_registry import register_subprocess, unregister_subprocess
-from batch_rename.utils import force_rmtree
+from batch_rename.utils import force_rmtree, safe_int
 
 # ── 路径 ──
 LLAMA_DIR = APP_ROOT / "llama.cpp"
-# 模型文件夹与 llama.cpp 同级（卸载 llama.cpp 时不删除，可复用）
+# 模型目录与 llama.cpp 同级，卸载不删
 MODELS_DIR = LLAMA_DIR.parent / "models"
 EXE_NAME = "llama-server.exe"
 
@@ -50,7 +50,11 @@ def get_models_dir() -> Path:
         return MODELS_DIR
 
 
-# 只需第一个含 win 构建的 release，per_page 过大会多传数倍 JSON
+# 稳定版构建指针（升级正式版时同步改这两个常量）
+STABLE_VERSION = "v1.0.0"
+STABLE_BUILD_TAG = "b12359"
+GITHUB_TAG_API = "https://api.github.com/repos/ggml-org/llama.cpp/releases/tags/"
+# 预发布版取列表首个
 GITHUB_API = "https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=5"
 
 # ── 默认启动参数 ──
@@ -82,6 +86,8 @@ DEFAULTS: Dict[str, Any] = {
     "spec_draft_n": "",
     # MoE 模型专用：把前 N 个专家层权重留在 CPU（0 = 全部上 GPU）
     "n_cpu_moe": 0,
+    # MoE 专家显存缓存 MiB（0 = 关闭；缓存被反复命中的 CPU 专家权重）
+    "moe_cache_mib": 0,
 }
 
 # ── 运行时状态 ──
@@ -126,7 +132,7 @@ def _fetch_json(url: str, timeout: float = 20.0,
         if cancel_event is not None and cancel_event.is_set():
             raise InstallCancelled()
         try:
-            # 声明可接受 gzip：GitHub 的 JSON 压缩后体积约为原始的 1/10
+            # 声明 gzip（GitHub JSON 压缩后约 1/10 体积）
             req = urllib.request.Request(url, headers={
                 "User-Agent": "video-rename-gui",
                 "Accept-Encoding": "gzip",
@@ -137,7 +143,7 @@ def _fetch_json(url: str, timeout: float = 20.0,
                     stop_watch = start_cancel_watcher(cancel_event, resp.close)
                 try:
                     raw = resp.read()
-                    # urllib 不自动解压；magic 兜底覆盖代理强制压缩但不回传编码头的情形
+                    # urllib 不自动解压，magic 兜底
                     if (resp.headers.get("Content-Encoding", "").lower() == "gzip"
                             or raw[:2] == b"\x1f\x8b"):
                         raw = gzip.decompress(raw)
@@ -150,7 +156,7 @@ def _fetch_json(url: str, timeout: float = 20.0,
         except urllib.error.HTTPError as e:
             if (e.code < 500 and e.code != 429) or attempt >= _FETCH_RETRIES:
                 raise
-        except Exception as e:
+        except Exception:
             if cancel_event is not None and cancel_event.is_set():
                 raise InstallCancelled()
             if attempt >= _FETCH_RETRIES:
@@ -189,7 +195,7 @@ _CUDART_RE = re.compile(r"cudart-llama-bin-win-cuda-(\d+\.\d+)-x64\.zip$")
 _CACHE_TTL = 10 * 60
 _cached_release_at = 0.0
 
-# 启动健康检查超时（秒）：大模型加载可能更慢，但超时后会自动停止未就绪进程
+# 启动健康检查超时（秒）
 _HEALTH_TIMEOUT_SEC = 90.0
 
 
@@ -267,7 +273,7 @@ def _parse_release_assets(data: Any) -> Optional[Tuple[str, List[Dict[str, Any]]
 
 def get_latest_release_assets(force: bool = False,
                               stop_event: Optional[threading.Event] = None) -> Dict[str, Any]:
-    """拉取最新可用 release 并解析 win 构建资源（预编译 + cudart）。"""
+    """拉取 release 并解析 win 构建资源（稳定版 + 预发布版双渠道）。"""
     global _cached_release, _cached_release_at, _release_fetching
     with _cache_lock:
         if not force and _cached_release is not None and (time.time() - _cached_release_at) < _CACHE_TTL:
@@ -286,28 +292,40 @@ def get_latest_release_assets(force: bool = False,
         releases = _fetch_json(GITHUB_API, cancel_event=stop_event)
         if not isinstance(releases, list):
             raise RuntimeError("GitHub 返回格式异常，未获取到 release 列表")
-        found = None
-        for rel in releases:
-            found = _parse_release_assets(rel)
-            if found is not None:
-                break
-        if found is None:
+        pre = next((f for f in (_parse_release_assets(rel) for rel in releases
+                                if isinstance(rel, dict)) if f is not None), None)
+        stable = None
+        try:
+            stable = _parse_release_assets(
+                _fetch_json(GITHUB_TAG_API + STABLE_BUILD_TAG, cancel_event=stop_event))
+        except Exception:
+            pass  # 稳定构建获取失败时仅提供预发布渠道
+        if stable is None and pre is None:
             raise RuntimeError("最近 release 中没有可用 win 构建资产")
-        tag, builds = found
 
         gpu = detect_gpu()
-        recommended_key = pick_cuda_version(
-            gpu.get("cuda_max", ""),
-            [(b["key"], b["ver"]) for b in builds if b["type"] == "cuda"],
-        )
-        if recommended_key is None:
-            recommended_key = next((b["key"] for b in builds if b["type"] == "cpu"), None)
+
+        def _channel(cid: str, name: str, found) -> Dict[str, Any]:
+            tag, builds = found
+            recommended_key = pick_cuda_version(
+                gpu.get("cuda_max", ""),
+                [(b["key"], b["ver"]) for b in builds if b["type"] == "cuda"],
+            )
+            if recommended_key is None:
+                recommended_key = next((b["key"] for b in builds if b["type"] == "cpu"), None)
+            return {"id": cid, "name": name, "tag": tag,
+                    "builds": builds, "recommended_key": recommended_key}
+
+        channels = []
+        if stable is not None:
+            channels.append(_channel("stable", "稳定版",
+                                     (f"{STABLE_VERSION} · {STABLE_BUILD_TAG}", stable[1])))
+        if pre is not None:
+            channels.append(_channel("pre", "预发布版", pre))
 
         result: Dict[str, Any] = {
             "ok": True,
-            "tag": tag,
-            "builds": builds,
-            "recommended_key": recommended_key,
+            "channels": channels,
             "gpu": gpu,
         }
         with _cache_lock:
@@ -389,7 +407,7 @@ def _read_gguf_meta(path: Path, max_bytes: int = 8 << 20) -> Dict[str, Any]:
     except struct.error:
         return {}
     for _ in range(kv_count):
-        # 顺序读完全部 KV（键数有限，均在头部；不读张量区）
+        # 顺序读 KV（不读张量区）
         try:
             n, = struct.unpack_from(endian + "Q", head, pos)
             pos += 8
@@ -476,10 +494,7 @@ def _dir_fingerprint(base: Path, force: bool = False) -> str:
 
 
 def _load_scan_cache() -> Dict[str, Any]:
-    """读取模型扫描缓存（mtime 缓存）；缺失 / 损坏 / 非 dict 一律按无缓存处理。
-
-    结构：{"dirs": {models_dir: {"fingerprint": str, "models": [...]}}}。
-    """
+    """读模型扫描缓存（mtime 缓存），缺失/损坏按无缓存处理；结构 {"dirs": {dir: {fingerprint, models}}}。"""
     try:
         from .workspace_paths import LLAMA_SCAN_CACHE_FILE
         from .workspace_store import read_json_cached
@@ -569,7 +584,7 @@ def model_config_updates(params: Dict[str, Any]) -> Tuple[str, Dict[str, Any]]:
     for k, v in params.items():
         if k in _GLOBAL_ONLY_KEYS:
             continue
-        if k == "n_cpu_moe":
+        if k == "n_cpu_moe" or k == "moe_cache_mib":
             try:
                 n = int(v or 0)
             except (ValueError, TypeError):
@@ -618,6 +633,7 @@ def ensure_model_configs(models: List[Dict[str, Any]]) -> Dict[str, Any]:
                          if k not in _GLOBAL_ONLY_KEYS}
                 entry["ctx"] = DEFAULTS["ctx"]  # 上下文窗口初始默认（与全局默认同源）
                 entry.pop("n_cpu_moe", None)
+                entry.pop("moe_cache_mib", None)
                 inner[p] = entry
             return inner
 
@@ -701,7 +717,7 @@ def _log_network_fallback(log_fn) -> None:
     log_fn("网络原因导致失败时，请稍后再试；也可手动下载解压安装：")
     log_fn("打开 https://github.com/ggml-org/llama.cpp/releases 下载对应 zip"
            "（cuda 预编译包，内含 llama-server.exe）")
-    log_fn(f"解压后放入 {LLAMA_DIR} 文件夹，重新打开设置刷新状态即可（即「手动安装」模式）。")
+    log_fn(f"解压后放入 {LLAMA_DIR} 文件夹，重新打开设置刷新状态即可。")
 
 
 def _normalize_layout(target: Path) -> bool:
@@ -767,8 +783,9 @@ def _extract_model_info(meta: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def install(build_sel: str, log_fn=None, proxy: str = "",
-            stop_event: Optional[threading.Event] = None) -> Dict[str, Any]:
-    """安装 llama.cpp：支持 manual / cuda-<ver> / vulkan / cpu。"""
+            stop_event: Optional[threading.Event] = None,
+            channel: str = "stable") -> Dict[str, Any]:
+    """安装 llama.cpp：支持 manual / cuda-<ver> / vulkan / cpu。channel ∈ stable/pre。"""
     log_fn = log_fn or _stderr_log
     proxy = _norm_proxy(proxy)
 
@@ -818,7 +835,10 @@ def install(build_sel: str, log_fn=None, proxy: str = "",
         return {"ok": False, "error": f"获取 release 失败: {e}"}
     if not release.get("ok"):
         return {"ok": False, "error": release.get("error", "获取 release 失败")}
-    build = _parse_build_sel(build_sel, release["builds"])
+    ch = next((c for c in release.get("channels", []) if c.get("id") == channel), None)
+    if ch is None:
+        return {"ok": False, "error": f"未找到版本渠道: {channel}"}
+    build = _parse_build_sel(build_sel, ch["builds"])
     if build is None:
         return {"ok": False, "error": f"未找到构建: {build_sel}"}
 
@@ -829,14 +849,10 @@ def install(build_sel: str, log_fn=None, proxy: str = "",
     cu_zip = LLAMA_DIR / f"_cudart_{key}.zip"
     try:
         tag = build["type"] + ((" " + build["ver"]) if build["ver"] else "")
-        log_fn(f"开始安装 llama.cpp（{tag}）…")
+        log_fn(f"开始安装 llama.cpp（{ch['tag']} · {tag}）…")
         _check_cancel()
         if proxy:
-            log_fn(f"下载将使用加速代理：{proxy}（构建列表仍从官方获取）")
-        if build.get("cudart_url"):
-            log_fn("将下载「预编译」与「cudart」两个压缩包…")
-        else:
-            log_fn("将下载「预编译」压缩包（单个文件）…")
+            log_fn(f"下载将使用加速代理：{proxy}")
 
         items = [{"url": _proxy_url(proxy, build["precompiled_url"]),
                   "filename": pre_zip.name,
@@ -851,21 +867,20 @@ def install(build_sel: str, log_fn=None, proxy: str = "",
 
         def _dl_progress(ev: Dict[str, Any]):
             if ev.get("type") == "progress" and ev.get("total") and ev.get("pct") is not None:
-                pct10 = int(ev["pct"] * 100 // 10)
-                if pct10 > last_pct["v"]:
-                    last_pct["v"] = pct10
-                    log_fn(f"  [{ev['file']}] {int(ev['pct'] * 100)}%"
+                pct = ev["pct"]
+                cur = int(pct * 100)
+                if cur > last_pct["v"]:
+                    last_pct["v"] = cur
+                    log_fn(f"  下载中 {cur}%"
                            f"（{ev['done'] // (1024 * 1024)}"
                            f"/{ev['total'] // (1024 * 1024)} MB）")
-                steps.push(2, ((ev.get("idx", 1) - 1) + ev["pct"]) / max(1, ev.get("count", 1)))
-            elif ev.get("type") in ("file_done", "file_skip"):
-                steps.push(2, ev.get("idx", 0) / max(1, ev.get("count", 1)))
+                steps.push(2, pct)
 
         steps.push(2)
         from . import models_downloader
-        r = models_downloader.download_urls(items, str(LLAMA_DIR), log_fn=log_fn,
-                                            progress_cb=_dl_progress,
-                                            cancel_event=stop_event)
+        r = models_downloader.download_urls_parallel(items, str(LLAMA_DIR), log_fn=log_fn,
+                                                     progress_cb=_dl_progress,
+                                                     cancel_event=stop_event)
         if r.get("cancelled"):
             raise InstallCancelled()
         if not r.get("ok"):
@@ -873,25 +888,21 @@ def install(build_sel: str, log_fn=None, proxy: str = "",
             _log_network_fallback(log_fn)
             if proxy:
                 # 代理只作用于下载：超时/失败时大概率是代理站本身失效
-                log_fn(f"提示：当前加速代理站 {proxy} 可能已失效或暂时不稳定（下载超时多为代理失效）。")
+                log_fn(f"提示：当前加速代理站 {proxy} 可能已失效或暂时不稳定。")
                 log_fn("可用浏览器/搜索引擎搜索「GitHub 加速代理」查找最新可用地址，")
                 log_fn("回到安装弹窗的「加速代理地址」中换一个再试；也可改用「GitHub 直连」或「手动安装」。")
             return {"ok": False, "error": f"下载失败: {errs or r.get('error') or '未知错误'}"}
 
         _check_cancel()
         steps.push(3)
-        log_fn(("两个压缩包下载完成，开始解压…" if build.get("cudart_url")
-                else "压缩包下载完成，开始解压…"))
-        log_fn("解压预编译二进制…")
         with zipfile.ZipFile(pre_zip) as z:
             z.extractall(LLAMA_DIR)
         if build.get("cudart_url"):
             _check_cancel()
-            log_fn("解压 cudart 运行时…")
             with zipfile.ZipFile(cu_zip) as z:
                 z.extractall(LLAMA_DIR)
         else:
-            log_fn("（该版本无独立 cudart 包，跳过）")
+            log_fn("该版本无独立 cudart 包，跳过")
 
         if not _normalize_layout(LLAMA_DIR):
             return {"ok": False, "error": "解压后未找到 llama-server.exe，目录结构可能异常"}
@@ -919,7 +930,7 @@ def remove(log_fn=None) -> Dict[str, Any]:
     try:
         stop(log_fn=log_fn)
     except Exception as e:
-        log_fn(f"停止服务时出错（继续尝试删除）: {e}")
+        log_fn(f"停止服务时出错，继续删除: {e}")
 
     if LLAMA_DIR.is_dir():
         last_err: Optional[Exception] = None
@@ -971,21 +982,11 @@ def _local_host(host: str) -> str:
     return "127.0.0.1" if host in ("0.0.0.0", "::", "") else host
 
 
-def _to_int(v: Any, default: int) -> int:
-    """宽松转 int；失败返回 default。"""
-    try:
-        return int(v)
-    except (ValueError, TypeError):
-        return default
-
-
 def _build_args(model_path: Path, p: Dict[str, Any], layers: int = 0) -> List[str]:
     def num(key, default):
-        return _to_int(p.get(key, default), default)
+        return safe_int(p.get(key, default), default)
 
-    # ngl 恰好等于层数时视为「全量卸载」，自动改写为 999：
-    # llama.cpp 的卸载单位是「N 个块 + 输出层」共 N+1 个、从后往前分（i_gpu_start = N+1-ngl），
-    # ngl = 层数时恰好把块 0 留在 CPU；tensor 并行下该 CPU 块每步串行执行，吞吐显著下降
+    # ngl=层数时 llama.cpp 会把块 0 留在 CPU（卸载单位 N+1），tensor 并行下拖慢吞吐 → 改写 999
     ngl = num("ngl", DEFAULTS["ngl"])
     if ngl > 0 and layers > 0 and ngl == layers:
         ngl = 999
@@ -1016,6 +1017,10 @@ def _build_args(model_path: Path, p: Dict[str, Any], layers: int = 0) -> List[st
     n_cpu_moe = num("n_cpu_moe", 0)
     if n_cpu_moe > 0:
         args += ["--n-cpu-moe", str(n_cpu_moe)]
+    # MoE 专家显存缓存（配合专家留 CPU）：0 = 不传参
+    moe_cache = num("moe_cache_mib", 0)
+    if moe_cache > 0:
+        args += ["--moe-cache-mib", str(moe_cache)]
     # 加载模式；空 = 自动（不传参）；非法值忽略
     lm = str(p.get("load_mode", DEFAULTS["load_mode"]) or "").strip().lower()
     if lm in ("mmap", "mmap+mlock", "none", "mlock", "dio"):
@@ -1027,13 +1032,13 @@ def _build_args(model_path: Path, p: Dict[str, Any], layers: int = 0) -> List[st
     imax = str(p.get("image_max_tokens", DEFAULTS["image_max_tokens"]) or "").strip()
     if imax.isdigit():
         args += ["--image-max-tokens", imax]
-    # 推理控制：off 关闭思考（默认，防复读）；auto/on 显式开关；思考深度仅文档支持的 low/medium/xhigh
+    # 推理控制：off（默认）/ auto / on / --reasoning-effort 档位
     mode = str(p.get("reasoning_mode", DEFAULTS["reasoning_mode"]) or "off").strip().lower()
     if mode == "auto":
         args += ["--reasoning", "auto"]
     elif mode == "on":
         args += ["--reasoning", "on"]
-    elif mode in ("low", "medium", "xhigh"):
+    elif mode in ("minimal", "low", "medium", "high", "xhigh", "max"):
         args += ["--reasoning-effort", mode]
     else:
         args += ["--reasoning", "off", "--reasoning-budget", "0"]
@@ -1041,12 +1046,14 @@ def _build_args(model_path: Path, p: Dict[str, Any], layers: int = 0) -> List[st
     kv = str(p.get("kv_quant", DEFAULTS["kv_quant"]) or "").strip().lower()
     if kv:
         args += ["--cache-type-k", kv, "--cache-type-v", kv]
-    # mmproj：空 = 不使用；权重放 CPU 时附加 --no-mmproj-offload
+    # mmproj：显式指定 / auto 检测 / 显式 --no-mmproj（防自动加载同目录投影）
     mmproj = p.get("mmproj", "") or ""
     if mmproj:
         args += ["--mmproj", str(mmproj)]
         if p.get("no_mmproj_offload", DEFAULTS["no_mmproj_offload"]):
             args.append("--no-mmproj-offload")
+    elif not p.get("mmproj_auto", DEFAULTS["mmproj_auto"]):
+        args.append("--no-mmproj")
     # MTP 投机解码：不传参 = 不启用；同目录有 mtp 草稿模型时附加 --model-draft
     spec = str(p.get("spec_draft_n", DEFAULTS["spec_draft_n"]) or "").strip()
     if spec in ("1", "2", "3", "4", "5"):
@@ -1055,7 +1062,7 @@ def _build_args(model_path: Path, p: Dict[str, Any], layers: int = 0) -> List[st
         if draft:
             args += ["--model-draft", str(draft)]
     extra = p.get("extra_args", "") or ""
-    # 前端传 argv 列表（可嵌套）；兜底：非列表（手改配置）按空格拆分
+    # argv 列表（可嵌套）；非列表按空格拆分（手改配置）
     if isinstance(extra, (list, tuple)):
         for e in extra:
             if isinstance(e, (list, tuple)):
@@ -1066,7 +1073,7 @@ def _build_args(model_path: Path, p: Dict[str, Any], layers: int = 0) -> List[st
                     args.append(e)
     elif str(extra).strip():
         args += str(extra).split()
-    # 别名 -a：空 = 不传；argv 列表无 shell 解析，值内空格天然安全
+    # 别名 -a：空 = 不传
     alias = str(p.get("alias", "") or "").strip()
     if alias:
         args += ["-a", alias]
@@ -1151,10 +1158,7 @@ def _wait_for_health(host: str, port: int, timeout: float, log_fn, proc: subproc
 
 def launch(model_path: str, params: Dict[str, Any], log_fn=None,
            server_log_fn=None) -> Dict[str, Any]:
-    """启动 llama-server。model_path 为空时自动从 models/ 选取（仅一个则用，多个则报错）。
-
-    log_fn 收生命周期提示（进普通日志栏），server_log_fn 收 llama-server 原始输出（进专用视图）。
-    """
+    """启动 llama-server；model_path 空时自动选模型。log_fn 收生命周期提示，server_log_fn 收原始输出。"""
     log_fn = log_fn or _stderr_log
     server_log_fn = server_log_fn or log_fn
 
@@ -1209,8 +1213,8 @@ def launch(model_path: str, params: Dict[str, Any], log_fn=None,
         args = _build_args(mp, merged, layers)
         cmd = [str(exe)] + args
 
-        # 端口占用预检：被占立即报错，避免启动后健康检查白等超时、误判模型加载失败
-        chk_port = _to_int(merged.get("port"), 8080)
+        # 端口占用预检，避免健康检查白等
+        chk_port = safe_int(merged.get("port"), 8080)
         if not 0 < chk_port < 65536:
             return {"ok": False, "error": f"端口 {chk_port} 无效，请填写 1-65535 之间的端口"}
         if _port_in_use(_local_host(str(merged.get("host", DEFAULTS["host"]))), chk_port):
@@ -1260,7 +1264,7 @@ def launch(model_path: str, params: Dict[str, Any], log_fn=None,
     if not _wait_for_health(_local_host(host), port, timeout=_HEALTH_TIMEOUT_SEC, log_fn=log_fn, proc=proc):
         alive = proc.poll() is None
         if alive:
-            # 超时但进程仍存活：回收并清状态，否则残留进程与「启动失败」矛盾、无法重启动
+            # 超时且进程存活：回收清状态防残留
             log_fn("健康检查超时，正在停止未就绪的 llama-server…")
             fail_head = (f"服务启动后未在 {int(_HEALTH_TIMEOUT_SEC)} 秒内就绪"
                          "（模型加载可能过慢或显存不足）")
@@ -1268,7 +1272,7 @@ def launch(model_path: str, params: Dict[str, Any], log_fn=None,
                 _terminate_process(proc)
             except Exception as e:
                 if proc.poll() is None:
-                    # 强杀后仍存活：保留句柄与注册，报「启动失败」，再次启动/停止时可回收重试
+                    # 强杀后仍存活：保留句柄报启动失败
                     fail_msg = f"{fail_head}，自动停止失败（PID {proc.pid}）：{e}"
                     with _state_lock:
                         if _llama_proc is proc:
@@ -1286,7 +1290,7 @@ def launch(model_path: str, params: Dict[str, Any], log_fn=None,
             if tail:
                 fail_msg += f"，最后输出：{tail}"
             with _state_lock:
-                # 仅当自己仍是当前进程时才清状态/句柄，避免误清并发启动的新进程
+                # 仅当自己仍是当前进程时才清状态
                 if _llama_proc is proc:
                     _llama_state["running"] = False
                     _llama_state["starting"] = False
@@ -1299,7 +1303,7 @@ def launch(model_path: str, params: Dict[str, Any], log_fn=None,
         tail = _tail_snippet(out_tail, out_tail_lock)
         fail_msg += f"，最后输出：{tail}" if tail else "，请查看日志"
         with _state_lock:
-            # 启动窗口内退出：_reader_thread 可能已清理，这里兜底补记失败原因
+            # 启动窗口内退出，兜底补记失败原因
             if _llama_proc is proc:
                 _llama_state["running"] = False
                 _llama_state["starting"] = False
@@ -1311,13 +1315,6 @@ def launch(model_path: str, params: Dict[str, Any], log_fn=None,
             return {"ok": False, "cancelled": True, "error": "启动已手动停止"}
         return {"ok": False, "error": fail_msg}
     log_fn("模型加载完成，服务已就绪。")
-    # 并发数快照：记录本次启动实际生效的 -np，供本地推理集成接管 ai_workers
-    try:
-        from .config_store import update_llama_config
-        update_llama_config(
-            lambda c: c.update(parallel=_to_int(merged.get("parallel"), DEFAULTS["parallel"])))
-    except Exception:
-        pass
     with _state_lock:
         _llama_state["starting"] = False   # 健康检查通过 → 「运行中」
     _notify_state_change()
@@ -1347,7 +1344,7 @@ def stop(log_fn=None, grace: float = 5.0) -> Dict[str, Any]:
         _terminate_process(proc, wait=grace)
     except Exception as e:
         if proc.poll() is None:
-            # 强杀后仍存活：保留句柄与注册，状态如实保持「运行中」，可再次停止
+            # 强杀后仍存活：保留句柄，可再次停止
             return {"ok": False, "error": f"停止失败: {e}"}
     try:
         unregister_subprocess(proc)
@@ -1360,7 +1357,7 @@ def stop(log_fn=None, grace: float = 5.0) -> Dict[str, Any]:
 
 
 def pause_for_task(log_fn=None) -> Dict[str, Any]:
-    """让出显存：其他高显存任务（Hammy Tagger / Whisper 推理）开始前停止 llama-server。"""
+    """让出显存：其他高显存任务（Hammy Tagger / 语音转写）开始前停止 llama-server。"""
     log_fn = log_fn or _stderr_log
     with _state_lock:
         proc = _llama_proc

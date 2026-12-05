@@ -1,14 +1,14 @@
 """GUI 托管的结构化配置；主配置唯一来源 _workspace/config.json（由 GUI 读写）。"""
 from __future__ import annotations
 
-from typing import Any, Callable, Dict
+from typing import Any, Callable, Dict, Optional
 
 from .workspace_paths import (
     CONFIG_FILE,
     LLAMA_CONFIG_FILE,
     LLAMA_MODEL_CONFIGS_FILE,
     TAGGER_CONFIG_FILE,
-    WHISPER_CONFIG_FILE,
+    TRANSCRIBE_CONFIG_FILE,
 )
 from .workspace_store import NO_WRITE, read_json_cached, update_json
 
@@ -29,15 +29,12 @@ def _default_config() -> Dict[str, Any]:
             "ai_timeout": 300,
             "ai_workers": 4,
             "enforce_json_mode": True,
-            # 调试开关：完成日志在「召回N个关键词」后列出具体关键词（GUI 无开关，手动改）
-            "rag_debug_keywords": False,
         },
         "video": {
-            "sampling_points": 5,
+            "sampling_points": 7,
             "frames_per_point": 3,
-            "frame_max_side": 640,
+            "frame_max_side": 672,
             "frame_time_tags": 2,
-            "frame_extract_mode": "auto",
         },
         "naming": {
             "naming_mode": "date",
@@ -48,6 +45,7 @@ def _default_config() -> Dict[str, Any]:
         "nfo_auto_export": False,
         "animation_enabled": True,
         "experimental": {},
+        "debug_log": False,
     }
 
 
@@ -83,31 +81,11 @@ def load_config() -> Dict[str, Any]:
             return current
         return NO_WRITE
 
-    cfg = update_json(CONFIG_FILE, _ensure)
-    # 组装 experimental 段（模块配置合成，仅内存不落盘）
-    _assemble_experimental(cfg)
-    return cfg
+    return update_json(CONFIG_FILE, _ensure)
 
 
 def save_config(data: Dict[str, Any]) -> Dict[str, Any]:
     """保存 config.json（深度合并）。"""
-    exp = data.get("experimental")
-    if isinstance(exp, dict):
-        tagger = {_TAGGER_KEY_MAP_REV[k]: v for k, v in exp.items() if k in _TAGGER_KEY_MAP_REV}
-        whisper = {_WHISPER_KEY_MAP_REV[k]: v for k, v in exp.items() if k in _WHISPER_KEY_MAP_REV}
-        if tagger:
-            update_tagger_config(lambda c: c.update(tagger))
-        if whisper:
-            update_whisper_config(lambda c: c.update(whisper))
-        # 剩余非模块键（如有）仍走 config.json
-        rest = {k: v for k, v in exp.items()
-                if k not in _TAGGER_KEY_MAP_REV and k not in _WHISPER_KEY_MAP_REV
-                and k not in _LLAMA_KEYS}
-        if rest:
-            data = {**data, "experimental": rest}
-        else:
-            data = {k: v for k, v in data.items() if k != "experimental"}
-
     def _merge(current: Dict[str, Any]) -> Dict[str, Any]:
         for sec, fields in data.items():
             if isinstance(fields, dict):
@@ -136,96 +114,63 @@ def update_config(mutator: Callable[[Dict[str, Any]], Dict[str, Any]]) -> Dict[s
 
 # ── 试验模块配置（独立文件 _workspace/<模块>/config.json） ──
 
-# 模块文件内键名 → experimental 段键名（load_config 组装用）
-_TAGGER_KEY_MAP = {
-    "enabled": "tagger_enabled",
-    "classify": "tagger_classify",
-    "frames": "tagger_frames",
-    "threshold": "tagger_threshold",
-    "output_zh": "tagger_output_zh",
-    "prompt_scope": "tagger_prompt_scope",
-    "recall_scope": "tagger_recall_scope",
-}
-_WHISPER_KEY_MAP = {
-    "enabled": "whisper_enabled",
-    "model": "whisper_model",
-    "vad": "whisper_vad",
-    "language": "whisper_language",
-    "max_chars": "whisper_max_chars",
-    "inject_timestamps": "whisper_inject_timestamps",
-    "batch": "whisper_batch",
-    "workers": "whisper_workers",
-    "beam_size": "whisper_beam_size",
-    "compression_ratio": "whisper_compression_ratio",
-}
-# 反向映射：experimental 段键名 → 模块文件键名（save_config 拆键路由用）
-_TAGGER_KEY_MAP_REV = {v: k for k, v in _TAGGER_KEY_MAP.items()}
-_WHISPER_KEY_MAP_REV = {v: k for k, v in _WHISPER_KEY_MAP.items()}
-# llama 开关在 experimental 段的键名：不经 save_config，只走
-# set_llama_enabled / set_llama_config，提交时直接丢弃
-_LLAMA_KEYS = frozenset({"llama_enabled", "llama_integrate"})
+
+def _load_module_config(path, defaults: Dict[str, Any]) -> Dict[str, Any]:
+    """读取模块配置并合并默认值（仅保留 schema 内的键）。"""
+    data = read_json_cached(path)
+    merged = dict(defaults)
+    merged.update({k: v for k, v in data.items() if k in merged})
+    return merged
+
+
+def _update_module_config(path, defaults: Dict[str, Any],
+                          mutator: Callable[[Dict[str, Any]], Optional[Dict[str, Any]]]) -> Dict[str, Any]:
+    """原子读-改-写模块配置（mutator 就地修改后可返回 None）。"""
+    def _wrapped(current):
+        current = current if isinstance(current, dict) else {}
+        merged = dict(defaults)
+        merged.update(current)
+        result = mutator(merged)
+        return merged if result is None else result
+
+    return update_json(path, _wrapped, default_factory=dict)
 
 
 def _tagger_defaults() -> Dict[str, Any]:
-    """tagger 模块配置默认值（文件缺失/损坏时的兜底）。classify = 2D/3D 分类角标开关。"""
-    return {"enabled": False, "classify": False, "frames": 15, "threshold": 0.75,
-            "output_zh": True, "precision": "",
-            "prompt_scope": "char", "recall_scope": "char"}
+    """tagger 模块配置默认值（文件缺失/损坏时的兜底）。"""
+    return {"enabled": False, "integration": False, "threshold": 0.75,
+            "general_count": 15, "precision": ""}
 
 
-def _whisper_defaults() -> Dict[str, Any]:
-    """whisper 模块配置默认值（文件缺失/损坏时的兜底）。"""
-    return {"enabled": False, "model": "v3-turbo", "vad": True, "language": "",
-            "max_chars": 800, "inject_timestamps": False, "batch": False,
-            "workers": 4, "beam_size": 5, "compression_ratio": 2.4}
+def _transcribe_defaults() -> Dict[str, Any]:
+    """语音转写模块配置默认值。"""
+    return {"enabled": False, "model": "whisper-turbo", "inject_model": "sensevoice",
+            "workers": 2, "max_chars": 2000, "inject_timestamps": False,
+            "integration": True}
 
 
 def load_tagger_config() -> Dict[str, Any]:
-    """读取 Hammy-tagger 模块配置。文件不存在/损坏时返回默认值（enabled=False）。
-    只保留当前 schema 内的键（丢弃旧版本的遗留键，如 precision）。"""
-    data = read_json_cached(TAGGER_CONFIG_FILE)
-    merged = dict(_tagger_defaults())
-    merged.update({k: v for k, v in data.items() if k in merged})
-    return merged
+    """读取 Hammy-tagger 模块配置（缺失/损坏回退默认值）。"""
+    return _load_module_config(TAGGER_CONFIG_FILE, _tagger_defaults())
 
 
 def update_tagger_config(
     mutator: Callable[[Dict[str, Any]], Dict[str, Any]],
 ) -> Dict[str, Any]:
-    """原子读-改-写 tagger 模块配置（与 config.json 同一 RLock 互斥）。
-
-    mutator 接收已补全默认值的配置 dict，就地修改后返回（或返回 None 表示原地修改）。
-    """
-    def _wrapped(current):
-        current = current if isinstance(current, dict) else {}
-        merged = dict(_tagger_defaults())
-        merged.update(current)
-        result = mutator(merged)
-        return merged if result is None else result
-
-    return update_json(TAGGER_CONFIG_FILE, _wrapped, default_factory=dict)
+    """原子读-改-写 tagger 模块配置。"""
+    return _update_module_config(TAGGER_CONFIG_FILE, _tagger_defaults(), mutator)
 
 
-def load_whisper_config() -> Dict[str, Any]:
-    """读取 faster-whisper 模块配置。文件不存在/损坏时返回默认值（enabled=False）。"""
-    data = read_json_cached(WHISPER_CONFIG_FILE)
-    merged = dict(_whisper_defaults())
-    merged.update(data)
-    return merged
+def load_transcribe_config() -> Dict[str, Any]:
+    """读取语音转写模块配置。"""
+    return _load_module_config(TRANSCRIBE_CONFIG_FILE, _transcribe_defaults())
 
 
-def update_whisper_config(
+def update_transcribe_config(
     mutator: Callable[[Dict[str, Any]], Dict[str, Any]],
 ) -> Dict[str, Any]:
-    """原子读-改-写 whisper 模块配置（mutator 可原地修改后返回 None）。"""
-    def _wrapped(current):
-        current = current if isinstance(current, dict) else {}
-        merged = dict(_whisper_defaults())
-        merged.update(current)
-        result = mutator(merged)
-        return merged if result is None else result
-
-    return update_json(WHISPER_CONFIG_FILE, _wrapped, default_factory=dict)
+    """原子读-改-写语音转写模块配置。"""
+    return _update_module_config(TRANSCRIBE_CONFIG_FILE, _transcribe_defaults(), mutator)
 
 
 def load_llama_config() -> Dict[str, Any]:
@@ -257,21 +202,4 @@ def update_llama_model_configs(
         result = mutator(current)
         return current if result is None else result
 
-    return update_json(
-        LLAMA_MODEL_CONFIGS_FILE, _wrapped, default_factory=dict
-    )
-
-
-def _assemble_experimental(cfg: Dict[str, Any]) -> None:
-    """把三个模块文件夹的配置合成 experimental 段（前端读取结构不变）；
-    未映射键（如 precision 内部状态）不进设置段。"""
-    exp = cfg.setdefault("experimental", {})
-    for k, v in load_tagger_config().items():
-        if k in _TAGGER_KEY_MAP:
-            exp[_TAGGER_KEY_MAP[k]] = v
-    for k, v in load_whisper_config().items():
-        if k in _WHISPER_KEY_MAP:
-            exp[_WHISPER_KEY_MAP[k]] = v
-    llama = load_llama_config()
-    exp["llama_enabled"] = bool(llama.get("enabled", False))
-    exp["llama_integrate"] = bool(llama.get("integrate", False))
+    return update_json(LLAMA_MODEL_CONFIGS_FILE, _wrapped, default_factory=dict)

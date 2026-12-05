@@ -1,0 +1,19 @@
+[package]
+name = "hammy"
+description = "Hammy 桌面壳（Tauri 2）：窗口/托盘/单实例，应用逻辑在 hammy-app"
+# edition 2021：同 hammy-app（tauri 命令/事件宏的 2024 语义兼容问题）
+edition = "2021"
+version.workspace = true
+license.workspace = true
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+hammy-app = { path = "../crates/hammy-app" }
+hammy-infra = { path = "../crates/hammy-infra" }
+log.workspace = true
+serde_json.workspace = true
+tauri = { version = "2", features = ["tray-icon"] }
+tauri-plugin-dialog = "2"
+windows-sys.workspace = true

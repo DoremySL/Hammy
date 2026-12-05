@@ -117,7 +117,7 @@ class TestExtractModelInfo(unittest.TestCase):
 
 class TestReadGgufMetaFullKv(unittest.TestCase):
     def test_context_after_expert_keys(self):
-        # 回归：旧实现读齐 expert 两个键后提前 break，其后的 context/block 读不到
+        # 回归：expert 两个键之后仍须继续读取 context/block
         data = _gguf_bytes([
             ("llama.expert_count", 4, _u32(8)),
             ("llama.expert_used_count", 4, _u32(2)),

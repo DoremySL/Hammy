@@ -1,0 +1,28 @@
+{
+ "scan": [
+  ".hidden.mp4",
+  "a.mp4",
+  "b.mkv",
+  "real.ts",
+  "video (1).mp4",
+  "dups\\other.mp4",
+  "dups\\unique.mp4",
+  "dups\\video (1).mp4",
+  "dups\\video.mp4",
+  "dups\\deep2\\x.mp4",
+  "sub\\c.mp4"
+ ],
+ "dup_groups": [
+  {
+   "keeps": [
+    "dups\\video.mp4"
+   ],
+   "remove": [
+    "dups\\video (1).mp4",
+    "dups\\deep2\\x.mp4"
+   ],
+   "size": 900
+  }
+ ],
+ "dup_hash": "c5ec890ff862b029210e3598bdb8808d"
+}

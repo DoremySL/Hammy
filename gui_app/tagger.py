@@ -1,8 +1,4 @@
-"""Hammy Tagger：安装、模型管理、抽帧复用与推理子进程管理。
-
-推理/引擎构建逻辑在模型仓库（REPO_ID）内：hammy_server.py 流式分析服务、
-build_trt.py 引擎构建（构建后自动删除 ONNX 节省磁盘）。
-"""
+"""Hammy-tagger：安装、模型管理、抽帧复用与推理子进程（推理/构建脚本在模型仓库内）。"""
 from __future__ import annotations
 
 import json
@@ -20,8 +16,8 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 from batch_rename.subprocess_registry import register_subprocess, unregister_subprocess
 from batch_rename.env import SUBPROCESS_KWARGS
 from batch_rename.config import Config
-from batch_rename.utils import fmt_size
-from batch_rename.video import probe_and_extract_keyframes
+from batch_rename.utils import fmt_size, safe_int
+from batch_rename.video import probe_and_extract_point_keyframes
 from .env import APP_ROOT, PYTHON_EXE, make_logger
 from . import installer
 from .installer import (
@@ -39,31 +35,28 @@ TAGGER_DIR = APP_ROOT / "Tagger"
 VENV_DIR = TAGGER_DIR / "venv"
 MODEL_DIR = TAGGER_DIR / "models"  # 模型根目录（魔搭 作者/仓库 布局）
 
-REPO_ID = "DoremySL/Hammy-tagger-dual"  # 双模型仓库：H 504×336 横 / V 336×504 竖
+REPO_ID = "DoremySL/Hammy-tagger-onnx"  # v5 单引擎动态五档仓库
 
 TAG_THRESHOLD = 0.75
-TAG_ZH_FILE = "tag_zh.json"  # 标签中文翻译表
+PRESET_TERMS_FILE = "preset_terms.json"  # 模型仓库预设标签包（安装时导入词条检索）
+# 库分组：A=角色/IP（preset char/ip 段，置顶注入）；C=preset general 段（查询词召回）
+GROUP_CHAR_IP = "Hammy-tagger"
+GROUP_GENERAL = "Hammy-tagger-G"
+_TAGGER_GROUPS = (GROUP_CHAR_IP, GROUP_GENERAL)
+_SEC_KEYS = (("char", "character_tags"), ("ip", "ip_tags"), ("general", "general_tags"))
 
-# 仓库文件：ONNX 仅安装期需要（引擎构建后自动删除），共享文件长期保留
-_ONNX_FILES = {
-    "fp16": ("fp16-onnx/tagger-H.onnx", "fp16-onnx/tagger-V.onnx"),
-    "fp32": ("fp32-onnx/tagger-H.onnx", "fp32-onnx/tagger-H.onnx.data",
-             "fp32-onnx/tagger-V.onnx", "fp32-onnx/tagger-V.onnx.data"),
-}
-SHARED_FILES = ("config.json", "char_ip_map.json", "tag_zh.json", "manifest.json",
+# 仓库文件：ONNX 与构建脚本仅安装期需要，共享文件长期保留
+SHARED_FILES = ("config.json", "char_ip_map.json", PRESET_TERMS_FILE,
                 "hammy_tagger.py", "hammy_server.py", "build_trt.py")
 _CRITICAL_SHARED = ("config.json", "char_ip_map.json", "hammy_tagger.py", "hammy_server.py")
-_ENGINES = ("tagger-H.trt", "tagger-V.trt")
+
 
 # 子进程超时
 _INSTALL_TIMEOUT_SEC = 2400.0
 _BUILD_TIMEOUT_SEC = 1800.0
 _INFERENCE_BASE_SEC = 240.0
 _INFERENCE_PER_VIDEO_SEC = 120.0
-
-# 抽帧滤镜：短边压到 400（只缩不放）
-FRAME_VF = ("scale=trunc(iw*min(1\\,400/min(iw\\,ih))/2)*2"
-            ":trunc(ih*min(1\\,400/min(iw\\,ih))/2)*2")
+_CLOSE_GRACE_SEC = 30.0   # close() 优雅等待上限
 
 
 _log = make_logger("tagger")
@@ -78,8 +71,8 @@ def _engines_dir() -> Path:
     return _repo_dir() / "engines"
 
 
-def _engine_paths() -> Tuple[Path, ...]:
-    return tuple(_engines_dir() / n for n in _ENGINES)
+def _engine_path() -> Path:
+    return _engines_dir() / "tagger.trt"
 
 
 def _server_script() -> Path:
@@ -98,39 +91,155 @@ def get_mirrors_info() -> Dict[str, Any]:
     }
 
 
-def resolve_precision(setting: str = "auto", gpu: Optional[Dict[str, Any]] = None) -> str:
-    """把精度设置解析为实际引擎精度（无 Tensor Core 的卡用 fp32）。"""
-    setting = (setting or "auto").lower()
-    if setting in ("fp16", "fp32"):
-        return setting
-    if gpu is None:
-        gpu = installer.detect_gpu_cached()
+def _resolve_precision(gpu: Dict[str, Any]) -> str:
+    """按显卡解析引擎精度（无 Tensor Core 的卡用 fp32）。"""
     if installer.gpu_has_tensor_core(gpu.get("gpu_name") or ""):
         return "fp16"
     return "fp32"
 
 
-_zh_cache: Dict[str, Any] = {"mtime": None, "map": {}}
+_lib_cache: Dict[str, Any] = {"mtime": None, "map": None}
 
 
-def load_tag_zh() -> Dict[str, str]:
-    """标签中文翻译表（danbooru 标签 → 中文名）。"""
-    global _zh_cache
-    path = _repo_dir() / TAG_ZH_FILE
+def load_term_library_map() -> Optional[Dict[str, Dict[str, str]]]:
+    """词条库英文名 → {zh, desc, group}（A/C 组全量，mtime 缓存）；None = 库缺失/损坏。"""
+    from .workspace_paths import TERM_LIBRARY_FILE
+    from .workspace_store import read_json
+    global _lib_cache
     try:
-        mtime = path.stat().st_mtime
+        mtime = TERM_LIBRARY_FILE.stat().st_mtime
     except OSError:
-        _zh_cache = {"mtime": None, "map": {}}
-        return {}
-    if _zh_cache["mtime"] != mtime:
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-            m = data.get("map") if isinstance(data, dict) else None
-            zh = {str(k): str(v) for k, v in m.items() if v} if isinstance(m, dict) else {}
-        except Exception:
-            zh = {}
-        _zh_cache = {"mtime": mtime, "map": zh}
-    return _zh_cache["map"]
+        _lib_cache = {"mtime": None, "map": None}
+        return None
+    if _lib_cache["mtime"] == mtime:
+        return _lib_cache["map"]
+    mapping: Optional[Dict[str, Dict[str, str]]] = None
+    try:
+        data = read_json(TERM_LIBRARY_FILE, None)
+        items = data.get("items") if isinstance(data, dict) else None
+        if isinstance(items, list):
+            lib: Dict[str, Dict[str, str]] = {}
+            dup: List[str] = []
+            for it in items:
+                if not isinstance(it, dict) or str(it.get("group") or "") not in _TAGGER_GROUPS:
+                    continue
+                en = str(it.get("related") or "").strip()
+                zh = str(it.get("keyword") or "").strip()
+                if not en or not zh:
+                    continue
+                if en in lib:
+                    dup.append(en)
+                    continue  # 首见为准
+                lib[en] = {"zh": zh, "desc": str(it.get("description") or "").strip(),
+                           "group": str(it.get("group") or "")}
+            if lib:
+                mapping = lib
+            if dup:
+                _log("[词条检索] 词条库存在重复英文名（取首见为准，请清理）: "
+                     + ", ".join(sorted(set(dup))))
+    except Exception as e:
+        _log(f"[词条检索] 词条库解析失败，本次不过滤降级为仅英文: {e}")
+        mapping = None
+    _lib_cache = {"mtime": mtime, "map": mapping}
+    return mapping
+
+
+def import_preset_terms(log_fn: Optional[Callable[[str], None]] = None) -> Dict[str, Any]:
+    """安装尾部导入预设标签包到词条检索库（幂等，按英文名去重）。"""
+    from .prompts import load_term_library, save_term_library
+    from .workspace_store import read_json
+    src = _repo_dir() / PRESET_TERMS_FILE
+    if not src.is_file():
+        _log("[词条检索] 预设标签包缺失，跳过导入", log_fn)
+        return {"imported": 0, "skipped": 0, "missing": True}
+    data = read_json(src, None)
+    if isinstance(data, dict):
+        data = data.get("items")
+    entries = data if isinstance(data, list) else None
+    if not entries:
+        _log("[词条检索] 预设标签包格式无效，跳过导入", log_fn)
+        return {"imported": 0, "skipped": 0}
+    lib = load_term_library()  # {mode, disabled_groups, items}
+    items = lib["items"]
+    lib_en = {it["related"] for it in items if it.get("group") in _TAGGER_GROUPS}
+    lib_kw = {it["keyword"] for it in items}
+    fresh, skipped = [], 0
+    for it in entries:
+        if not isinstance(it, dict):
+            continue
+        en = str(it.get("related") or "").strip()
+        zh = str(it.get("keyword") or "").strip()
+        if not en or not zh:
+            continue
+        if en in lib_en or zh in lib_kw:
+            skipped += 1
+            continue
+        entry = {"keyword": zh,
+                 "description": str(it.get("description") or "").strip(),
+                 "related": en,
+                 "group": str(it.get("group") or "")}
+        items.append(entry)
+        lib_en.add(en)
+        lib_kw.add(zh)
+        fresh.append(entry)
+    if fresh:
+        save_term_library(items, lib["mode"], lib["disabled_groups"])
+    _log(f"[词条检索] 预设标签导入完成: 新增 {len(fresh)} 条，跳过 {skipped} 条（已存在）", log_fn)
+    return {"imported": len(fresh), "skipped": skipped, "mode": lib["mode"]}
+
+
+def tagger_injection(entry: Dict[str, Any], lib: Optional[Dict[str, Dict[str, str]]],
+                     gen_n: int) -> Tuple[List[Dict[str, str]], str]:
+    """entry → (A 组置顶注入条目[分数序], G 组查询词)；lib 缺失退化为英文名查询词。"""
+    if lib is None:
+        names: List[str] = []
+        for _, key in _SEC_KEYS:
+            tags = entry.get(key) or []
+            if key == "general_tags":
+                tags = tags[:max(0, gen_n)]
+            names += [str(t.get("name")) for t in tags if t.get("name")]
+        return [], " ".join(names)
+    hits, c_words = [], []
+    for _, key in _SEC_KEYS:
+        for t in (entry.get(key) or []):
+            name = str(t.get("name") or "")
+            v = lib.get(name)
+            if v is None:
+                continue                      # 白名单外丢弃
+            score = -float(t.get("score") or 0)
+            if v["group"] == GROUP_CHAR_IP:
+                hits.append((score, {"keyword": v["zh"], "related": name,
+                                     "description": v["desc"], "group": v["group"]}))
+            else:
+                c_words.append((score, name, v["zh"]))
+    hits.sort(key=lambda h: h[0])
+    query = " ".join(x for _, en, zh in sorted(c_words)[:max(0, gen_n)]
+                     for x in (en, zh) if x)
+    return [h[1] for h in hits], query
+
+
+def save_tag_results(results: Dict[str, Any]) -> None:
+    """将辅助分类标签结果合并保存到 tagger/tags.json（失败条目不落盘）。"""
+    from .workspace_paths import TAGGER_TAGS_FILE
+    from .workspace_store import update_json
+
+    def _mutate(current):
+        if not isinstance(current, dict):
+            current = {}
+        for vid, data in results.items():
+            if data.get("error"):
+                continue
+            entry = {
+                "character_tags": data.get("character_tags", []),
+                "ip_tags": data.get("ip_tags", []),
+                "general_tags": data.get("general_tags", []),
+            }
+            if data.get("category"):
+                entry["category"] = data["category"]
+            current[vid] = entry
+        return current
+
+    update_json(TAGGER_TAGS_FILE, _mutate, default_factory=dict)
 
 
 def get_status() -> Dict[str, Any]:
@@ -141,7 +250,7 @@ def get_status() -> Dict[str, Any]:
     precision = load_tagger_config().get("precision") or ""
     ready = (venv_ok
              and all((_repo_dir() / n).is_file() for n in _CRITICAL_SHARED)
-             and all(p.is_file() for p in _engine_paths()))
+             and _engine_path().is_file())
     return {
         "dir_exists": TAGGER_DIR.is_dir(),
         "precision": precision,
@@ -173,7 +282,7 @@ def install_dependencies(
     issue = installer.trt_gpu_issue(gpu)
     if issue:
         return {"ok": False, "error": issue}
-    precision = resolve_precision("auto", gpu)
+    precision = _resolve_precision(gpu)
     _log(f"GPU: {gpu.get('gpu_name')}（驱动 {gpu.get('driver_version')}）"
          f" → 引擎精度 {precision.upper()}", log_fn)
 
@@ -245,8 +354,8 @@ def install_dependencies(
                 steps.push(4, ev.get("idx", 0) / max(1, ev.get("count", 1)))
 
         steps.push(4)
-        files = [*_ONNX_FILES[precision], *SHARED_FILES]
-        _log(f"━━ 步骤 4/5：从魔搭下载 Hammy tagger 双模型与脚本"
+        files = [f"{precision}-onnx/tagger.onnx", *SHARED_FILES]
+        _log(f"━━ 步骤 4/5：下载 Hammy tagger 模型与脚本"
              f"（{precision.upper()}，共 {len(files)} 个文件）━━", log_fn)
         dl = models_downloader.download_files(
             "ms", REPO_ID, files, str(MODEL_DIR),
@@ -255,17 +364,14 @@ def install_dependencies(
         if dl.get("cancelled"):
             return {"ok": False, "cancelled": True, "error": "模型下载已取消"}
         if not dl.get("ok"):
-            core_failed = [f for f in dl.get("failed") or [] if f.get("file") != TAG_ZH_FILE]
-            if dl.get("error") or core_failed:
-                err = dl.get("error") or str(core_failed[0].get("error", ""))[:200]
-                return {"ok": False, "error": f"模型下载失败: {err}"}
-            _log("标签翻译表下载失败（不影响标签获取，中文显示将回退英文）", log_fn)
+            err = dl.get("error") or str((dl.get("failed") or [{}])[0].get("error", ""))[:200]
+            return {"ok": False, "error": f"模型下载失败: {err}，请尝试重新安装"}
     finally:
         models_downloader.end_download()
 
     # ── 步骤 5：构建 TRT 引擎（build_trt.py 构建成功后自动删除 ONNX）──
     steps.push(5)
-    _log("━━ 步骤 5/5：构建 TensorRT 引擎（H/V 双模型）━━", log_fn)
+    _log("━━ 步骤 5/5：构建 TensorRT 引擎 ━━", log_fn)
     from .llama_cpp import pause_for_task
     pause_for_task(log_fn=log_fn)  # 让出显存
     rc, out = _run_subprocess_streaming(
@@ -276,9 +382,8 @@ def install_dependencies(
         return {"ok": False, "cancelled": True, "error": "安装已取消"}
     if rc != 0:
         return {"ok": False, "error": f"引擎构建失败: {out[-300:]}"}
-    missing = [p.name for p in _engine_paths() if not p.is_file()]
-    if missing:
-        return {"ok": False, "error": f"引擎构建失败: {'、'.join(missing)} 未生成"}
+    if not _engine_path().is_file():
+        return {"ok": False, "error": "引擎构建失败: tagger.trt 未生成"}
 
     from .config_store import update_tagger_config
     update_tagger_config(lambda c: c.update(precision=precision))
@@ -286,33 +391,13 @@ def install_dependencies(
     return {"ok": True, "error": None}
 
 
-def ensure_model_files(log_fn: Optional[Callable[[str], None]] = None,
-                       stop_event: Optional[threading.Event] = None) -> Optional[str]:
-    """分析前预检：缺失的共享文件从魔搭补下载；引擎缺失直接报重装。返回错误信息或 None。"""
-    from . import models_downloader
-    if any(not p.is_file() for p in _engine_paths()):
-        return "TRT 引擎缺失，请卸载后重新安装 Hammy-tagger"
-    missing = [n for n in SHARED_FILES if not (_repo_dir() / n).is_file()]
-    if not missing:
-        return None
-    if not models_downloader.begin_download():
-        return "已有下载任务进行中，请稍后再试"
-    try:
-        _log(f"补充下载仓库文件: {', '.join(missing)}", log_fn)
-        dl = models_downloader.download_files(
-            "ms", REPO_ID, missing, str(MODEL_DIR),
-            log_fn=lambda m: _log(m, log_fn), cancel_event=stop_event,
-            cleanup_on_cancel=True)
-        if dl.get("cancelled"):
-            return "模型下载已取消"
-        failed = [f.get("file") for f in dl.get("failed") or []]
-        if not dl.get("ok") and (dl.get("error") or any(f in _CRITICAL_SHARED for f in failed)):
-            err = dl.get("error") or str((dl.get("failed") or [{}])[0].get("error", ""))[:200]
-            return f"仓库文件补下载失败: {err or '未知错误'}"
-        if any(f in _CRITICAL_SHARED for f in failed):
-            return "仓库文件补下载失败，请卸载后重新安装 Hammy-tagger"
-    finally:
-        models_downloader.end_download()
+def ensure_model_files() -> Optional[str]:
+    """分析前预检：引擎或仓库文件缺失一律报重装（安装时保证齐全）。返回错误信息或 None。"""
+    engine = _engine_path()
+    missing = [] if engine.is_file() else [engine.name]
+    missing += [n for n in SHARED_FILES if not (_repo_dir() / n).is_file()]
+    if missing:
+        return f"文件缺失（{'、'.join(missing)}），请卸载后重新安装 Hammy-tagger"
     return None
 
 
@@ -339,18 +424,40 @@ def remove_tagger() -> Dict[str, Any]:
 _NO_STOP = threading.Event()
 
 
+def video_sampling_config() -> Config:
+    """基础采样配置（主设置页 video 段）：点位/每点帧数/长边，LLM 与 Tagger 共用。"""
+    from .config_store import load_config
+    video = load_config().get("video") or {}
+    cfg = Config(
+        sampling_points=max(1, safe_int(video.get("sampling_points"), 11)),
+        frames_per_point=max(1, safe_int(video.get("frames_per_point"), 2)),
+        frame_max_side=max(64, safe_int(video.get("frame_max_side"), 672)),
+    )
+    cfg.validate()
+    return cfg
+
+
+def per_point_frames(frames):
+    """每点位取首个存活帧。"""
+    picked, seen = [], set()
+    for f in frames:
+        if f.point_index not in seen:
+            seen.add(f.point_index)
+            picked.append(f)
+    return picked
+
+
 def extract_frames_for_tagger(video_path: str,
                               stop_event: Optional[threading.Event] = None,
-                              frame_count: int = 15) -> List[str]:
-    """复用主流程抽帧（FRAME_VF：短边压到 448），返回 JPEG base64 帧列表。"""
+                              config: Optional[Config] = None) -> List[str]:
+    """复用公用抽帧（点位同设置页）；每点位取落点关键帧，由 per_point_frames 限为一帧。"""
     if stop_event is None:
         stop_event = _NO_STOP
     if stop_event.is_set():
         return []
-    cfg = Config(sampling_points=max(1, frame_count), frames_per_point=1)
-    cfg.validate()
-    _, frames = probe_and_extract_keyframes(video_path, cfg, stop_event, frame_vf=FRAME_VF)
-    return [f.b64 for f in frames]
+    _, frames = probe_and_extract_point_keyframes(
+        video_path, config or video_sampling_config(), stop_event)
+    return [f.b64 for f in per_point_frames(frames)]
 
 
 def _inference_timeout(video_count: int) -> float:
@@ -509,7 +616,7 @@ class AnalyzeStream:
             wait_sec = 2.0
             join_sec = 2.0
         else:
-            wait_sec = max(10.0, self._deadline - time.time())
+            wait_sec = max(10.0, min(self._deadline - time.time(), _CLOSE_GRACE_SEC))
             join_sec = 10
         try:
             self.p.wait(timeout=wait_sec)
@@ -551,7 +658,6 @@ def start_analyze_stream(
         return None
     params = {
         "backend": "trt",
-        "precision": status["precision"] or "fp16",
         "char_threshold": tag_threshold,
         "ip_threshold": ip_threshold,
     }

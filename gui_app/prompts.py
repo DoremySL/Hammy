@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, Optional
 
-from .workspace_paths import PRIORITY_TAGS_FILE, PROMPTS_FILE
+from .workspace_paths import TERM_LIBRARY_FILE, PROMPTS_FILE
 from .workspace_store import NO_WRITE, read_json, read_json_cached, update_json, write_json
 
 
@@ -37,7 +37,7 @@ _STRUCTURE_EXAMPLE = (
     '}}'
 )
 
-# 「时间标签」选项2 追加项：thumb_time 字段，引导/示例文案来自模板内容层（界面可编辑）
+# thumb_time 引导/示例文案来自模板内容层
 
 
 # ── 内置模板 ──
@@ -56,9 +56,11 @@ def _builtin_presets() -> List[Dict[str, Any]]:
             ),
             "fields": {
                 "plot_guidance": (
-                    "使用详细生动的文本概括视频中的核心内容，"
-                    "禁止使用「画面中」「视频里」「视频显示」「画面呈现」「镜头中」"
-                    "等指代载体的表述，直接描述场景与内容本身，200字左右"
+                    "请根据视频写约200字核心概括：先提炼核心事件，"
+                    "再围绕主线整合关键细节、环境、动作、关系、氛围与结果，"
+                    "直接描述场景，连贯不虚构。"
+                    "禁止流水账和“先…然后…最后…”式罗列；"
+                    "禁用“画面中、视频里、镜头中”等指代载体的表述。"
                 ),
                 "tags_dim": "20个左右核心分类标签，字符串数组，请避免同义词，尽量涵盖场景、物体、动作、风格等维度",
                 "title_guidance": "突出重点的简短标题",
@@ -165,8 +167,7 @@ def set_active(pid: str) -> Dict[str, Any]:
 
 def _active_from(presets: List[Dict[str, Any]], cfg: Dict[str, Any],
                  with_thumb_time: bool = False) -> Dict[str, Any]:
-    """从模板列表 + 配置拼出激活模板信息（回退：激活 id 不存在取列表第一个，
-    列表为空（prompts.json 被外部清空）用内置默认）。"""
+    """拼出激活模板信息；激活 id 失效回退列表第一个，列表空用内置默认。"""
     pid = cfg.get("active_prompt_id", "default")
     preset = next((p for p in presets if p.get("id") == pid), None)
     if preset is None:
@@ -181,7 +182,7 @@ def _active_from(presets: List[Dict[str, Any]], cfg: Dict[str, Any],
 
 
 def get_active(with_thumb_time: bool = False) -> Dict[str, Any]:
-    """返回当前激活的模板与拼好的 prompt（不含标签段落，注入由 TagRecall 负责）。"""
+    """返回当前激活的模板与拼好的 prompt（不含标签段落，注入由 TermRecall 负责）。"""
     from .config_store import load_config
     cfg = load_config()
     return _active_from(list_presets(), cfg, with_thumb_time)
@@ -200,11 +201,7 @@ def get_prompts_page() -> Dict[str, Any]:
 
 def build_prompt(preset: Dict[str, Any], include_header: bool = True,
                  with_thumb_time: bool = False, use_example: bool = False) -> str:
-    """从模板的内容层字段 + 锁定的结构层模板，拼出最终 prompt 字符串。
-
-    include_header=False 时不含结构约束头部（仅供前端预览展示用）。
-    use_example=False 时不拼接示例段（示例内容仍随模板保存，仅不注入提示词）。
-    """
+    """内容层字段 + 结构层模板拼出 prompt；include_header/use_example 控制注入段。"""
     f = preset.get("fields", {})
     tags_dim = f.get("tags_dim", "")
     tags_dim_inline = f" ({tags_dim})" if tags_dim else ""
@@ -233,15 +230,11 @@ def build_prompt(preset: Dict[str, Any], include_header: bool = True,
     return "\n".join(parts)
 
 
-# ── 标签检索（全局，独立存储于 _workspace/priority_tags.json） ──
+# ── 词条检索（全局，独立存储于 _workspace/term_library.json） ──
 
 
-def normalize_priority_items(items: Any) -> List[Dict[str, str]]:
-    """规范化标签检索列表：剔除非 dict 与空关键词；其余字段去首尾空格。
-
-    related 为逗号分隔的关联词字符串（供字面与向量检索，不注入提示词）；
-    group 为显示分组（仅供展示与筛选；停用组的过滤在 runner 层做）。
-    """
+def normalize_term_library_items(items: Any) -> List[Dict[str, str]]:
+    """规范化词条检索列表：剔除空关键词，字段去首尾空格；related 为单值关联词。"""
     out: List[Dict[str, str]] = []
     if not isinstance(items, list):
         return out
@@ -272,39 +265,32 @@ def normalize_disabled_groups(value: Any) -> List[str]:
     return out
 
 
-def load_priority_tags() -> Dict[str, Any]:
-    """读取 _workspace/priority_tags.json；不存在/结构非法返回默认。
-
-    mode ∈ off/on/enhanced（关闭 / 开启=单轮全量注入 / 增强=两轮召回）；
-    disabled_groups 为停用分组黑名单（命中组的条目不参与检索）。
-    """
-    data = read_json(PRIORITY_TAGS_FILE, None)
+def load_term_library() -> Dict[str, Any]:
+    """读取 term_library.json；mode ∈ off/on/enhanced，disabled_groups 为停用分组黑名单。"""
+    data = read_json(TERM_LIBRARY_FILE, None)
     mode = ""
     items: List[Dict[str, str]] = []
     disabled_groups: List[str] = []
     if isinstance(data, dict):
         mode = str(data.get("mode") or "").strip().lower()
-        items = normalize_priority_items(data.get("items", []))
+        items = normalize_term_library_items(data.get("items", []))
         disabled_groups = normalize_disabled_groups(data.get("disabled_groups", []))
     if mode not in ("off", "on", "enhanced"):
         mode = "off"
     return {"mode": mode, "disabled_groups": disabled_groups, "items": items}
 
 
-def save_priority_tags(items: Any, mode: Any,
-                       disabled_groups: Any = None) -> Dict[str, Any]:
-    """保存标签检索到 _workspace/priority_tags.json（mode ∈ off/on/enhanced）。
-
-    黑名单只保留现存分组（含默认分组 ""），组被删空/改名后的残留条目顺手清理。
-    """
+def save_term_library(items: Any, mode: Any,
+                     disabled_groups: Any = None) -> Dict[str, Any]:
+    """保存词条检索（mode ∈ off/on/enhanced）；黑名单只保留现存分组。"""
     m = str(mode or "").strip().lower()
-    norm_items = normalize_priority_items(items)
+    norm_items = normalize_term_library_items(items)
     live = {it["group"] for it in norm_items}
     dg = [g for g in normalize_disabled_groups(disabled_groups) if g in live]
     data = {"mode": m if m in ("off", "on", "enhanced") else "off",
             "disabled_groups": dg,
             "items": norm_items}
-    write_json(PRIORITY_TAGS_FILE, data)
+    write_json(TERM_LIBRARY_FILE, data)
     return {"ok": True}
 
 

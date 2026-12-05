@@ -13,8 +13,8 @@ from gui_app import llama_cpp
 from gui_app import models_downloader as md
 
 
-class TestDownloadUrls(unittest.TestCase):
-    """download_urls（llama.cpp 安装入口）：取消立即解除停滞的网络读。"""
+class TestDownloadUrlsParallelStall(unittest.TestCase):
+    """download_urls_parallel（llama.cpp 安装入口）：取消立即解除停滞的网络读。"""
 
     def setUp(self):
         self._td = tempfile.TemporaryDirectory()
@@ -47,7 +47,7 @@ class TestDownloadUrls(unittest.TestCase):
 
         def _run():
             try:
-                r = md.download_urls(
+                r = md.download_urls_parallel(
                     [{"url": "http://x/pkg.zip", "filename": self.dest.name,
                       "size": 100, "label": "预编译"}],
                     str(self.dest.parent), log_fn=self.logs.append,
@@ -88,7 +88,8 @@ class TestInstallPartialKeep(unittest.TestCase):
         llama_dir = Path(td.name) / "llama.cpp"
         p1 = mock.patch.object(llama_cpp, "LLAMA_DIR", llama_dir)
         p2 = mock.patch("gui_app.llama_cpp.get_latest_release_assets",
-                        return_value={"ok": True, "builds": [self._fake_build()]})
+                        return_value={"ok": True, "channels": [
+                            {"id": "stable", "tag": "b123", "builds": [self._fake_build()]}]})
         p3 = mock.patch("gui_app.llama_cpp._parse_build_sel",
                         return_value=self._fake_build())
         p1.start(); p2.start(); p3.start()
@@ -127,7 +128,7 @@ class TestInstallPartialKeep(unittest.TestCase):
                   cancel_event=None, cleanup_on_cancel=False):
             return self._fake_dl_result(items, dest_root, status="fail")
 
-        with mock.patch("gui_app.models_downloader.download_urls", side_effect=_boom):
+        with mock.patch("gui_app.models_downloader.download_urls_parallel", side_effect=_boom):
             r = llama_cpp.install("cuda-13")
         self.assertFalse(r["ok"])  # 下载失败 → 安装失败
         self.assertIn("下载失败", r["error"])
@@ -142,7 +143,7 @@ class TestInstallPartialKeep(unittest.TestCase):
             log_fn("engine log")
             return self._fake_dl_result(items, dest_root, status="fail")
 
-        with mock.patch("gui_app.models_downloader.download_urls", side_effect=_boom):
+        with mock.patch("gui_app.models_downloader.download_urls_parallel", side_effect=_boom):
             r = llama_cpp.install("cuda-13", log_fn=logs.append)
         self.assertFalse(r["ok"])
         # 网络失败时日志给出「稍后再试 / 手动下载解压」引导与 release 页地址
@@ -164,7 +165,7 @@ class TestInstallPartialKeep(unittest.TestCase):
             return self._fake_dl_result(items, dest_root, status="cancel",
                                         cancel_event=cancel_event)
 
-        with mock.patch("gui_app.models_downloader.download_urls", side_effect=_cancel_dl):
+        with mock.patch("gui_app.models_downloader.download_urls_parallel", side_effect=_cancel_dl):
             r = llama_cpp.install("cuda-13", stop_event=ev)
         self.assertFalse(r["ok"])
         self.assertTrue(r["cancelled"])
@@ -180,6 +181,12 @@ class TestInstallPartialKeep(unittest.TestCase):
         self.assertFalse(r["ok"])
         self.assertTrue(r["cancelled"])
         self.assertFalse((llama_dir / "_pre_cuda-13.zip").exists())
+
+    def test_install_unknown_channel_fails(self):
+        self._patch_env()
+        r = llama_cpp.install("cuda-13", channel="pre")
+        self.assertFalse(r["ok"])
+        self.assertIn("未找到版本渠道", r["error"])
 
     def test_release_fetch_failure_logs_manual_hint(self):
         td = tempfile.TemporaryDirectory()
@@ -204,7 +211,7 @@ class TestInstallPartialKeep(unittest.TestCase):
                        cancel_event=None, cleanup_on_cancel=False):
             return self._fake_dl_result(items, dest_root, status="readme_zip")
 
-        with mock.patch("gui_app.models_downloader.download_urls", side_effect=_write_zip):
+        with mock.patch("gui_app.models_downloader.download_urls_parallel", side_effect=_write_zip):
             r = llama_cpp.install("cuda-13")
         self.assertFalse(r["ok"])  # 解压后无 llama-server.exe → 布局异常
         self.assertFalse(pre_zip.exists())  # 下载已完成 → 清理 zip
@@ -230,7 +237,7 @@ class TestInstallPartialKeep(unittest.TestCase):
                        cancel_event=None, cleanup_on_cancel=False):
             return self._fake_dl_result(items, dest_root, status="zip")
 
-        with p, mock.patch("gui_app.models_downloader.download_urls",
+        with p, mock.patch("gui_app.models_downloader.download_urls_parallel",
                            side_effect=_write_zip):
             r = llama_cpp.install("cuda-13")
         self.assertTrue(r["ok"])
@@ -281,10 +288,13 @@ class TestInstallPartialKeep(unittest.TestCase):
         upd.assert_not_called()
 
 
-def _fake_release(tag="b123"):
-    return {"tag_name": tag,
-            "assets": [{"name": "llama-b123-bin-win-cpu-x64.zip",
-                        "browser_download_url": "http://x/cpu.zip", "size": 1}]}
+def _fake_release(tag="b123", prerelease=False):
+    rel = {"tag_name": tag,
+           "assets": [{"name": f"llama-{tag}-bin-win-cpu-x64.zip",
+                       "browser_download_url": "http://x/cpu.zip", "size": 1}]}
+    if prerelease:
+        rel["prerelease"] = True
+    return rel
 
 
 class TestReleaseCache(unittest.TestCase):
@@ -345,7 +355,7 @@ class TestReleaseCache(unittest.TestCase):
             rb = llama_cpp.get_latest_release_assets()
             ta.join()
         self.assertIs(result["r"], rb)
-        self.assertEqual(len(calls), 1)
+        self.assertEqual(len(calls), 2)  # 一轮 = 列表 + 稳定 tag 两个请求，等待者不重复抓取
 
     def test_cache_timestamp_set_after_fetch(self):
         # TTL 从抓取完成时刻起算：抓取耗时超过 TTL 后缓存仍有效
@@ -360,8 +370,164 @@ class TestReleaseCache(unittest.TestCase):
              mock.patch.object(llama_cpp, "_fetch_json", side_effect=slow_fetch), self._gpu():
             r1 = llama_cpp.get_latest_release_assets()
             r2 = llama_cpp.get_latest_release_assets()
-        self.assertIs(r2, r1)  # 若时间戳写于抓取前，age 0.35s > TTL 0.2s 会 miss 重抓
-        self.assertEqual(len(calls), 1)
+        self.assertIs(r2, r1)  # 若时间戳写于抓取前，age 0.7s > TTL 0.2s 会 miss 重抓
+        self.assertEqual(len(calls), 2)  # 一轮 = 列表 + 稳定 tag 两个请求
+
+
+class TestReleaseChannels(unittest.TestCase):
+    """get_latest_release_assets：稳定版（latest 端点）/预发布版（列表）双渠道解析。"""
+
+    def setUp(self):
+        llama_cpp._cached_release = None
+        llama_cpp._cached_release_at = 0.0
+        llama_cpp._release_fetching = False
+        self.addCleanup(setattr, llama_cpp, "_cached_release", None)
+        self.addCleanup(setattr, llama_cpp, "_cached_release_at", 0.0)
+        self.addCleanup(setattr, llama_cpp, "_release_fetching", False)
+
+    def _run(self, rels, stable_rel=None):
+        """stable_rel：按 tag 拉取的稳定构建 release；None/抛错 = 稳定渠道不可用。"""
+        def fake_fetch(url, cancel_event=None):
+            if "releases/tags/" in url:
+                if stable_rel is None:
+                    raise OSError("network down")
+                return stable_rel
+            return rels
+        with mock.patch.object(llama_cpp, "_fetch_json", side_effect=fake_fetch), \
+             mock.patch.object(llama_cpp, "detect_gpu",
+                               return_value={"cuda_max": "", "gpu_name": "x"}):
+            return llama_cpp.get_latest_release_assets()
+
+    def test_stable_first_even_if_pre_newer(self):
+        r = self._run([_fake_release("b2000", prerelease=True)],
+                      stable_rel=_fake_release("b12359"))
+        self.assertEqual([c["id"] for c in r["channels"]], ["stable", "pre"])
+        self.assertEqual(r["channels"][0]["tag"],
+                         f"{llama_cpp.STABLE_VERSION} · {llama_cpp.STABLE_BUILD_TAG}")
+        self.assertEqual(r["channels"][1]["tag"], "b2000")
+
+    def test_pre_only_when_no_stable(self):
+        r = self._run([_fake_release("b2000", prerelease=True)], stable_rel=None)
+        self.assertEqual([c["id"] for c in r["channels"]], ["pre"])
+
+    def test_no_usable_release_raises(self):
+        with self.assertRaises(RuntimeError):
+            self._run([{"tag_name": "x", "assets": []}],
+                      stable_rel={"tag_name": "y", "assets": []})
+
+
+class TestParallelDownloadBehavior(unittest.TestCase):
+    """download_urls_parallel：两包并发、共用总进度、取消仅清理未完成文件。"""
+
+    def setUp(self):
+        self._td = tempfile.TemporaryDirectory()
+        self.addCleanup(self._td.cleanup)
+        self.root = Path(self._td.name)
+
+    def _items(self):
+        return [{"url": "u1", "filename": "a.zip", "size": 100, "label": "预编译"},
+                {"url": "u2", "filename": "b.zip", "size": 200, "label": "cudart"}]
+
+    def test_combined_progress_and_success(self):
+        events, logs = [], []
+
+        def fake_df(url, dest, filename, log_fn, progress_cb=None, cancel_event=None,
+                    expected_size=0, timeout=30):
+            for done in (expected_size // 2, expected_size):
+                if progress_cb:
+                    progress_cb({"type": "progress", "file": filename,
+                                 "done": done, "total": expected_size,
+                                 "pct": done / expected_size})
+            Path(dest).write_bytes(b"x" * expected_size)
+            if progress_cb:
+                progress_cb({"type": "file_done", "file": filename, "size": expected_size})
+
+        with mock.patch.object(md, "_download_file", side_effect=fake_df):
+            r = md.download_urls_parallel(self._items(), str(self.root),
+                                          log_fn=logs.append, progress_cb=events.append)
+        self.assertTrue(r["ok"])
+        self.assertEqual(r["downloaded"], 2)
+        progress = [e for e in events if e["type"] == "progress"]
+        self.assertTrue(progress)
+        self.assertTrue(all(p["total"] == 300 for p in progress))
+        dones = [p["done"] for p in progress]
+        self.assertEqual(dones, sorted(dones))
+        self.assertEqual(progress[-1]["done"], 300)
+        self.assertAlmostEqual(progress[-1]["pct"], 1.0)
+        self.assertTrue((self.root / "a.zip").exists())
+        self.assertTrue((self.root / "b.zip").exists())
+
+    def test_cancel_keeps_completed_cleans_partial(self):
+        ev = threading.Event()
+        a_done = threading.Event()
+
+        def fake_df(url, dest, filename, log_fn, progress_cb=None, cancel_event=None,
+                    expected_size=0, timeout=30):
+            if filename == "预编译":
+                Path(dest).write_bytes(b"x" * expected_size)
+                a_done.set()
+                return
+            a_done.wait(5)
+            Path(dest).write_bytes(b"partial")
+            ev.set()
+            raise md.DownloadCancelled()
+
+        with mock.patch.object(md, "_download_file", side_effect=fake_df):
+            r = md.download_urls_parallel(self._items(), str(self.root),
+                                          cancel_event=ev)
+        self.assertFalse(r["ok"])
+        self.assertTrue(r["cancelled"])
+        self.assertFalse((self.root / "b.zip").exists())
+        self.assertTrue((self.root / "a.zip").exists())
+
+    def test_stopped_before_start_no_files(self):
+        ev = threading.Event()
+        ev.set()
+        r = md.download_urls_parallel(self._items(), str(self.root), cancel_event=ev)
+        self.assertTrue(r["cancelled"])
+        self.assertFalse((self.root / "a.zip").exists())
+        self.assertFalse((self.root / "b.zip").exists())
+
+    def test_staggered_connection_start(self):
+        """并发起步按序号错峰：仅第 2 个条目延迟 1 秒再连。"""
+        sleeps, calls = [], []
+
+        def fake_df(url, dest, filename, log_fn, progress_cb=None, cancel_event=None,
+                    expected_size=0, timeout=30):
+            calls.append(filename)
+            Path(dest).write_bytes(b"x")
+
+        def fake_sleep(sec):
+            sleeps.append(sec)
+
+        with mock.patch.object(md, "_download_file", side_effect=fake_df), \
+             mock.patch("gui_app.models_downloader.time.sleep", side_effect=fake_sleep):
+            r = md.download_urls_parallel(self._items(), str(self.root))
+        self.assertTrue(r["ok"])
+        self.assertEqual(sleeps, [1])
+        self.assertEqual(calls[0], "预编译")
+
+    def test_big_file_uses_single_stream(self):
+        """llama 安装不走分片多连接：超大文件也只用单流下载。"""
+        calls = []
+
+        def fake_chunked(*a, **k):
+            calls.append("chunked")
+            return None
+
+        def fake_df(url, dest, filename, log_fn, progress_cb=None, cancel_event=None,
+                    expected_size=0, timeout=30):
+            calls.append("single")
+            Path(dest).write_bytes(b"x" * expected_size)
+
+        with mock.patch.object(md, "_download_file_chunked", side_effect=fake_chunked), \
+             mock.patch.object(md, "_download_file", side_effect=fake_df):
+            r = md.download_urls_parallel(
+                [{"url": "u", "filename": "big.zip",
+                  "size": 300 * 1024 * 1024, "label": "预编译"}],
+                str(self.root))
+        self.assertTrue(r["ok"])
+        self.assertEqual(calls, ["single"])
 
 
 if __name__ == "__main__":

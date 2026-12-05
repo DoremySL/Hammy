@@ -1,16 +1,15 @@
 """文件名处理：清洗、日期提取、重命名、stem 构建。"""
-import os
-import re
 import datetime
+import os
 import platform
+import re
 import threading
 from pathlib import Path
-from typing import Optional, Tuple, Dict, Any, List
+from typing import Any, Dict, List, Optional, Tuple, TYPE_CHECKING
 
 from .env import logger
 from .utils import to_long_path, path_exists, path_stat, rename_file
 
-from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from .config import Config
 
@@ -132,7 +131,7 @@ def rename_video(video_path: str, new_stem: str, config: "Config",
             if err_out is not None:
                 err_out.append(err)
             return video_path, "error"
-        logger.debug(f"[改名] {p.name} -> {target.name}")
+        logger.info(f"[改名] {p.name} -> {target.name}")
         if orig_stat:
             try:
                 os.utime(to_long_path(str(target)), (orig_stat.st_atime, orig_stat.st_mtime))

@@ -1,4 +1,4 @@
-"""ort_embedding.py — 标签向量检索（ONNX Runtime 后端）：安装与嵌入 worker 客户端。"""
+"""标签向量检索（ONNX Runtime 后端）：安装与嵌入 worker 客户端。"""
 from __future__ import annotations
 
 import hashlib
@@ -263,7 +263,7 @@ def install_dependencies(
 
         update_config(_set_device)
     except Exception as e:
-        _log(f"设置运行设备失败（忽略）: {e}", log_fn)
+        _log(f"设置运行设备失败，继续安装: {e}", log_fn)
     _log("━━ 全部完成 ━━", log_fn)
     return {"ok": True, "error": None}
 
@@ -326,7 +326,7 @@ def _embed_text(it: Dict[str, str]) -> str:
     return f"{base}。关联词：{related}" if base and related else (base or related)
 
 class OrtEmbedBackend:
-    """TagRecall.dense 协议实现：build_index(items) + search(parts, top_k)。"""
+    """TermRecall.dense 协议实现：build_index(items) + search(parts, top_k)。"""
 
     def __init__(self, device: str = "",
                  log_fn: Optional[Callable[[str], None]] = None):
@@ -435,7 +435,6 @@ class OrtEmbedBackend:
         raise RuntimeError("worker 在 300 秒内未就绪")
 
     def _ensure(self) -> subprocess.Popen:
-        global _proc
         proc = _proc
         key = (self.device,)
         if proc is None or proc.poll() is not None or _proc_key != key:

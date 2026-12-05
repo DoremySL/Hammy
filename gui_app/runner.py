@@ -1,15 +1,19 @@
 """在后台线程中运行 BatchPipeline：装配 Config、转发引擎日志、逐文件写 history 并推送前端。"""
 from __future__ import annotations
 
+import base64
 import logging
 import re
 import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
 from . import discovery, prompts
+from .constants import PROBE_POOL_WORKERS
+from .rename_aux import format_transcribe_block
 from .workspace_paths import NFO_DIR, stable_id
 from .workspace_store import (
     append_history_entry,
@@ -21,24 +25,60 @@ from .workspace_store import (
 )
 from .workspace_service import find_cached_nfo
 from batch_rename.config import Config
+from batch_rename.utils import safe_get
 from batch_rename.dependencies import DependencyError, ensure_dependencies, bindings
-from batch_rename.env import logger as engine_logger
-from batch_rename.pipeline import BatchPipeline
-from batch_rename.tag_recall import TagRecall
+from batch_rename.env import SUBPROCESS_KWARGS, logger as engine_logger
+from batch_rename.pipeline import BatchPipeline, ready_gate
+from batch_rename.term_recall import TermRecall
 
 
-def _safe_int(d: dict, key: str, default: int) -> int:
+def _asr_missing_list(paths: List[str], srt_dir: Path,
+                      stop_event: Optional[threading.Event] = None) -> List[str]:
+    """缺 SRT 的视频并行探针（与探针池同限流），无音轨不进转写；停止时提前退出。"""
+    no_srt = [vp for vp in paths
+              if not (srt_dir / f"{stable_id(vp)}.srt").exists()]
+    probes: Dict[str, Dict[str, Any]] = {}
+    with ThreadPoolExecutor(PROBE_POOL_WORKERS) as ex:
+        futures = {ex.submit(discovery.probe_video, vp): vp for vp in no_srt}
+        for fut in as_completed(futures):
+            if stop_event is not None and stop_event.is_set():
+                for f in futures:
+                    f.cancel()
+                return []
+            probes[futures[fut]] = fut.result()
+    # as_completed 完成序不定，按输入顺序输出
+    return [vp for vp in no_srt if probes.get(vp, {}).get("has_audio") is not False]
+
+
+_THUMB_TIME_RE = re.compile(r"\d{1,3}:\d{2}:\d{2}")
+
+
+def _thumb_time_seconds(thumb_time: str) -> Optional[int]:
+    """history 的 thumb_time（HH:MM:SS）→ int 秒（与提示词时间标签同为四舍五入口径）。"""
+    raw = (thumb_time or "").strip()
+    if not isinstance(raw, str) or not _THUMB_TIME_RE.fullmatch(raw):
+        return None
+    h, m, s = (int(x) for x in raw.split(":"))
+    return h * 3600 + m * 60 + s
+
+
+def _llama_vram_warning(on_log) -> None:
+    """集成辅助与本地推理共存前的显存提示（警告引导，不自动改变配置）。"""
     try:
-        return int(d.get(key, default))
-    except (TypeError, ValueError):
-        return default
-
-
-def _safe_float(d: dict, key: str, default: float) -> float:
-    try:
-        return float(d.get(key, default))
-    except (TypeError, ValueError):
-        return default
+        import subprocess
+        from .llama_integration import is_active
+        from .llama_cpp import get_status
+        if not (is_active() and get_status().get("running")):
+            return
+        r = subprocess.run(
+            ["nvidia-smi", "--query-gpu=memory.free", "--format=csv,noheader,nounits"],
+            capture_output=True, text=True, timeout=5, **SUBPROCESS_KWARGS)
+        frees = [int(x) for x in (r.stdout or "").split() if x.strip().isdigit()]
+        if frees and max(frees) < 2048:
+            on_log("warn", "[显存提示] 空闲显存不足 2GB，集成辅助与本地推理共存"
+                           "可能显存不足；如遇失败建议关闭集成，改用右键手动分析/转写。")
+    except Exception:
+        pass  # 检测失败不阻断流程
 
 
 # ── 日志转发 handler ──
@@ -47,9 +87,14 @@ def _safe_float(d: dict, key: str, default: float) -> float:
 class _UIHandler(logging.Handler):
     """把 batch_rename 日志行转发到 GUI 回调。"""
 
-    def __init__(self, callback: Callable[[str, str], None]):
+    # GUI 日志为精简视图：这些前缀不推界面（日志流中按级别可查）
+    _FILTER_PREFIXES = ("[改名]", "[NFO] 已生成",
+                        "[标签辅助] 集成完成", "[语音辅助] 已生成")
+
+    def __init__(self, callback: Callable[[str, str], None], verbose: bool = False):
         super().__init__()
         self._cb = callback
+        self._verbose = verbose  # debug 模式：跳过精简过滤，全量推送
         self.setFormatter(logging.Formatter("%(message)s"))
 
     def emit(self, record):
@@ -57,16 +102,17 @@ class _UIHandler(logging.Handler):
             msg = self.format(record)
             if not msg.strip():
                 return
-            # GUI 日志只保留 [i/N] 进度行，过滤引擎的 [改名]/[NFO 已生成] 细节
-            if msg.startswith("[改名]") or msg.startswith("[NFO] 已生成"):
-                return
-            # 过滤纯横线分隔行（引擎的 ━/─ 分隔符）
-            stripped = msg.strip()
-            if stripped and set(stripped) <= set("━─═"):
-                return
+            # 非 debug：GUI 日志只保留精简视图，过滤引擎明细与横线分隔行
+            if not self._verbose:
+                if msg.startswith(self._FILTER_PREFIXES):
+                    return
+                stripped = msg.strip()
+                if stripped and set(stripped) <= set("━─═"):
+                    return
             lv = (
                 "err" if record.levelno >= logging.ERROR
                 else "warn" if record.levelno >= logging.WARNING
+                else "debug" if record.levelno <= logging.DEBUG or msg.startswith("[debug]")
                 else ""
             )
             self._cb(lv, msg.strip())
@@ -77,8 +123,11 @@ class _UIHandler(logging.Handler):
 # ── 从 config.json + 预设构建 batch_rename.Config ──
 
 
-def build_engine_config(cfg_dict: Dict[str, Any]) -> Config:
-    """从 GUI 的 config.json 构建 batch_rename.Config 对象。"""
+def build_engine_config(cfg_dict: Dict[str, Any],
+                        llama_override: Optional[Dict[str, Any]] = None) -> Config:
+    """从 GUI 的 config.json 构建 batch_rename.Config 对象。
+
+    llama_override：本地推理集成的显式覆盖值（与启动计划同源）；缺省回退 ai_override()。"""
     cfg = Config()
 
     def _section(name: str) -> Dict[str, Any]:
@@ -90,40 +139,36 @@ def build_engine_config(cfg_dict: Dict[str, Any]) -> Config:
     cfg.base_url = ai.get("base_url", cfg.base_url)
     cfg.api_key = ai.get("api_key", cfg.api_key)
 
-    # 本地推理集成（可插拔）：开启后覆盖为本地 llama-server 地址与默认
-    # 模型/密钥，磁盘上用户填写的远程 API 参数保持不动；未激活时返回 None
+    # 本地推理集成：激活时覆盖连接参数，远程 API 配置保持不动
     from .llama_integration import ai_override
-    ov = ai_override(cfg_dict)
+    ov = llama_override if llama_override is not None else ai_override()
     if ov:
         cfg.model = ov["model"]
         cfg.base_url = ov["base_url"]
         cfg.api_key = ov["api_key"]
-        cfg.llama_slots = max(1, _safe_int(ov, "ai_workers", 1))
+        cfg.llama_slots = max(1, safe_get(ov, "ai_workers", 1))
 
-    cfg.max_tokens = _safe_int(ai, "max_tokens", cfg.max_tokens)
-    cfg.temperature = _safe_float(ai, "temperature", cfg.temperature)
-    cfg.top_p = _safe_float(ai, "top_p", cfg.top_p)
-    cfg.retry_times = _safe_int(ai, "retry_times", cfg.retry_times)
-    cfg.ai_timeout = _safe_int(ai, "ai_timeout", cfg.ai_timeout)
-    cfg.ai_workers = _safe_int(ai, "ai_workers", cfg.ai_workers)
+    cfg.max_tokens = safe_get(ai, "max_tokens", cfg.max_tokens)
+    cfg.temperature = safe_get(ai, "temperature", cfg.temperature, cast=float)
+    cfg.top_p = safe_get(ai, "top_p", cfg.top_p, cast=float)
+    cfg.retry_times = safe_get(ai, "retry_times", cfg.retry_times)
+    cfg.ai_timeout = safe_get(ai, "ai_timeout", cfg.ai_timeout)
+    cfg.ai_workers = safe_get(ai, "ai_workers", cfg.ai_workers)
     if ov:
-        cfg.ai_workers = max(1, _safe_int(ov, "ai_workers", cfg.ai_workers))
+        cfg.ai_workers = max(1, safe_get(ov, "ai_workers", cfg.ai_workers))
     cfg.enforce_json_mode = bool(ai.get("enforce_json_mode", cfg.enforce_json_mode))
-    cfg.rag_top_k = _safe_int(ai, "rag_top_k", cfg.rag_top_k)
-    # 调试开关（GUI 无开关）：完成日志列出召回的具体关键词
-    cfg.rag_debug_keywords = bool(ai.get("rag_debug_keywords", cfg.rag_debug_keywords))
+    cfg.rag_top_k = safe_get(ai, "rag_top_k", cfg.rag_top_k)
     exp = cfg_dict.get("experimental") if isinstance(cfg_dict.get("experimental"), dict) else {}
     cfg.rag_vec_enabled = bool(exp.get("rag_vec_enabled", False))
     cfg.rag_vec_device = str(exp.get("rag_vec_device", "") or "")
-    cfg.rag_vec_threshold = _safe_float(exp, "rag_vec_threshold", cfg.rag_vec_threshold)
-    cfg.rag_vec_top_n = _safe_int(exp, "rag_vec_top_n", cfg.rag_vec_top_n)
+    cfg.rag_vec_threshold = safe_get(exp, "rag_vec_threshold", cfg.rag_vec_threshold, cast=float)
+    cfg.rag_vec_top_n = safe_get(exp, "rag_vec_top_n", cfg.rag_vec_top_n)
 
     video = _section("video")
-    cfg.sampling_points = _safe_int(video, "sampling_points", cfg.sampling_points)
-    cfg.frames_per_point = _safe_int(video, "frames_per_point", cfg.frames_per_point)
-    cfg.frame_max_side = _safe_int(video, "frame_max_side", cfg.frame_max_side)
-    cfg.frame_time_tags = _safe_int(video, "frame_time_tags", cfg.frame_time_tags)
-    cfg.frame_extract_mode = str(video.get("frame_extract_mode", cfg.frame_extract_mode) or "auto")
+    cfg.sampling_points = safe_get(video, "sampling_points", cfg.sampling_points)
+    cfg.frames_per_point = safe_get(video, "frames_per_point", cfg.frames_per_point)
+    cfg.frame_max_side = safe_get(video, "frame_max_side", cfg.frame_max_side)
+    cfg.frame_time_tags = safe_get(video, "frame_time_tags", cfg.frame_time_tags)
 
     naming = _section("naming")
     cfg.naming_mode = str(naming.get("naming_mode", cfg.naming_mode) or "date")
@@ -132,8 +177,10 @@ def build_engine_config(cfg_dict: Dict[str, Any]) -> Config:
     cfg.prompt = active["prompt"]
     cfg.system_prompt = active["system_prompt"]
 
-    # NFO 输出模式：默认（nfo_auto_export 关闭）缓存到 _workspace/nfo/，导出时再复制到视频目录；
-    # 开启「自动输出 NFO 至视频目录」后直接写视频所在目录（nfo_target_dir=None）
+    # debug 模式（config.json 顶层手动开关）
+    cfg.debug_log = bool(cfg_dict.get("debug_log", False))
+
+    # NFO 输出：默认写缓存目录，开启自动导出后直接写视频目录
     if not cfg_dict.get("nfo_auto_export", False):
         cfg.nfo_target_dir = str(NFO_DIR)
     else:
@@ -183,8 +230,7 @@ class PipelineRunner:
         self._handler: Optional[_UIHandler] = None
         self._client = None
         self._bindings = None  # batch_rename.dependencies.AIClientBindings
-        # 退出期 history 落盘完成信号：finally 的 flush_batch 成功后置位，
-        # 供 app.py 退出清理轮询——比「硬等线程结束」更能区分「已落盘」与「线程未退出」
+        # history 落盘完成信号，供 app.py 退出清理轮询
         self._history_flushed: threading.Event = threading.Event()
 
     @property
@@ -193,77 +239,43 @@ class PipelineRunner:
 
     # ── 扩展功能上下文注入 ──
 
-    def _build_tagger_meta_map(self, paths: List[str], exp_cfg: Dict[str, Any],
-                              scope: str = "char") -> Dict[str, str]:
-        """构建 tagger 标签上下文映射（video_path → 提示词文本）。
-
-        scope：char=仅角色 / all=角色+IP / off=不注入（非法值按 char）。
-        仅当功能开启且标签存在时才注入。exp_cfg 为 experimental 段配置。
-        输出中文开启时标签以「英文/中文名」注入（提示词与标签检索两通道同格式）。
-        """
-        if scope not in ("char", "all", "off"):
-            scope = "char"
-        if scope == "off" or not exp_cfg.get("tagger_enabled", False):
+    def _build_tagger_meta_map(self, paths: List[str],
+                               tcfg: Dict[str, Any]) -> Dict[str, tuple]:
+        """构建 tagger 注入上下文：vp → (A 组优先条目, C 段查询词)。"""
+        if not tcfg.get("enabled", False):
             return {}
         from .workspace_paths import TAGGER_TAGS_FILE
         tags_store = read_json(TAGGER_TAGS_FILE, {})
         if not tags_store:
             return {}
-        zh_map = {}
-        if exp_cfg.get("tagger_output_zh", True):
-            from .tagger import load_tag_zh
-            zh_map = load_tag_zh()
-        # 附带译名时指令指向「英文/中文名」对照；未附带时维持原指令（由模型自译）
-        tail = ("生成 tags 与plot时，上述角色/IP 名称请统一改用「英文/中文名」中的常用中文名"
-                if zh_map else
-                "生成 tags 与plot时，上述角色/IP 名称请统一改用常用中文名")
+        from .tagger import load_term_library_map, tagger_injection
+        lib = load_term_library_map()
+        gen_n = max(0, safe_get(tcfg, "general_count", 15))
 
-        def _fmt(t: Dict[str, Any]) -> str:
-            name = str(t.get("name") or "")
-            z = zh_map.get(name)
-            return f"{name} / {z}" if z else name
-
-        result: Dict[str, str] = {}
+        result: Dict[str, tuple] = {}
         for vp in paths:
-            vid = stable_id(vp)
-            entry = tags_store.get(vid)
+            entry = tags_store.get(stable_id(vp))
             if not entry:
                 continue
-            char_tags = entry.get("character_tags", [])
-            ip_tags = entry.get("ip_tags", [])
-            rows = []
-            if char_tags:
-                rows.append("- 疑似角色: " + ", ".join(_fmt(t) for t in char_tags))
-            if scope == "all" and ip_tags:
-                rows.append("- 疑似IP/作品: " + ", ".join(_fmt(t) for t in ip_tags))
-            if not rows:
-                continue
-            result[vp] = "\n".join([
-                "【IP辅助参考】",
-                "以下为自动识别结果，可能存在误判（如相似角色混淆），仅供参考。",
-                "请结合视频画面自行判断，若与画面明显矛盾则忽略：",
-                *rows,
-                tail,
-            ])
+            hits, q = tagger_injection(entry, lib, gen_n)
+            if hits or q:
+                result[vp] = (hits, q)
         return result
 
-    def _build_whisper_meta_map(self, paths: List[str], exp_cfg: Dict[str, Any]) -> Dict[str, str]:
-        """构建 whisper 转录上下文映射（video_path → 提示词文本）。
-
-        仅当功能开启且 SRT 文件存在时才注入。exp_cfg 为 experimental 段配置。
-        """
-        if not exp_cfg.get("whisper_enabled", False):
+    def _build_transcribe_meta_map(self, paths: List[str], wcfg: Dict[str, Any]) -> Dict[str, str]:
+        """构建语音转写上下文映射（已有 SRT；缺失视频由 ASR worker 逐视频交付）。"""
+        if not wcfg.get("enabled", False):
             return {}
-        from .workspace_paths import WHISPER_SRT_DIR, WHISPER_TRANSCRIPTS_FILE
-        if not WHISPER_SRT_DIR.exists():
+        from .workspace_paths import TRANSCRIBE_SRT_DIR, TRANSCRIBE_TRANSCRIPTS_FILE
+        if not TRANSCRIBE_SRT_DIR.exists():
             return {}
-        max_chars = max(100, _safe_int(exp_cfg, "whisper_max_chars", 800))
-        inject_ts = exp_cfg.get("whisper_inject_timestamps", False)
-        store = read_json(WHISPER_TRANSCRIPTS_FILE, {})
+        max_chars = max(100, safe_get(wcfg, "max_chars", 2000))
+        inject_ts = wcfg.get("inject_timestamps", False)
+        store = read_json(TRANSCRIBE_TRANSCRIPTS_FILE, {})
         result: Dict[str, str] = {}
         for vp in paths:
             vid = stable_id(vp)
-            srt_file = WHISPER_SRT_DIR / f"{vid}.srt"
+            srt_file = TRANSCRIBE_SRT_DIR / f"{vid}.srt"
             if not srt_file.exists():
                 continue
             try:
@@ -273,16 +285,10 @@ class PipelineRunner:
             if not srt_content:
                 continue
             text = srt_to_text(srt_content, inject_ts)
-            if len(text) > max_chars:
-                text = text[:max_chars] + "…（已截断）"
             lang = store.get(vid, {}).get("language", "")
-            parts = ["【语音辅助参考】",
-                     "以下为自动语音转录结果，仅供参考。请结合视频画面自行判断："]
-            if lang:
-                parts.append(f"- 语言: {lang}")
-            parts.append(f"- 转录文本: {text}")
-            parts.append("过长的转录文本可能被截断，注意判断")
-            result[vp] = "\n".join(parts)
+            block = format_transcribe_block(text, lang, max_chars)
+            if block:
+                result[vp] = block
         return result
 
     def run(
@@ -292,14 +298,17 @@ class PipelineRunner:
         on_progress: Optional[Callable[[int, int], None]] = None,
         on_file_done: Optional[Callable[[Dict[str, Any]], None]] = None,
         on_done: Optional[Callable[[Dict[str, Any]], None]] = None,
+        llama_ensure: Optional[Callable[[threading.Event], bool]] = None,
+        llama_override: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
-        """启动处理。"""
+        """启动处理。llama_ensure：AI 阶段前置就绪门；llama_override：显式集成覆盖值。"""
         if self.is_running:
             return {"ok": False, "error": "已有自动重命名任务在运行"}
 
         from .config_store import load_config
         cfg_dict = load_config()
-        engine_cfg = build_engine_config(cfg_dict)
+        llama_gate = ready_gate(llama_ensure, self._stop) if llama_ensure else None
+        engine_cfg = build_engine_config(cfg_dict, llama_override)
 
         # 进度统计（线程安全）
         progress_lock = threading.Lock()
@@ -307,7 +316,8 @@ class PipelineRunner:
 
         def _emit_file_done(orig: str, new_path: Optional[str], status: str,
                              info: Dict[str, Any], title: str, plot: str,
-                             tags: List[str]) -> None:
+                             tags: List[str],
+                             thumb_lookup: Optional[Dict[int, Any]] = None) -> None:
             """引擎 on_file_done 回调 → 写 history + 推送前端。"""
             vid = stable_id(orig)
             entry = {
@@ -335,20 +345,31 @@ class PipelineRunner:
             if status in ("ok", "skipped"):
                 append_history_entry(entry)
                 if engine_cfg.frame_time_tags == 2:
-                    # 先于前端推送用 thumb_time 重生成缩略图（append 后 history 内存缓存立即可读）
+                    # 先于前端推送重生成缩略图：优先 thumb_time 匹配的本次缓存帧
                     discovery.invalidate_thumbnail(vid)
-                    try:
-                        discovery.generate_thumbnail(new_path or orig, vid)
-                    except Exception:
-                        pass
+                    refreshed = False
+                    if thumb_lookup:
+                        sec = _thumb_time_seconds(thumb_time)
+                        f = thumb_lookup.get(sec) if sec is not None else None
+                        if f is not None:
+                            try:
+                                refreshed = discovery.generate_thumbnail_from_jpeg(
+                                    vid, base64.b64decode(f.b64)) is not None
+                            except Exception:
+                                refreshed = False
+                    if not refreshed:
+                        try:
+                            discovery.generate_thumbnail(new_path or orig, vid)
+                        except Exception:
+                            pass
                     entry["thumb_refresh"] = True
-            # 停止检查点：stop 后每完成一个文件即落盘一次，避免 daemon 线程退出时整批记录丢失。
+            # stop 后逐文件落盘，防 daemon 线程退出丢记录
             if self._stop.is_set():
                 try:
                     flush_batch(keep_mode=True)
                 except Exception as e:
                     sys.stderr.write(f"[runner] stop 检查点 history 落盘失败: {e}\n")
-            # 重命名成功后同步更新 manifest 中的 adhoc 路径（旧→新），避免重新扫描时找不到文件
+            # 重命名成功同步 manifest 的 adhoc 路径
             if status == "ok" and new_path and new_path != orig:
                 try:
                     update_adhoc_path(orig, new_path)
@@ -370,10 +391,11 @@ class PipelineRunner:
                     pass
 
         def _runner():
-            self._handler = _UIHandler(on_log or (lambda lv, msg: None))
+            self._handler = _UIHandler(on_log or (lambda lv, msg: None),
+                                       verbose=engine_cfg.debug_log)
             engine_logger.addHandler(self._handler)
             old_level = engine_logger.level
-            engine_logger.setLevel(logging.DEBUG)
+            engine_logger.setLevel(logging.DEBUG if engine_cfg.debug_log else logging.INFO)
 
             try:
                 try:
@@ -386,7 +408,7 @@ class PipelineRunner:
                                   "error_count": 0, "skipped_count": 0})
                     return
 
-                # 2. 复用全局 bindings（ensure_dependencies 已完成加载）
+                # 复用全局 bindings
                 self._bindings = bindings
 
                 try:
@@ -403,79 +425,173 @@ class PipelineRunner:
                     return
 
                 begin_batch()  # history 变更累积到内存，结束时一次性落盘
-                # 扩展功能上下文（功能开启且数据存在时注入提示词；均关闭时为空 dict）；
-                # 提示词与标签检索各自按 scope 构建 tagger 通道
-                exp_cfg = cfg_dict.get("experimental", {})
-                extra_meta_map = self._build_tagger_meta_map(
-                    paths, exp_cfg, scope=exp_cfg.get("tagger_prompt_scope", "char"))
-                recall_meta_map = self._build_tagger_meta_map(
-                    paths, exp_cfg, scope=exp_cfg.get("tagger_recall_scope", "char"))
-                for vp, txt in self._build_whisper_meta_map(paths, exp_cfg).items():
-                    for m in (extra_meta_map, recall_meta_map):
-                        if vp in m:
-                            m[vp] += "\n\n" + txt
-                        else:
-                            m[vp] = txt
-                pt = prompts.load_priority_tags()
-                # 停用组过滤：黑名单命中组的条目不进入检索（"" 为默认分组）
-                pt_disabled = set(pt["disabled_groups"])
-                pt_items = [it for it in pt["items"] if it["group"] not in pt_disabled]
-                pt_skipped = len(pt["items"]) - len(pt_items)
-                dense = None
-                pt_mode = pt["mode"]
-                if engine_cfg.rag_vec_enabled and pt_mode == "enhanced":
-                    from .ort_embedding import OrtEmbedBackend, get_status as ort_status
-                    if ort_status().get("ready"):
-                        dense = OrtEmbedBackend(
-                            device=engine_cfg.rag_vec_device,
-                            log_fn=lambda m: engine_logger.info(f"[RAG] {m}"))
-                    else:
-                        engine_logger.info("[RAG] 向量检索已启用但 ort-embedding 未就绪，"
-                                           "本次仅词面召回")
-                tag_recall = TagRecall(items=pt_items,
-                                       # GUI 三档值 → TagRecall 内部模式（on=全量注入，enhanced=两轮召回）
-                                       mode={"off": "off", "on": "full",
-                                             "enhanced": "rag"}[pt_mode],
-                                       top_k=engine_cfg.rag_top_k,
-                                       dense=dense,
-                                       vec_threshold=engine_cfg.rag_vec_threshold,
-                                       vec_top_n=engine_cfg.rag_vec_top_n)
-                if dense is not None:
-                    engine_logger.info(f"[RAG] 正在加载嵌入模型: {dense.model_title}"
-                                       f"（device={dense.device}）…")
-                    try:
-                        tag_recall.warmup_dense()  # 预构建索引，首个视频不承担耗时
-                    except Exception as e:
-                        engine_logger.info(f"[RAG] 向量索引构建失败，本次仅词面召回: {e}")
-                if tag_recall.mode != "off":
-                    mode_label = {"full": "开启（单轮全量注入）",
-                                  "rag": "增强（两轮+召回）"}[tag_recall.mode]
-                    skip_note = f"（停用组跳过 {pt_skipped} 条）" if pt_skipped else ""
-                    engine_logger.info(
-                        f"[RAG] 标签检索模式: {mode_label} | 标签库 {tag_recall.total_items} 条{skip_note}")
-                elif pt_mode != "off":
-                    engine_logger.info("[RAG] 标签检索已开启但启用组内无标签，本次不注入")
-                pipeline = BatchPipeline(
-                    paths, engine_cfg, self._client, self._stop,
-                    on_file_done=_emit_file_done,
-                    # NFO 缓存模式（nfo_target_dir 非空）下直接以 stable_id 命名写入，
-                    # 避免不同目录下同 stem 视频映射到同一文件互相覆盖
-                    nfo_namer=lambda vp: f"{stable_id(vp)}.nfo",
-                    extra_meta_map=extra_meta_map,
-                    recall_meta_map=recall_meta_map,
-                    tag_recall=tag_recall,
-                )
-                pipeline.run()
+                # 扩展功能上下文
+                from .config_store import load_tagger_config, load_transcribe_config
+                tcfg = load_tagger_config()
+                wcfg = load_transcribe_config()
+                _log_cb = on_log or (lambda lv, msg: None)
 
-                # 4. 先把累积的 history 落盘，再通知前端完成
-                #    （on_done 里会 scan_all 重读 history，必须保证读到的是已持久化的数据）
+                from .workspace_paths import TRANSCRIBE_SRT_DIR, TAGGER_TAGS_FILE
+                from .api_mixins.experimental import _gpu_task_lock
+                from .rename_aux import AsrInjectWorker, TaggerInjectWorker
+                from . import tagger as tagger_mod, transcribe_cpp
+
+                # 注入转写集成：开关 + 就绪 + 存在缺失 SRT 的视频
+                asr_active = (bool(wcfg.get("enabled", False))
+                              and bool(wcfg.get("integration", False))
+                              and transcribe_cpp.inject_ready())
+                asr_missing: List[str] = []
+                if asr_active:
+                    asr_missing = _asr_missing_list(paths, TRANSCRIBE_SRT_DIR, self._stop)
+                asr_active = bool(asr_missing)
+
+                # Tagger 集成：开关 + 引擎就绪，未就绪降级不阻断
+                tagger_active = (bool(tcfg.get("enabled", False))
+                                 and bool(tcfg.get("integration", False)))
+                if tagger_active:
+                    st = tagger_mod.get_status()
+                    files_err = tagger_mod.ensure_model_files()
+                    if not st.get("ready") or files_err:
+                        _log_cb("warn", f"[标签辅助] 集成不可用（{files_err or '引擎未就绪'}），"
+                                        f"本次跳过标签推理，重命名不受影响")
+                        tagger_active = False
+
+                aux_workers: List[Any] = []
+                aux_stages: set = set()
+                prefill: Dict[str, Dict[str, Any]] = {}
+                if asr_active:
+                    max_chars = max(100, safe_get(wcfg, "max_chars", 2000))
+                    aux_workers.append(AsrInjectWorker(asr_missing, max_chars,
+                                                       _log_cb, self._stop))
+                    aux_stages.add("asr")
+                if tagger_active:
+                    threshold = tcfg.get("threshold")
+                    try:
+                        threshold = min(1, max(0.1, float(threshold)))
+                    except (TypeError, ValueError):
+                        threshold = 0.75
+                    aux_workers.append(TaggerInjectWorker(
+                        self._stop, _log_cb, threshold=threshold,
+                        general_count=max(0, safe_get(tcfg, "general_count", 15)),
+                        save_fn=tagger_mod.save_tag_results))
+                    aux_stages.add("tagger")
+
+                # 已有结果的复用上下文（prefill），其余视频由 aux worker 交付
+                for vp, pair in self._build_tagger_meta_map(paths, tcfg).items():
+                    prefill.setdefault(vp, {})["tagger_hits"] = pair[0]
+                    prefill.setdefault(vp, {})["literal_meta"] = pair[1]
+                for vp, block in self._build_transcribe_meta_map(paths, wcfg).items():
+                    prefill.setdefault(vp, {})["extra_meta"] = block
+                if tagger_active:
+                    tags_store = read_json(TAGGER_TAGS_FILE, {})
+                    tagged_skip = {vp for vp in paths if tags_store.get(stable_id(vp))}
+                else:
+                    tagged_skip = set()
+
+                # 集成辅助开启时持 GPU 锁整批，隔离右键手动入口
+                hold_gpu_lock = bool(asr_missing) or (
+                    tagger_active and len(tagged_skip) < len(paths))
+                if hold_gpu_lock:
+                    acquired = False
+                    while not acquired:
+                        if self._stop.is_set():
+                            break
+                        acquired = _gpu_task_lock.acquire(blocking=False)
+                        if not acquired:
+                            time.sleep(0.2)
+                    if not acquired:
+                        if on_done:
+                            on_done({"ok": False, "error": "已停止", "ok_count": 0,
+                                      "error_count": 0, "skipped_count": 0})
+                        return
+                    _llama_vram_warning(_log_cb)
+                try:
+                    pt = prompts.load_term_library()
+                    # 停用组过滤：黑名单命中组的条目不进入检索（"" 为默认分组）
+                    pt_disabled = set(pt["disabled_groups"])
+                    pt_items = [it for it in pt["items"] if it["group"] not in pt_disabled]
+                    pt_skipped = len(pt["items"]) - len(pt_items)
+                    dense = None
+                    pt_mode = pt["mode"]
+                    if engine_cfg.rag_vec_enabled and pt_mode == "enhanced":
+                        from .ort_embedding import OrtEmbedBackend, get_status as ort_status
+                        if ort_status().get("ready"):
+                            dense = OrtEmbedBackend(
+                                device=engine_cfg.rag_vec_device,
+                                log_fn=lambda m: engine_logger.debug(f"[RAG] {m}"))
+                        else:
+                            engine_logger.info("[RAG] 向量检索已启用但 ort-embedding 未就绪，"
+                                               "增强档本次降级为开启（仅首轮字面召回）")
+                    term_recall = TermRecall(items=pt_items,
+                                           mode=pt_mode,
+                                           top_k=engine_cfg.rag_top_k,
+                                           dense=dense,
+                                           vec_threshold=engine_cfg.rag_vec_threshold,
+                                           vec_top_n=engine_cfg.rag_vec_top_n)
+                    warm_thread: Optional[threading.Thread] = None
+                    if dense is not None:
+                        engine_logger.debug(f"[RAG] 正在后台加载嵌入模型: {dense.model_title}"
+                                            f"（device={dense.device}）…")
+
+                        def _warm() -> None:
+                            if self._stop.is_set():
+                                return
+                            try:
+                                term_recall.warmup_dense(self._stop)
+                                if term_recall.dense is None:
+                                    engine_logger.info("[RAG] 向量索引构建失败，增强档降级为单轮")
+                            except Exception as e:
+                                engine_logger.info(f"[RAG] 向量索引预热失败，增强档降级为单轮: {e}")
+
+                        # 预热后台化
+                        warm_thread = threading.Thread(target=_warm, name="rag-warmup", daemon=True)
+                        warm_thread.start()
+                    if term_recall.mode != "off":
+                        if term_recall.mode == "enhanced" and not term_recall.has_dense:
+                            mode_label = "增强（向量不可用，本次降级为开启）"
+                        else:
+                            mode_label = {"on": "开启（单轮·字面召回注入）",
+                                          "enhanced": "增强（首轮字面注入+第二轮向量召回）"}[term_recall.mode]
+                        skip_note = f"（停用组跳过 {pt_skipped} 条）" if pt_skipped else ""
+                        engine_logger.info(
+                            f"[RAG] 词条检索模式: {mode_label} | 词条库 {term_recall.total_items} 条{skip_note}")
+                    elif pt_mode != "off":
+                        engine_logger.debug("[RAG] 词条检索已开启但启用组内无标签，本次不注入")
+                    pipeline = BatchPipeline(
+                        paths, engine_cfg, self._client, self._stop,
+                        on_file_done=_emit_file_done,
+                        # NFO 缓存模式以 stable_id 命名，防同 stem 覆盖
+                        nfo_namer=lambda vp: f"{stable_id(vp)}.nfo",
+                        term_recall=term_recall,
+                        aux_stages=aux_stages,
+                        aux_workers=aux_workers,
+                        prefill=prefill,
+                        llama_gate=llama_gate,
+                    )
+                    # 预完成复用已有结果的辅助阶段（与 prefill 同一口径）
+                    missing_set = set(asr_missing)
+                    for ctx in pipeline.contexts:
+                        if "asr" in aux_stages and ctx.vp not in missing_set:
+                            ctx.complete_stage("asr")
+                        if "tagger" in aux_stages and ctx.vp in tagged_skip:
+                            ctx.complete_stage("tagger")
+                    pipeline.run()
+                    if warm_thread is not None:
+                        # 预热线程收尾
+                        warm_thread.join(timeout=2.0)
+                finally:
+                    if hold_gpu_lock:
+                        _gpu_task_lock.release()
+
+                # 先落盘 history 再通知前端（on_done 会重读）
                 flush_batch()
 
                 stats = getattr(pipeline, "stats", None)
                 if on_done:
                     if stats is not None:
                         on_done({
-                            "ok": True,
+                            "ok": stats.fatal_error is None,
+                            "error": stats.fatal_error or "",
                             "ok_count": stats.ok,
                             "error_count": stats.error,
                             "skipped_count": stats.skipped,
@@ -501,11 +617,10 @@ class PipelineRunner:
                     on_done({"ok": False, "error": str(e),
                               "ok_count": 0, "error_count": 0, "skipped_count": 0})
             finally:
-                # 把批量累积的 history 变更一次性落盘（异常/停止路径同样保证写入）
+                # 异常/停止路径同样落盘
                 try:
                     flush_batch()
-                    # 落盘完成信号：app.py 退出清理据此判断可以放行，
-                    # 而不是靠硬性线程超时猜测
+                    # 落盘完成信号，app.py 退出清理据此放行
                     self._history_flushed.set()
                 except Exception:
                     pass
@@ -544,10 +659,7 @@ def _format_resolution(info: Dict[str, Any]) -> str:
 
 
 def export_nfo(vid: str) -> Dict[str, Any]:
-    """把缓存的 NFO 复制到视频同目录，命名为 <新名>.nfo。
-
-    返回 {ok, message, target_path}。
-    """
+    """缓存 NFO 复制到视频目录 <新名>.nfo，返回 {ok, message, target_path}。"""
     import shutil
     from batch_rename.utils import path_exists, to_long_path
     entry = get_history_by_id(vid)

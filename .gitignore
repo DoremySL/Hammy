@@ -20,3 +20,9 @@ __pycache__/
 .eggs/
 build/
 dist/
+
+# ===== golden 对拍（本机生成，含视频元数据，不入库）=====
+rust/crates/hammy-engine/tests/fixtures/golden/golden.json
+
+# ===== Rust 构建产物 =====
+rust/target/

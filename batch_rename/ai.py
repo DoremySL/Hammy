@@ -130,12 +130,7 @@ def _extract_first_json(text: str, require_key: Optional[str] = "title") -> Opti
 
 
 class AnalyzeResult(NamedTuple):
-    """analyze_frames 的返回值。
-
-    recalled：增强模式下词面+向量去重后的候选关键词数（-1 = 非增强模式，
-    供管线完成日志决定是否追加「召回N个关键词」）。
-    recalled_keywords：与 recalled 对应的关键词列表（调试日志用，仅增强模式填充）。
-    """
+    """analyze_frames 结果；recalled=-1 表示未发生向量召回（完成日志不追加召回后缀）。"""
     title: str
     plot: str
     tags: List[str]
@@ -162,13 +157,13 @@ _THUMB_TIME_RE = re.compile(r"\d{1,3}:\d{2}:\d{2}")
 
 def _build_messages(frames: List[Frame], config: Config, video_path: str,
                     duration: float, container_title: str = "",
-                    extra_meta: str = "", priority_section: str = "") -> list:
-    """构建 API 请求消息；priority_section 为单轮全量注入的标签段落（RAG 首轮传空）。"""
+                    extra_meta: str = "", recall_section: str = "") -> list:
+    """构建 API 请求消息；recall_section 为首轮注入的字面召回标签段落（无命中传空）。"""
     vid_name = Path(video_path).name
     dur_str = _fmt_hms(duration) if duration > 0 else "未知"
     meta_parts = [f"- 原始文件名: {vid_name}", f"- 视频总时长: {dur_str}"]
     if container_title:
-        meta_parts.append(f"- 容器标题: {container_title}（可能含有准确且重要的描述，可优先参考）")
+        meta_parts.append(f"- 容器标题: {container_title}")
     meta_info = "\n\n[辅助参考信息]\n" + "\n".join(meta_parts)
     if extra_meta:
         meta_info += "\n\n" + extra_meta
@@ -185,8 +180,19 @@ def _build_messages(frames: List[Frame], config: Config, video_path: str,
                              "image_url": {"url": f"data:image/jpeg;base64,{frame.b64}"}})
     user_content.append({"type": "text", "text": meta_info})
     user_content.append({"type": "text",
-                         "text": config.prompt + ("\n\n" + priority_section if priority_section else "")})
+                         "text": config.prompt + ("\n\n" + recall_section if recall_section else "")})
     messages.append({"role": "user", "content": user_content})
+    if config.debug_log:
+        parts = []
+        if config.system_prompt:
+            parts.append(f"[system 预设 {len(config.system_prompt)} 字]")
+        parts += [f"{_fmt_hms(f.ts)}: [图片]" if config.frame_time_tags else "[图片]"
+                  for f in frames]
+        parts.append("\n" + meta_info.lstrip("\n"))
+        parts.append(f"[任务提示预设 {len(config.prompt)} 字]")
+        if recall_section:
+            parts.append(recall_section)
+        logger.info("[debug] LLM 输入 ━━ " + vid_name + "\n" + "\n".join(parts))
     return messages
 
 
@@ -359,12 +365,12 @@ def _handle_retryable_error(e: Exception, attempt: int, max_attempts: int,
 
 
 _REFINE_INSTRUCTION = (
-    "请结合画面对首轮 JSON 做整体修订，候选仅供参考，一切以画面为准：\n"
-    "1. tags：确实匹配视频内容的候选，按候选关键词原文并入；无法确认匹配的不要采用；"
-    "与候选同义的首轮自造表述统一为候选写法；若无任何候选确实匹配，保持首轮 tags 不变。\n"
-    "2. plot：仅当候选用词确实更准确时，用它润色与补充首轮 plot；"
+    "请结合画面对首轮 JSON 做整体修订，候选词条仅供参考，一切以画面为准：\n"
+    "1. tags：角色/IP 等专名确实出现时采用词条中文名写法，"
+    "与词条同义的首轮自造表述统一为词条写法。\n"
+    "2. plot：仅当词条用词确实更准确时，用它润色与补充首轮 plot；"
     "不得提及候选列表或检索来源本身。\n"
-    "3. title：可用候选优化用词。\n"
+    "3. title：可用词条优化用词。\n"
 )
 _REFINE_TAIL = "输出修订后的完整 JSON（结构、字段顺序与首轮要求完全一致），不要输出任何其他内容。"
 
@@ -372,33 +378,44 @@ _REFINE_TAIL = "输出修订后的完整 JSON（结构、字段顺序与首轮�
 def _refine_round(client: OpenAIClient, model: str, messages: list,
                   result: AnalyzeResult, config: Config,
                   stop_event: threading.Event, video_path: str,
-                  container_title: str, extra_meta: str, recall_meta: Optional[str],
-                  slot_id: Optional[int], tag_recall) -> AnalyzeResult:
-    """第二轮：召回候选 → assistant(首轮原文)+user(候选) 追加请求修订，失败沿用首轮。"""
+                  container_title: str, extra_meta: str,
+                  slot_id: Optional[int], term_recall,
+                  literal_keywords: Sequence[str] = ()) -> AnalyzeResult:
+    """第二轮：纯向量召回（排除首轮已注入关键词）→ 追加候选请求修订，失败沿用首轮。"""
     parts = {
         "plot": result.plot,
         "tags": " ".join([*result.tags, result.title]),
         "filename": " ".join(x for x in (Path(video_path).stem, container_title) if x),
-        # recall_meta 为 None 时回退提示词 meta（旧调用方兼容），有值则按其独立 scope
-        "aux": extra_meta if recall_meta is None else recall_meta,
+        "aux": extra_meta,
     }
-    candidates = tag_recall.recall(parts)
+    candidates = term_recall.recall_dense(parts, exclude=literal_keywords,
+                                          stop_event=stop_event)
     if stop_event.is_set():
         return AnalyzeResult("", "", [], 0, "已取消", "cancel")
     if not candidates:
+        if config.debug_log:
+            logger.info("[debug] 二轮：无向量候选，跳过 ━━ " + Path(video_path).name)
         return result._replace(recalled=0, recalled_keywords=[])
     keywords = [it["keyword"] for it in candidates]
 
-    # frame_time_tags==2 时提示模板才含 thumb_time 字段，修订项随之插入
+    # frame_time_tags==2 时提示词模板才含 thumb_time 字段
     thumb_line = "4. thumb_time：保持首轮结果不变。\n" if config.frame_time_tags == 2 else ""
-    refine_prompt = (tag_recall.build_candidates_section(candidates) + "\n\n"
-                     + _REFINE_INSTRUCTION + thumb_line + _REFINE_TAIL)
+    cand_sec = term_recall.build_candidates_section(candidates)
+    refine_prompt = cand_sec + "\n\n" + _REFINE_INSTRUCTION + thumb_line + _REFINE_TAIL
+    if config.debug_log:
+        n_img = sum(1 for b in messages[-1]["content"] if b.get("type") == "image_url")
+        instr_len = len(_REFINE_INSTRUCTION) + len(thumb_line) + len(_REFINE_TAIL)
+        logger.info("[debug] LLM 二轮修订 ━━ " + Path(video_path).name + "\n"
+                    + f"[沿用首轮输入：{n_img} 图片 + 预设]\n"
+                    + f"[assistant 首轮回复 {len(result.raw)} 字]:\n{result.raw}\n"
+                    + cand_sec + "\n"
+                    + f"[修订指令 {instr_len} 字]")
     msgs = messages + [
         {"role": "assistant", "content": result.raw},
         {"role": "user", "content": refine_prompt},
     ]
     refined: Optional[AnalyzeResult] = None
-    for _attempt2 in range(2):
+    for _attempt in range(2):
         if stop_event.is_set():
             return AnalyzeResult("", "", [], 0, "已取消", "cancel")
         try:
@@ -425,18 +442,26 @@ def analyze_frames(
     client: OpenAIClient, model: str, frames: List[Frame], config: Config,
     stop_event: threading.Event, video_path: str, duration: float,
     container_title: str = "", extra_meta: str = "",
-    recall_meta: Optional[str] = None,
-    slot_id: Optional[int] = None, priority_section: str = "",
-    tag_recall=None,
+    literal_meta: Optional[str] = None,
+    tagger_hits: Optional[List[Dict[str, str]]] = None,
+    slot_id: Optional[int] = None, term_recall=None,
 ) -> AnalyzeResult:
-    """调用 AI 分析关键帧；tag_recall 非 None 时走两轮 RAG（失败回退首轮）。"""
+    """调用 AI 分析关键帧；literal_meta（tagger C 段名单）作字面召回查询词，
+    tagger_hits（A 组条目）直接置顶注入；enhanced 追加第二轮向量召回修订。"""
     if not frames:
         logger.warning("无有效帧可发送")
         return AnalyzeResult("", "", [], 0, "无有效帧", "other")
 
+    recall_section = ""
+    lit_keywords: List[str] = []
+    if term_recall is not None:
+        recall_section, lit_keywords = term_recall.merged_injection({
+            "filename": " ".join(x for x in (Path(video_path).stem, container_title) if x),
+            "aux": literal_meta or "",
+        }, tagger_hits)
     messages = _build_messages(frames, config, video_path, duration,
                                container_title, extra_meta,
-                               priority_section=priority_section)
+                               recall_section=recall_section)
     max_attempts = config.retry_times + 1
     last_error = "未知错误"
     last_error_kind = "other"
@@ -466,8 +491,10 @@ def analyze_frames(
     if result is None:
         return AnalyzeResult("", "", [], config.retry_times, last_error, last_error_kind)
 
-    if tag_recall is not None and result.title and not stop_event.is_set():
+    if term_recall is not None and term_recall.has_dense \
+            and result.title and not stop_event.is_set():
         result = _refine_round(client, model, messages, result, config, stop_event,
-                               video_path, container_title, extra_meta, recall_meta,
-                               slot_id, tag_recall)
+                               video_path, container_title, extra_meta,
+                               slot_id, term_recall, lit_keywords)
+    # 首轮字面注入不计入 recalled（完成日志不追加召回后缀）
     return result._replace(retries=attempt)

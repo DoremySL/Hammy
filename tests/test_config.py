@@ -8,6 +8,10 @@ from batch_rename.utils import safe_int, safe_float
 
 
 class TestConfigValidate(unittest.TestCase):
+    def test_sampling_defaults(self):
+        c = Config()
+        self.assertEqual((c.sampling_points, c.frames_per_point), (11, 2))
+
     def test_temperature_clamp_high(self):
         c = Config(temperature=5.0); c.validate()
         self.assertEqual(c.temperature, 2.0)
@@ -35,6 +39,10 @@ class TestConfigValidate(unittest.TestCase):
     def test_frames_per_point_min(self):
         c = Config(frames_per_point=-2); c.validate()
         self.assertEqual(c.frames_per_point, 1)
+
+    def test_frames_per_point_max(self):
+        c = Config(frames_per_point=20); c.validate()
+        self.assertEqual(c.frames_per_point, 11)
 
     def test_ai_workers_min(self):
         c = Config(ai_workers=0); c.validate()

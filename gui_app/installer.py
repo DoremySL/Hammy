@@ -1,4 +1,4 @@
-"""installer.py — 扩展模块共享安装基础设施（UV + 镜像 + GPU 检测 + 子进程工具）。"""
+"""扩展模块共享安装设施：UV + 镜像 + GPU 检测 + 子进程工具。"""
 from __future__ import annotations
 
 import collections
@@ -26,11 +26,11 @@ UV_CACHE_DIR = UV_RUNTIME_DIR / "cache"    # UV 下载缓存
 
 # ── 通用 PyPI 镜像 ──
 PYPI_MIRRORS = {
-    "sjtu": {"name": "上海交通大学", "url": "https://mirror.sjtu.edu.cn/pypi/web/simple"},
     "nju": {"name": "南京大学", "url": "https://mirrors.nju.edu.cn/pypi/web/simple"},
+    "sjtu": {"name": "上海交通大学", "url": "https://mirror.sjtu.edu.cn/pypi/web/simple"},
     "official": {"name": "PyPI 官方", "url": "https://pypi.org/simple"},
 }
-DEFAULT_PYPI_MIRROR = "sjtu"
+DEFAULT_PYPI_MIRROR = "nju"
 
 # ── NVIDIA 包索引（CUDA 依赖专用，国内速度快）──
 NVIDIA_PYPI_URL = "https://pypi.nvidia.cn"
@@ -44,14 +44,14 @@ _CUDA_TIERS = {
 
 # ── TensorRT 站点（Hammy-tagger）──
 TRT_SITES = {
-    "sjtu": {"name": "上海交通大学",
-             "pypi": PYPI_MIRRORS["sjtu"]["url"], "nvidia": NVIDIA_PYPI_URL},
     "nju": {"name": "南京大学",
             "pypi": PYPI_MIRRORS["nju"]["url"], "nvidia": NVIDIA_PYPI_URL},
+    "sjtu": {"name": "上海交通大学",
+             "pypi": PYPI_MIRRORS["sjtu"]["url"], "nvidia": NVIDIA_PYPI_URL},
     "official": {"name": "NVIDIA 官方",
                  "pypi": "https://pypi.org/simple", "nvidia": "https://pypi.nvidia.com"},
 }
-DEFAULT_TRT_SITE = "sjtu"
+DEFAULT_TRT_SITE = "nju"
 
 
 def resolve_trt_site(site: str = "") -> Dict[str, Any]:
@@ -102,7 +102,6 @@ _CUDA_CANDIDATES: List[Tuple[str, str]] = sorted(
 
 
 # ── 镜像 / GPU 检测 ──
-
 def detect_gpu() -> Dict[str, Any]:
     """检测 NVIDIA GPU：型号 / 驱动版本 / 驱动支持的 CUDA 上限 + 推荐档位 + 显存。"""
     result = {
@@ -139,18 +138,6 @@ def detect_gpu() -> Dict[str, Any]:
     return result
 
 
-_GPU_CACHE: Dict[str, Any] = {"data": None, "t": 0.0}
-
-
-def detect_gpu_cached(ttl: float = 60.0) -> Dict[str, Any]:
-    """带 TTL 缓存的 detect_gpu。"""
-    now = time.time()
-    if _GPU_CACHE["data"] is None or now - _GPU_CACHE["t"] > ttl:
-        _GPU_CACHE["data"] = detect_gpu()
-        _GPU_CACHE["t"] = now
-    return _GPU_CACHE["data"]
-
-
 def _query_cuda_version() -> str:
     """从 nvidia-smi 表头解析驱动支持的最高 CUDA 版本。"""
     try:
@@ -162,7 +149,7 @@ def _query_cuda_version() -> str:
         )
         out, _ = p.communicate(timeout=5)
         if p.returncode == 0:
-            # 表头：新版 CUDA UMD Version: 13.3 / 英文 CUDA Version: / 中文 CUDA 版本:
+        # 表头：新版 CUDA UMD Version / 英文 CUDA Version / 中文 CUDA 版本
             patterns = [
                 r"CUDA\s+UMD\s+Version\s*:?\s*([\d.]+)",
                 r"CUDA\s+Version\s*:?\s*([\d.]+)",
@@ -233,7 +220,14 @@ def _subprocess_env() -> Dict[str, str]:
 
 
 def _terminate_proc(p: subprocess.Popen, wait_sec: float = 3.0) -> None:
-    """terminate → 短等 → kill 的统一收尾。"""
+    """terminate → 短等 → kill 的统一收尾（Windows 下 taskkill 连子树一起杀，防孤儿）。"""
+    if sys.platform == "win32":
+        try:
+            subprocess.run(["taskkill", "/T", "/F", "/PID", str(p.pid)],
+                           capture_output=True, timeout=10, **SUBPROCESS_KWARGS)
+            return
+        except Exception:
+            pass
     try:
         p.terminate()
         p.wait(timeout=wait_sec)
@@ -360,14 +354,14 @@ def venv_python_path(venv_dir: Path) -> Path:
 
 def run_venv_script(
     venv_dir: Path,
-    script: str,
+    script,  # str=内联源码（-c 执行）；Path=脚本文件（按路径执行）
     params: Dict[str, Any],
     *,
     timeout: float,
     stop_event: Optional[threading.Event] = None,
     on_line: Optional[Callable[[str], None]] = None,
 ) -> Tuple[int, str, str]:
-    """在模块 venv 内执行内联脚本，返回 (returncode, stdout最后一行, stderr尾部)。"""
+    """在模块 venv 内执行脚本（内联源码或文件），返回 (returncode, stdout最后一行, stderr尾部)。"""
     py = venv_python_path(venv_dir)
     if not py.is_file():
         return -1, "", f"模块环境不存在: {py}"
@@ -384,8 +378,9 @@ def run_venv_script(
         return -1, "", f"参数文件写入失败: {e}"
 
     try:
+        script_arg = [str(script)] if isinstance(script, Path) else ["-c", script]
         p = subprocess.Popen(
-            [str(py), "-c", script, params_path],
+            [str(py), *script_arg, params_path],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             text=True, encoding="utf-8", errors="replace",
             **SUBPROCESS_KWARGS,
@@ -522,7 +517,7 @@ def ensure_uv(pypi_url: str, log_fn: Optional[Callable[[str], None]] = None,
     tmp_target = UV_RUNTIME_DIR / "_uv_tmp"
     rc, out = run_subprocess_streaming(
         [PYTHON_EXE, "-m", "pip", "install", "uv", "-i", pypi_url,
-         "--target", str(tmp_target), "--quiet"],
+         "--target", str(tmp_target), "--no-cache-dir", "--quiet"],
         UV_TIMEOUT_SEC, log_fn, stop_event,
     )
     if stop_event is not None and stop_event.is_set():

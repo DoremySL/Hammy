@@ -1,23 +1,24 @@
-"""ExperimentalMixin — 扩展功能 API（llama.cpp / faster-whisper / Hammy-tagger）。"""
+"""扩展功能 API：llama.cpp / 语音转写 / Hammy-tagger / 向量检索。"""
 from __future__ import annotations
 
 import shutil
 import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from ..config_store import (load_config, load_llama_config, load_llama_model_configs,
-                            load_tagger_config, load_whisper_config,
-                            update_llama_config, update_tagger_config, update_whisper_config)
+                            load_tagger_config, load_transcribe_config,
+                            update_llama_config, update_tagger_config, update_transcribe_config)
 from ..installer import DEFAULT_PYPI_MIRROR, DEFAULT_TRT_SITE
 from ..js_push import js_pusher
 from ..workspace_paths import (LLAMA_CONFIG_FILE, TAGGER_TAGS_FILE,
-                               WHISPER_SRT_DIR, WHISPER_TRANSCRIPTS_FILE)
-from ..workspace_store import read_json, update_json, write_json
+                               TRANSCRIBE_SRT_DIR, TRANSCRIBE_TRANSCRIPTS_FILE)
+from ..workspace_store import read_json, read_json_cached, update_json, write_json
 from batch_rename.utils import safe_float, safe_int
 
-# GPU 密集任务互斥（转录/标签获取/翻译同刻只允许一个）
+# GPU 密集任务互斥（转写/辅助分类标签/翻译同刻只允许一个）
 _gpu_task_lock = threading.Lock()
 # 安装/卸载/清缓存互斥
 _install_lock = threading.Lock()
@@ -25,6 +26,22 @@ _install_lock = threading.Lock()
 _gpu_stop_event = threading.Event()
 # 安装取消事件（开始前 clear，stop_install 置位）
 _install_stop_event = threading.Event()
+
+
+@contextmanager
+def _install_slot(clear_stop: bool = True):
+    """安装互斥槽：yield False 表示已有任务占用；clear_stop 同时清安装取消事件。"""
+    if not _install_lock.acquire(blocking=False):
+        yield False
+        return
+    if clear_stop:
+        _install_stop_event.clear()
+    try:
+        yield True
+    finally:
+        if clear_stop:
+            _install_stop_event.clear()
+        _install_lock.release()
 
 
 def _push_log(msg: str, level: str = "info") -> None:
@@ -35,9 +52,24 @@ def _push_llama_log(msg: str) -> None:
     js_pusher.push("appendLlamaLog", msg)
 
 
+def _llama_settle(stop_event: threading.Event) -> bool:
+    """轮询 llama 状态至就绪；失败/停止返回 False（以状态判定，规避并发拉起误报）。"""
+    from ..llama_cpp import get_status
+    while not stop_event.is_set():
+        st = get_status()
+        if st.get("running") and not st.get("starting"):
+            return True
+        if st.get("launch_failed"):
+            return False
+        if not (st.get("running") or st.get("starting")):
+            return False
+        time.sleep(0.5)
+    return False
+
+
 def _load_tags() -> Dict[str, Any]:
-    """读取 tagger 标签存储（缺失/损坏按空 dict 处理）。"""
-    return read_json(TAGGER_TAGS_FILE, {})
+    """读取 tagger 标签存储（mtime 缓存；缺失/损坏按空 dict 处理）。"""
+    return read_json_cached(TAGGER_TAGS_FILE)
 
 
 def _record_last_model(path: str) -> None:
@@ -59,7 +91,7 @@ class ExperimentalMixin:
     # ── GPU 任务停止 ──
 
     def stop_gpu_task(self) -> Dict[str, Any]:
-        """停止当前运行中的 GPU 任务（转录/标签获取/翻译）。"""
+        """停止当前运行中的 GPU 任务（转写/辅助分类标签/翻译）。"""
         if not _gpu_task_lock.locked():
             return {"ok": False, "error": "当前没有运行中的任务"}
         if _gpu_stop_event.is_set():
@@ -69,7 +101,7 @@ class ExperimentalMixin:
         return {"ok": True}
 
     def stop_install(self) -> Dict[str, Any]:
-        """停止当前正在进行的安装（llama.cpp / faster-whisper / Hammy-tagger）。"""
+        """停止当前正在进行的安装（llama.cpp / 语音转写 / Hammy-tagger）。"""
         if not _install_lock.locked():
             return {"ok": False, "error": "当前没有正在进行的安装"}
         if _install_stop_event.is_set():
@@ -93,22 +125,18 @@ class ExperimentalMixin:
     def clean_uv_cache(self) -> Dict[str, Any]:
         """清理 UV 包缓存，释放磁盘空间。"""
         from ..installer import clean_uv_cache as _clean
-        if not _install_lock.acquire(blocking=False):
-            return {"ok": False, "error": "已有模块正在安装，请等待完成后再清理缓存"}
-        try:
+        with _install_slot(clear_stop=False) as ok:
+            if not ok:
+                return {"ok": False, "error": "已有模块正在安装，请等待完成后再清理缓存"}
             return _clean(log_fn=_push_log)
-        finally:
-            _install_lock.release()
 
     def uninstall_uv(self) -> Dict[str, Any]:
         """卸载 UV（删除 UV-Tool 含缓存）。已装模块 venv 仍可运行。"""
         from ..installer import uninstall_uv as _uninstall
-        if not _install_lock.acquire(blocking=False):
-            return {"ok": False, "error": "已有模块正在安装，请等待完成后再卸载 UV"}
-        try:
+        with _install_slot(clear_stop=False) as ok:
+            if not ok:
+                return {"ok": False, "error": "已有模块正在安装，请等待完成后再卸载 UV"}
             return _uninstall(log_fn=_push_log)
-        finally:
-            _install_lock.release()
 
     def _auto_clean_uv_cache(self) -> None:
         """安装成功后自动清空 UV 包缓存（与清理按钮同一逻辑，保留 UV 本体）。"""
@@ -125,7 +153,7 @@ class ExperimentalMixin:
             "uv": self.get_uv_status(),
             "llama": self.get_llama_status(),
             "tagger": self.get_tagger_status(),
-            "whisper": self.get_whisper_status(),
+            "transcribe": self.get_transcribe_status(),
             "ragvec": self.get_rag_vec_status(cfg.get("experimental") or {}),
         }
 
@@ -177,29 +205,23 @@ class ExperimentalMixin:
                         site: str = DEFAULT_PYPI_MIRROR) -> Dict[str, Any]:
         """安装向量检索依赖（uv + venv + onnxruntime + 所选设备的模型文件）。"""
         from ..ort_embedding import install_dependencies
-        if not _install_lock.acquire(blocking=False):
-            return {"ok": False, "error": "已有模块正在安装，请等待完成后再试"}
-        _install_stop_event.clear()
-        try:
+        with _install_slot() as ok:
+            if not ok:
+                return {"ok": False, "error": "已有模块正在安装，请等待完成后再试"}
             r = install_dependencies(device=device, site=site,
                                      log_fn=_push_log,
                                      stop_event=_install_stop_event)
             if r.get("ok"):
                 self._auto_clean_uv_cache()
             return r
-        finally:
-            _install_stop_event.clear()
-            _install_lock.release()
 
     def remove_rag_vec(self) -> Dict[str, Any]:
         """删除 ort-embedding 模块（venv + 模型 + 索引缓存）。"""
         from ..ort_embedding import remove_ort_embedding as _remove
-        if not _install_lock.acquire(blocking=False):
-            return {"ok": False, "error": "已有模块正在安装，请等待完成后再卸载"}
-        try:
+        with _install_slot(clear_stop=False) as ok:
+            if not ok:
+                return {"ok": False, "error": "已有模块正在安装，请等待完成后再卸载"}
             return _remove()
-        finally:
-            _install_lock.release()
 
     def stop_rag_vec(self) -> Dict[str, Any]:
         """停止嵌入后台进程，释放显存/内存；下次向量检索自动重启。"""
@@ -207,15 +229,21 @@ class ExperimentalMixin:
         stop_worker()
         return {"ok": True, "message": "已停止嵌入后台进程", "worker_running": get_status().get("worker_running")}
 
-    # ── Hammy Tagger 标签获取 ──
+    # ── Hammy Tagger 辅助分类标签 ──
 
     def get_tagger_status(self) -> Dict[str, Any]:
-        """获取 Hammy-tagger 安装状态与启用状态。"""
+        """获取 Hammy-tagger 安装状态与模块配置。"""
         from ..tagger import get_status
-        enabled = load_tagger_config().get("enabled", False)
+        cfg = load_tagger_config()
         status = get_status()
-        status["enabled"] = enabled
+        status["enabled"] = cfg.get("enabled", False)
+        status["config"] = cfg
         return status
+
+    def set_tagger_config(self, values: Dict[str, Any]) -> Dict[str, Any]:
+        """提交 tagger 模块配置。"""
+        update_tagger_config(lambda c: c.update(values or {}))
+        return {"ok": True}
 
     def set_tagger_enabled(self, enabled: bool) -> Dict[str, Any]:
         """启用/禁用 Hammy-tagger 功能。"""
@@ -230,39 +258,40 @@ class ExperimentalMixin:
         from ..tagger import get_mirrors_info
         return get_mirrors_info()
 
-    def install_tagger(self,
-                             site: str = DEFAULT_TRT_SITE) -> Dict[str, Any]:
+    def install_tagger(self, site: str = DEFAULT_TRT_SITE) -> Dict[str, Any]:
         """安装 Hammy-tagger 依赖（uv + venv + tensorrt + 模型下载 + TRT 引擎构建）。"""
         from ..tagger import install_dependencies
 
-        if not _install_lock.acquire(blocking=False):
-            return {"ok": False, "error": "已有模块正在安装，请等待完成后再试"}
-        _install_stop_event.clear()
-        try:
+        with _install_slot() as ok:
+            if not ok:
+                return {"ok": False, "error": "已有模块正在安装，请等待完成后再试"}
             r = install_dependencies(site=site, log_fn=_push_log,
                                      stop_event=_install_stop_event)
             if r.get("ok"):
                 self._auto_clean_uv_cache()
+                try:
+                    from ..tagger import import_preset_terms
+                    imp = import_preset_terms(log_fn=_push_log)
+                    r["import"] = imp
+                except Exception as e:
+                    msg = f"预设标签导入失败（不影响标签生成，可卸载重装重试）: {e}"
+                    _push_log(msg, "err")
+                    r["import"] = {"imported": 0, "skipped": 0, "error": str(e)}
             return r
-        finally:
-            _install_stop_event.clear()
-            _install_lock.release()
 
     def remove_tagger(self) -> Dict[str, Any]:
         """删除 Tagger 文件夹与模块数据。"""
         from ..tagger import remove_tagger as _remove
-        if not _install_lock.acquire(blocking=False):
-            return {"ok": False, "error": "已有模块正在安装，请等待完成后再卸载"}
-        try:
+        with _install_slot(clear_stop=False) as ok:
+            if not ok:
+                return {"ok": False, "error": "已有模块正在安装，请等待完成后再卸载"}
             return _remove()
-        finally:
-            _install_lock.release()
 
     def detect_ip_tags(self, items: List) -> Dict[str, Any]:
-        """对选中视频执行 IP 标签获取（items: [[video_id, video_path], ...]）。"""
+        """对选中视频执行辅助分类标签识别（items: [[video_id, video_path], ...]）。"""
         from ..tagger import (get_status, start_analyze_stream,
                                     extract_frames_for_tagger, ensure_model_files,
-                                    TAG_THRESHOLD)
+                                    video_sampling_config, TAG_THRESHOLD)
         from batch_rename.dependencies import ffmpeg_tools
         from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
 
@@ -271,7 +300,7 @@ class ExperimentalMixin:
             return {"ok": False, "results": {}, "error": "Hammy-tagger 未安装或未就绪，请先在扩展功能页安装依赖"}
 
         pcfg = load_tagger_config()
-        frames_n = max(1, safe_int(pcfg.get("frames"), 15))
+        frame_cfg = video_sampling_config()
         threshold = min(1, max(0.1, safe_float(pcfg.get("threshold"), TAG_THRESHOLD)))
 
         if not ffmpeg_tools.ffmpeg:
@@ -283,9 +312,6 @@ class ExperimentalMixin:
         if not _gpu_task_lock.acquire(blocking=False):
             return {"ok": False, "results": {}, "error": "已有 GPU 任务在运行，请等待完成后再试"}
         _gpu_stop_event.clear()
-        if _gpu_stop_event.is_set():
-            _gpu_task_lock.release()
-            return {"ok": False, "results": {}, "error": "已停止"}
 
         vid_list = [item[0] for item in items]
         video_paths = [item[1] for item in items]
@@ -296,8 +322,8 @@ class ExperimentalMixin:
             _push_log(f"正在分析 {total} 个视频的IP信息…")
             t0 = time.time()
 
-            # 仓库文件预检：缺失则补下载
-            files_err = ensure_model_files(log_fn=_push_log, stop_event=_gpu_stop_event)
+            # 仓库文件预检：缺失即报错（安装时保证齐全）
+            files_err = ensure_model_files()
             if files_err:
                 _push_log(f"IP分析失败：{files_err}", "err")
                 return {"ok": False, "results": {}, "ok_count": 0, "total": total,
@@ -316,8 +342,7 @@ class ExperimentalMixin:
                 on_log=_push_log,
             )
             if stream is None:
-                return self._tagger_engine_unavailable(
-                    vid_list, video_paths, results, frames_n, total)
+                return self._tagger_engine_unavailable(vid_list, results, total)
 
             # 抽帧流水线（线程池 + 有界背压 + send-ahead）
             frame_workers = min(6, max(1, total))
@@ -341,7 +366,8 @@ class ExperimentalMixin:
                     _push_log(f"  [{done}/{total}] {name} — 分析失败: {vr['error']}", "err")
                 else:
                     entry = {"character_tags": vr.get("character_tags", []),
-                             "ip_tags": vr.get("ip_tags", []), "error": None}
+                             "ip_tags": vr.get("ip_tags", []),
+                             "general_tags": vr.get("general_tags", []), "error": None}
                     if vr.get("category"):
                         entry["category"] = str(vr["category"])
                     results[vid] = entry
@@ -416,7 +442,7 @@ class ExperimentalMixin:
                     if not pipeline_ok:
                         break
                     futures[ex.submit(extract_frames_for_tagger, vpath,
-                                      _gpu_stop_event, frames_n)] = i
+                                      _gpu_stop_event, frame_cfg)] = i
                 # 排空剩余抽帧任务
                 while futures and pipeline_ok:
                     for f in wait(futures, return_when=FIRST_COMPLETED)[0]:
@@ -476,55 +502,39 @@ class ExperimentalMixin:
         finally:
             _gpu_task_lock.release()
 
-    def _tagger_engine_unavailable(self, vid_list: List, video_paths: List,
-                                  results: Dict[str, Any], frames_n: int,
-                                  total: int) -> Dict[str, Any]:
-        """引擎启动失败降级：仍尝试逐个抽帧并记录结果。"""
-        from ..tagger import extract_frames_for_tagger
-        _push_log("分析引擎启动失败，正在尝试抽帧…", "err")
-        any_frames = False
-        for i, vpath in enumerate(video_paths):
-            if _gpu_stop_event.is_set():
-                break
-            vid, name = vid_list[i], Path(vpath).name
-            try:
-                frames = extract_frames_for_tagger(
-                    vpath, _gpu_stop_event, frames_n)
-            except Exception:
-                frames = None
-            if frames:
-                any_frames = True
-                results[vid] = {"character_tags": [], "ip_tags": [],
-                                "error": "分析引擎启动失败"}
-                _push_log(f"  [{i + 1}/{total}] {name} — 分析引擎启动失败", "err")
-            else:
-                results[vid] = {"character_tags": [], "ip_tags": [], "error": "抽帧失败"}
-                _push_log(f"  [{i + 1}/{total}] {name} — 抽帧失败", "err")
-            js_pusher.push("setProgress", i + 1, total)
-        self._save_tags(results)
-        if not any_frames:
-            _push_log("IP分析完成（无可分析的视频，均已抽帧失败）", "warn")
-            return {"ok": True, "results": results, "ok_count": 0,
-                    "total": total, "error": None}
+    def _tagger_engine_unavailable(self, vid_list: List, results: Dict[str, Any],
+                                   total: int) -> Dict[str, Any]:
+        """引擎启动失败：不逐个抽帧（无引擎不可能产出标签，抽帧纯耗时）。"""
         _push_log("IP分析失败：分析引擎启动失败", "err")
+        for vid in vid_list:
+            results[vid] = {"character_tags": [], "ip_tags": [],
+                            "error": "分析引擎启动失败"}
         return {"ok": False, "results": results, "ok_count": 0,
                 "total": total, "error": "分析引擎启动失败"}
 
+    def _general_count(self) -> int:
+        """General 标签展示/使用个数（存储为全量，截取在消费侧）。"""
+        return max(0, safe_int(load_tagger_config().get("general_count"), 15))
+
     def get_tagger_tags(self, video_id: str) -> Dict[str, Any]:
-        """获取指定视频的已保存 tagger 标签（附带 zh 中文翻译）。"""
+        """获取指定视频的可展示 tagger 标签（仅映射命中，附中文=库 keyword；general 取前 N 个）。"""
         entry = _load_tags().get(video_id)
         if not entry:
-            return {"ok": False, "character_tags": [], "ip_tags": []}
+            return {"ok": False, "character_tags": [], "ip_tags": [], "general_tags": []}
+        from ..tagger import _SEC_KEYS, load_term_library_map
+        lib = load_term_library_map()
+        gen_n = self._general_count()
         data = {"ok": True, **entry}
-        if load_tagger_config().get("output_zh", True):
-            from ..tagger import load_tag_zh
-            zh = load_tag_zh()
-            if zh:
-                for group in ("character_tags", "ip_tags"):
-                    for t in data.get(group) or []:
-                        z = zh.get(str(t.get("name") or ""))
-                        if z:
-                            t["zh"] = z
+        for _, key in _SEC_KEYS:
+            tags = list(entry.get(key) or [])
+            if lib is not None:
+                # 附词条中文与描述（嵌套对象与缓存共享，需拷贝）
+                tags = [{**t, "zh": lib[name]["zh"], "desc": lib[name]["desc"]}
+                        for t in tags
+                        if (name := str(t.get("name") or "")) in lib]
+            if key == "general_tags":
+                tags = tags[:gen_n]
+            data[key] = tags
         return data
 
     def clear_tagger_tags(self) -> Dict[str, Any]:
@@ -532,10 +542,55 @@ class ExperimentalMixin:
         write_json(TAGGER_TAGS_FILE, {})
         return {"ok": True, "message": "已清除所有IP标签数据"}
 
+    def delete_tagger_tag(self, video_id: str, group: str, name: str) -> Dict[str, Any]:
+        """删除指定视频的一条 tagger 标签（手动清除误报）。返回 char_ip=角色/IP 段是否仍非空。"""
+        if group not in ("character_tags", "ip_tags", "general_tags"):
+            return {"ok": False, "error": f"无效的标签组: {group}"}
+
+        def _mutate(current):
+            if not isinstance(current, dict):
+                current = {}
+            entry = current.get(str(video_id))
+            if isinstance(entry, dict):
+                entry[group] = [t for t in entry.get(group) or []
+                                if str(t.get("name") or "") != name]
+            return current
+
+        update_json(TAGGER_TAGS_FILE, _mutate, default_factory=dict)
+        entry = _load_tags().get(str(video_id)) or {}
+        return {"ok": True,
+                "char_ip": bool(entry.get("character_tags") or entry.get("ip_tags"))}
+
     def get_tagger_tagged_ids(self) -> List[str]:
-        """返回已有 IP 标签数据的视频 ID 列表（供前端 IP 角标显示）。"""
+        """返回有角色/IP 标签的视频 ID 列表（供前端 IP 角标显示，general 不计入）。"""
         return [vid for vid, data in _load_tags().items()
                 if data.get("character_tags") or data.get("ip_tags")]
+
+    def get_tagger_all_tags(self) -> Dict[str, List[str]]:
+        """视频 ID → 可展示标签名列表（resolver 过滤未映射；英文名+中文名，供待处理搜索）。"""
+        from ..tagger import _SEC_KEYS, load_term_library_map
+        lib = load_term_library_map()
+        gen_n = self._general_count()
+        out: Dict[str, List[str]] = {}
+        for vid, data in _load_tags().items():
+            names: List[str] = []
+            for _, key in _SEC_KEYS:
+                tags = data.get(key) or []
+                if key == "general_tags":
+                    tags = tags[:gen_n]
+                for t in tags:
+                    n = str(t.get("name") or "")
+                    if not n or (lib is not None and n not in lib):
+                        continue
+                    if n not in names:
+                        names.append(n)
+                    if lib is not None:
+                        z = lib[n]["zh"]
+                        if z and z not in names:
+                            names.append(z)
+            if names:
+                out[str(vid)] = names
+        return out
 
     def get_tagger_category_ids(self) -> Dict[str, str]:
         """返回视频 ID → 分类（2d/3d/real/cos/unk，供前端角标显示）。"""
@@ -543,132 +598,141 @@ class ExperimentalMixin:
                 if data.get("category")}
 
     def _save_tags(self, results: Dict[str, Any]) -> None:
-        """将标签获取结果合并保存到 tagger/tags.json（失败条目不落盘）。"""
-        def _mutate(current):
-            if not isinstance(current, dict):
-                current = {}
-            for vid, data in results.items():
-                if data.get("error"):
-                    continue
-                entry = {
-                    "character_tags": data.get("character_tags", []),
-                    "ip_tags": data.get("ip_tags", []),
-                }
-                if data.get("category"):
-                    entry["category"] = data["category"]
-                current[vid] = entry
-            return current
+        """将辅助分类标签结果合并保存到 tagger/tags.json（手动/集成共用落盘格式）。"""
+        from ..tagger import save_tag_results
+        save_tag_results(results)
 
-        update_json(TAGGER_TAGS_FILE, _mutate, default_factory=dict)
+    # ── 语音转写（transcribe.cpp）──
 
-    # ── Faster-Whisper 语音转录 ──
-
-    def get_whisper_status(self) -> Dict[str, Any]:
-        """获取 faster-whisper 安装状态与启用状态。"""
-        from ..faster_whisper import get_status
-        enabled = load_whisper_config().get("enabled", False)
+    def get_transcribe_status(self) -> Dict[str, Any]:
+        """获取语音转写安装状态与模块配置。"""
+        from ..transcribe_cpp import get_status
+        cfg = load_transcribe_config()
         status = get_status()
-        status["enabled"] = enabled
+        status["enabled"] = cfg.get("enabled", False)
+        status["config"] = cfg
         return status
 
-    def set_whisper_enabled(self, enabled: bool) -> Dict[str, Any]:
-        """启用/禁用 faster-whisper 功能。"""
-        from ..faster_whisper import WHISPER_DIR
-        if not WHISPER_DIR.is_dir():
+    def set_transcribe_config(self, values: Dict[str, Any]) -> Dict[str, Any]:
+        """提交语音转写模块配置。"""
+        update_transcribe_config(lambda c: c.update(values or {}))
+        return {"ok": True}
+
+    def set_transcribe_enabled(self, enabled: bool) -> Dict[str, Any]:
+        """启用/禁用语音转写功能。"""
+        from ..transcribe_cpp import TRANSCRIBE_DIR
+        if not TRANSCRIBE_DIR.is_dir():
             return {"ok": True, "enabled": enabled}
-        update_whisper_config(lambda c: c.update(enabled=enabled))
+        update_transcribe_config(lambda c: c.update(enabled=enabled))
         return {"ok": True, "enabled": enabled}
 
-    def get_whisper_mirrors(self) -> Dict[str, Any]:
-        """获取 faster-whisper 安装可选镜像（仅通用 PyPI）。"""
-        from ..installer import detect_gpu, get_mirror_groups
-        info = get_mirror_groups(["pypi"])
-        info["gpu"] = detect_gpu()
-        return info
+    def get_transcribe_mirrors(self) -> Dict[str, Any]:
+        """获取语音转写安装可选镜像。"""
+        from ..installer import get_mirror_groups
+        return get_mirror_groups(["pypi"])
 
-    def install_whisper(self, pypi_mirror: str = DEFAULT_PYPI_MIRROR,
-                        model: str = "v3-turbo") -> Dict[str, Any]:
-        """安装 faster-whisper 依赖（uv + venv + packages + 所选模型）。"""
-        from ..faster_whisper import install_dependencies
+    def install_transcribe(self, pypi_mirror: str = DEFAULT_PYPI_MIRROR,
+                           model: str = "whisper-turbo") -> Dict[str, Any]:
+        """安装语音转写依赖并下载所选模型。"""
+        from ..transcribe_cpp import install_dependencies
 
-        if not _install_lock.acquire(blocking=False):
-            return {"ok": False, "error": "已有模块正在安装，请等待完成后再试"}
-        _install_stop_event.clear()
-        try:
+        with _install_slot() as ok:
+            if not ok:
+                return {"ok": False, "error": "已有模块正在安装，请等待完成后再试"}
             r = install_dependencies(pypi_mirror=pypi_mirror, model=model,
                                      log_fn=_push_log,
                                      stop_event=_install_stop_event)
             if r.get("ok"):
                 self._auto_clean_uv_cache()
             return r
-        finally:
-            _install_stop_event.clear()
-            _install_lock.release()
 
-    def download_whisper_model(self, model_key: str = "") -> Dict[str, Any]:
-        """下载未安装的 whisper 模型（hf-mirror.com，取消时清理未完成文件）。"""
-        from ..faster_whisper import _download_model
+    def download_transcribe_model(self, model_key: str = "") -> Dict[str, Any]:
+        """下载未安装的转写模型。"""
+        from ..transcribe_cpp import _download_model
 
         if not model_key:
             return {"ok": False, "error": "未指定模型"}
-        if not _install_lock.acquire(blocking=False):
-            return {"ok": False, "busy": True, "error": "已有模块正在安装，请等待完成后再试"}
+        with _install_slot(clear_stop=False) as ok:
+            if not ok:
+                return {"ok": False, "busy": True, "error": "已有模块正在安装，请等待完成后再试"}
 
-        def _progress(ev: Dict[str, Any]):
-            js_pusher.push("whisperModelProgress", ev)
+            def _progress(ev: Dict[str, Any]):
+                js_pusher.push("transcribeModelProgress", ev)
 
-        try:
-            result = _download_model(model_key, log_fn=_push_log,
-                                     progress_cb=_progress)
-        except Exception as e:
-            result = {"ok": False, "error": f"下载过程异常: {e}"}
-        finally:
-            js_pusher.push("whisperModelDone", result)
-            _install_lock.release()
+            try:
+                result = _download_model(model_key, log_fn=_push_log,
+                                         progress_cb=_progress)
+            except Exception as e:
+                result = {"ok": False, "error": f"下载过程异常: {e}"}
+            js_pusher.push("transcribeModelDone", result)
         return result
 
-    def remove_whisper(self) -> Dict[str, Any]:
-        """删除 faster-whisper 文件夹与模块数据。"""
-        from ..faster_whisper import remove_faster_whisper as _remove
-        if not _install_lock.acquire(blocking=False):
-            return {"ok": False, "error": "已有模块正在安装，请等待完成后再卸载"}
-        try:
+    def remove_transcribe(self) -> Dict[str, Any]:
+        """删除语音转写文件夹与模块数据。"""
+        from ..transcribe_cpp import remove_transcribe as _remove
+        with _install_slot(clear_stop=False) as ok:
+            if not ok:
+                return {"ok": False, "error": "已有模块正在安装，请等待完成后再卸载"}
             return _remove()
-        finally:
-            _install_lock.release()
 
     def detect_speech(self, items: List) -> Dict[str, Any]:
-        """对选中视频执行语音转录（items: [[video_id, video_path], ...]）。"""
-        from ..faster_whisper import get_status, run_transcription_batch
+        """对选中视频执行语音转写（items: [[video_id, video_path], ...]）。"""
+        from ..transcribe_cpp import get_status
 
         status = get_status()
         if not status["ready"]:
-            return {"ok": False, "results": {}, "error": "faster-whisper 未安装或未就绪，请先在扩展功能页安装依赖"}
-
-        cfg_exp = load_config().get("experimental", {})
-        use_vad = cfg_exp.get("whisper_vad", True)
-        language = cfg_exp.get("whisper_language", "")
-        use_batch = cfg_exp.get("whisper_batch", False)
-        # 转录并发（0 = 自动）
-        workers = max(0, safe_int(cfg_exp.get("whisper_workers"), 0))
-        beam_size = max(1, safe_int(cfg_exp.get("whisper_beam_size"), 5))
-        cr_raw = cfg_exp.get("whisper_compression_ratio", 2.4)
-        compression_ratio = None if cr_raw is None else safe_float(cr_raw, 2.4)
+            return {"ok": False, "results": {}, "error": "语音转写未安装或未就绪，请先在扩展功能页安装依赖"}
 
         if not _gpu_task_lock.acquire(blocking=False):
             return {"ok": False, "results": {}, "error": "已有 GPU 任务在运行，请等待完成后再试"}
         _gpu_stop_event.clear()
-        if _gpu_stop_event.is_set():
-            _gpu_task_lock.release()
-            return {"ok": False, "results": {}, "error": "已停止"}
-
         vid_list = [item[0] for item in items]
         video_paths = [item[1] for item in items]
+        try:
+            return self._transcribe_videos(vid_list, video_paths)
+        finally:
+            _gpu_task_lock.release()
+
+    def _transcribe_videos(self, vid_list: List, video_paths: List) -> Dict[str, Any]:
+        """批量转写并保存 SRT（索引记录生成模型）。需持有 _gpu_task_lock。"""
+        from .. import discovery
+        from ..constants import PROBE_POOL_WORKERS
+        from ..transcribe_cpp import get_current_model, run_transcription_batch
+        from concurrent.futures import ThreadPoolExecutor, as_completed
+
+        # 无音频视频并行探针过滤（与探针池同限流）；停止时提前退出
+        probes: Dict[Any, Dict[str, Any]] = {}
+        with ThreadPoolExecutor(PROBE_POOL_WORKERS) as ex:
+            futures = {ex.submit(discovery.probe_video, p): v
+                       for v, p in zip(vid_list, video_paths)}
+            for fut in as_completed(futures):
+                if _gpu_stop_event.is_set():
+                    for f in futures:
+                        f.cancel()
+                    return {"ok": False, "results": {}, "ok_count": 0,
+                            "total": len(video_paths), "skipped": 0,
+                            "skipped_ids": [], "error": "已停止"}
+                probes[futures[fut]] = fut.result()
+        pairs = [(v, p) for v, p in zip(vid_list, video_paths)
+                 if probes.get(v, {}).get("has_audio") is not False]
+        skipped_ids = [v for v, p in zip(vid_list, video_paths)
+                       if probes.get(v, {}).get("has_audio") is False]
+        skipped = len(skipped_ids)
+        vid_list = [p[0] for p in pairs]
+        video_paths = [p[1] for p in pairs]
         total = len(video_paths)
+        if skipped:
+            _push_log(f"跳过 {skipped} 个无音频视频")
+        if not video_paths:
+            return {"ok": True, "results": {}, "ok_count": 0,
+                    "total": 0, "skipped": skipped, "skipped_ids": skipped_ids,
+                    "error": None}
+
+        model = get_current_model()
         results: Dict[str, Any] = {}
 
         try:
-            _push_log(f"正在转录 {total} 个视频的语音…")
+            _push_log(f"正在转写 {total} 个视频的语音…")
             js_pusher.push("setProgress", 0, total)
 
             # 让出显存
@@ -685,22 +749,23 @@ class ExperimentalMixin:
                 done += 1
                 name = Path(video_paths[idx]).name if idx < len(video_paths) else f"视频{idx+1}"
                 if entry.get("ok"):
+                    if entry.get("silent"):
+                        _push_log(f"  [{done}/{total}] {name} — 无语音，不生成字幕")
+                        js_pusher.push("setProgress", done, total)
+                        return
                     seg_count = entry.get("srt", "").count("-->")
-                    _push_log(f"  [{done}/{total}] {name} — 完成 {seg_count} 段，"
-                              f"语言={entry.get('language') or '未知'}")
+                    _push_log(f"  [{done}/{total}] {name} — 完成 {seg_count} 段")
                 else:
                     err_txt = str(entry.get("error", ""))
-                    _push_log(f"  [{done}/{total}] {name} — 转录失败"
+                    _push_log(f"  [{done}/{total}] {name} — 转写失败"
                               + (f": {err_txt[:200]}" if err_txt else ""), "err")
                     if err_txt and any(k in err_txt.lower()
-                                       for k in ("out of memory", "cuda", "oom", "alloc")):
-                        _push_log("    （显存不足，可尝试减少并发或关闭批处理模式）", "warn")
+                                       for k in ("out of memory", "oom", "alloc")):
+                        _push_log("    （显存不足，可关闭其他占显存的功能后重试）", "warn")
                 js_pusher.push("setProgress", done, total)
 
             batch_result = run_transcription_batch(
-                video_paths, vad=use_vad, language=language, batch=use_batch,
-                workers=workers,
-                beam_size=beam_size, compression_ratio=compression_ratio,
+                video_paths,
                 on_video_done=_on_done, on_log=_push_log,
                 stop_event=_gpu_stop_event,
             )
@@ -711,112 +776,161 @@ class ExperimentalMixin:
             if not batch_result["ok"]:
                 err_txt = str(batch_result.get("error") or "")
                 if not has_done:
-                    _push_log(f"  转录失败: {err_txt[:200]}", "err")
-                    return {"ok": False, "results": {}, "error": batch_result.get("error")}
-                _push_log(f"  转录中止（{err_txt}），保留已完成的 {sum(1 for tr in per_video if (tr or {}).get('ok'))} 个结果", "warn")
+                    _push_log(f"  转写失败: {err_txt[:200]}", "err")
+                    return {"ok": False, "results": {}, "ok_count": 0,
+                            "total": total, "skipped": skipped, "skipped_ids": skipped_ids,
+                            "error": batch_result.get("error")}
+                _push_log(f"  转写中止（{err_txt}），保留已完成的 {sum(1 for tr in per_video if (tr or {}).get('ok'))} 个结果", "warn")
 
             for idx, vid in enumerate(vid_list):
-                tr = per_video[idx] if idx < len(per_video) else {"ok": False, "srt": "", "error": "无结果"}
+                tr = per_video[idx] if idx < len(per_video) else {"ok": False, "error": "无结果"}
                 if not tr.get("ok"):
-                    results[vid] = {"srt": "", "error": tr.get("error", "转录失败")}
+                    results[vid] = {"error": tr.get("error", "转写失败")}
                 else:
-                    results[vid] = {"srt": tr["srt"], "language": tr.get("language", ""), "error": None}
+                    results[vid] = {"srt": tr["srt"], "language": tr.get("language", ""),
+                                    "model": model, "error": None,
+                                    "silent": bool(tr.get("silent"))}
 
             if batch_result["ok"]:
-                _push_log(f"  转录完成（{total} 个视频，总耗时 {elapsed:.1f}s）")
+                _push_log(f"  转写完成（{total} 个视频，总耗时 {elapsed:.1f}s）")
 
             # 保存 SRT 文件 + 索引
-            self._save_whisper_srt(results)
+            self._save_transcribe_srt(results)
             ok_count = sum(1 for r in results.values() if not r.get("error"))
             if not batch_result["ok"]:
                 # 「已取消」归一为「已停止」
                 err_txt = "已停止" if str(batch_result.get("error") or "") == "已取消" \
                     else batch_result.get("error")
                 return {"ok": False, "results": results, "ok_count": ok_count,
-                        "total": total, "error": err_txt}
-            return {"ok": True, "results": results, "ok_count": ok_count, "total": total, "error": None}
+                        "total": total, "skipped": skipped, "skipped_ids": skipped_ids,
+                        "error": err_txt}
+            return {"ok": True, "results": results, "ok_count": ok_count,
+                    "total": total, "skipped": skipped, "skipped_ids": skipped_ids,
+                    "error": None}
         except Exception as e:
             ok_count = sum(1 for r in results.values() if not r.get("error"))
-            _push_log(f"转录失败：{str(e)[:200]}", "err")
+            _push_log(f"转写失败：{str(e)[:200]}", "err")
             return {"ok": False, "results": results, "ok_count": ok_count,
-                    "total": total, "error": str(e)}
-        finally:
-            _gpu_task_lock.release()
+                    "total": total, "skipped": skipped, "skipped_ids": skipped_ids,
+                    "error": str(e)}
 
-    def get_whisper_transcript(self, video_id: str) -> Dict[str, Any]:
-        """获取指定视频的转录内容（读 SRT 文件）。"""
-        srt_file = WHISPER_SRT_DIR / f"{video_id}.srt"
+    def get_transcribe_transcript(self, video_id: str) -> Dict[str, Any]:
+        """获取指定视频的转写内容（读 SRT 文件）。"""
+        srt_file = TRANSCRIBE_SRT_DIR / f"{video_id}.srt"
         if srt_file.exists():
             try:
                 srt_text = srt_file.read_text(encoding="utf-8")
             except OSError:
                 return {"ok": False, "text": ""}
-            store = read_json(WHISPER_TRANSCRIPTS_FILE, {})
+            store = read_json(TRANSCRIBE_TRANSCRIPTS_FILE, {})
             lang = store.get(video_id, {}).get("language", "")
             return {"ok": True, "text": srt_text, "language": lang}
         return {"ok": False, "text": ""}
 
-    def clear_whisper_transcripts(self) -> Dict[str, Any]:
-        """清除所有转录数据（SRT 文件 + 索引）。"""
-        write_json(WHISPER_TRANSCRIPTS_FILE, {})
-        if WHISPER_SRT_DIR.exists():
-            shutil.rmtree(WHISPER_SRT_DIR, ignore_errors=True)
-        return {"ok": True, "message": "已清除所有语音转录数据"}
+    def clear_transcribe_transcripts(self) -> Dict[str, Any]:
+        """清除所有转写数据（SRT 文件 + 索引）。"""
+        write_json(TRANSCRIBE_TRANSCRIPTS_FILE, {})
+        if TRANSCRIBE_SRT_DIR.exists():
+            shutil.rmtree(TRANSCRIBE_SRT_DIR, ignore_errors=True)
+        return {"ok": True, "message": "已清除所有语音转写数据"}
 
-    def get_whisper_transcribed_ids(self) -> List[str]:
-        """返回已有转录的视频 ID 列表（轻量，供前端角标显示）。"""
-        store = read_json(WHISPER_TRANSCRIPTS_FILE, {})
+    def get_transcribe_transcribed_ids(self) -> List[str]:
+        """返回已有转写的视频 ID 列表（轻量，供前端角标显示）。"""
+        store = read_json(TRANSCRIBE_TRANSCRIPTS_FILE, {})
         return list(store.keys())
 
-    def _save_whisper_srt(self, results: Dict[str, Any]) -> None:
-        """保存 SRT 文件 + 轻量索引 JSON（索引只存语言）。"""
-        WHISPER_SRT_DIR.mkdir(parents=True, exist_ok=True)
+    def _save_transcribe_srt(self, results: Dict[str, Any]) -> None:
+        """保存 SRT 文件 + 轻量索引 JSON（索引存语言与生成模型）；静音/空字幕不落盘不索引。"""
+        TRANSCRIBE_SRT_DIR.mkdir(parents=True, exist_ok=True)
         langs = {}
         for vid, data in results.items():
-            if data.get("error"):
+            if data.get("error") or not (data.get("srt") or "").strip():
                 continue
             try:
-                (WHISPER_SRT_DIR / f"{vid}.srt").write_text(data.get("srt", ""), encoding="utf-8")
+                (TRANSCRIBE_SRT_DIR / f"{vid}.srt").write_text(data.get("srt", ""), encoding="utf-8")
             except OSError:
                 continue
-            langs[vid] = {"language": data.get("language", "")}
+            langs[vid] = {"language": data.get("language", ""),
+                          "model": data.get("model", "")}
 
         def _mutate(current):
-            if not isinstance(current, dict):
-                current = {}
             current.update(langs)
             return current
 
-        update_json(WHISPER_TRANSCRIPTS_FILE, _mutate, default_factory=dict)
+        update_json(TRANSCRIBE_TRANSCRIPTS_FILE, _mutate, default_factory=dict)
+
+    def _srt_export_block_reason(self) -> Optional[str]:
+        """当前右键转写模型无逐句时间戳时给出导出拦截原因。"""
+        from ..transcribe_cpp import get_current_model, TRANSCRIBE_MODELS
+        meta = TRANSCRIBE_MODELS.get(get_current_model()) or {}
+        if not meta.get("timestamps", True):
+            return (f"{meta.get('title', '当前模型')} 无逐句时间戳，无法导出字幕；"
+                    "请更换右键转写模型后重试（更换后导出会自动重新转写）")
+        return None
+
+    def _stale_srt_keys(self, items: List) -> set:
+        """原转写由无时间戳模型生成的视频 key 集合。"""
+        from ..transcribe_cpp import TRANSCRIBE_MODELS
+        no_ts = {k for k, m in TRANSCRIBE_MODELS.items() if not m.get("timestamps", True)}
+        store = read_json(TRANSCRIBE_TRANSCRIPTS_FILE, {})
+        return {str(vid) for vid, _ in items
+                if store.get(str(vid), {}).get("model") in no_ts}
+
+    def _retranscribe_stale(self, stale: List) -> None:
+        """重新转写 SenseVoice 生成的旧转写（stale: [[vid, vpath], ...]）。需持有 _gpu_task_lock。"""
+        _push_log(f"检测到 {len(stale)} 个视频的原转写由 SenseVoice 生成（无时间戳），自动重新转写…")
+        self._transcribe_videos([s[0] for s in stale], [s[1] for s in stale])
 
     def export_srt(self, items: List) -> Dict[str, Any]:
         """导出 SRT 字幕到视频同目录（items: [[video_id, video_path], ...]）。"""
+        block = self._srt_export_block_reason()
+        if block:
+            return {"ok": False, "exported": 0, "errors": [block], "need_model_change": True}
+
+        # SenseVoice 生成的旧转写先自动重转写
+        stale_keys = self._stale_srt_keys(items)
+        if stale_keys:
+            if not _gpu_task_lock.acquire(blocking=False):
+                return {"ok": False, "exported": 0,
+                        "errors": ["已有 GPU 任务在运行，请等待完成后再试"]}
+            _gpu_stop_event.clear()
+            try:
+                self._retranscribe_stale([[vid, vpath] for vid, vpath in items
+                                          if str(vid) in stale_keys])
+            finally:
+                _gpu_task_lock.release()
+            stale_keys = self._stale_srt_keys(items)
+
         exported = 0
         errors = []
-        for item in items:
-            vid, vpath = item[0], item[1]
-            src = WHISPER_SRT_DIR / f"{vid}.srt"
+        for vid, vpath in items:
+            name = Path(vpath).name
+            if str(vid) in stale_keys:
+                errors.append(f"{name}: 重新转写失败，已跳过")
+                continue
+            src = TRANSCRIBE_SRT_DIR / f"{vid}.srt"
             if not src.exists():
-                errors.append(f"{Path(vpath).name}: 无转录数据")
+                errors.append(f"{name}: 无转写数据")
                 continue
             dest = Path(vpath).with_suffix('.srt')
             try:
                 shutil.copy2(src, dest)
                 exported += 1
             except Exception as e:
-                errors.append(f"{Path(vpath).name}: {e}")
+                errors.append(f"{name}: {e}")
         return {"ok": exported > 0, "exported": exported, "errors": errors}
 
     def export_srt_translated(self, items: List) -> Dict[str, Any]:
         """导出 SRT 字幕并翻译为中文（.zh.srt，items: [[video_id, video_path], ...]）。"""
         from ..srt_translate import translate_srt_file, TranslationCancelled
 
+        block = self._srt_export_block_reason()
+        if block:
+            return {"ok": False, "exported": 0, "errors": [block], "need_model_change": True}
+
         if not _gpu_task_lock.acquire(blocking=False):
             return {"ok": False, "exported": 0, "errors": ["已有 GPU 任务在运行，请等待完成后再试"]}
         _gpu_stop_event.clear()
-        if _gpu_stop_event.is_set():
-            _gpu_task_lock.release()
-            return {"ok": False, "exported": 0, "errors": ["已停止"]}
 
         try:
             cfg = load_config()
@@ -824,7 +938,7 @@ class ExperimentalMixin:
 
             # 本地推理集成：翻译改走本地 llama-server
             from ..llama_integration import ai_override
-            ov = ai_override(cfg)
+            ov = ai_override()
             if ov:
                 ai_cfg = {**ai_cfg, **ov}
 
@@ -835,15 +949,29 @@ class ExperimentalMixin:
             if not base_url:
                 return {"ok": False, "exported": 0, "errors": ["未配置 AI 服务地址（请先在 AI 配置页填写）"]}
 
+            # SenseVoice 生成的旧转写先自动重转写
+            stale_keys = self._stale_srt_keys(items)
+            if stale_keys:
+                self._retranscribe_stale([[vid, vpath] for vid, vpath in items
+                                          if str(vid) in stale_keys])
+                stale_keys = self._stale_srt_keys(items)
+                # 重转写停掉了 llama（让出显存），翻译前恢复
+                if ov:
+                    self.ensure_llama_running()
+
             tasks = []  # [(idx, vid, vpath, src, dest)]
             errors = []
             for idx, item in enumerate(items):
                 vid, vpath = item[0], item[1]
-                src = WHISPER_SRT_DIR / f"{vid}.srt"
+                src = TRANSCRIBE_SRT_DIR / f"{vid}.srt"
                 name = Path(vpath).name
+                if str(vid) in stale_keys:
+                    errors.append(f"{name}: 重新转写失败，已跳过")
+                    _push_log(f"  [{idx+1}/{len(items)}] {name} — 重新转写失败，已跳过", "err")
+                    continue
                 if not src.exists():
-                    errors.append(f"{name}: 无转录数据")
-                    _push_log(f"  [{idx+1}/{len(items)}] {name} — 无转录数据", "err")
+                    errors.append(f"{name}: 无转写数据")
+                    _push_log(f"  [{idx+1}/{len(items)}] {name} — 无转写数据", "err")
                     continue
                 dest = Path(vpath).with_suffix('.zh.srt')
                 tasks.append((idx, vid, vpath, str(src), str(dest)))
@@ -890,9 +1018,12 @@ class ExperimentalMixin:
         st = get_status()
         ensure_model_configs(st.get("models") or [])
         llama_cfg = load_llama_config()
+        target = str(llama_cfg.get("last_model") or llama_cfg.get("model") or "")
+        mcfg = load_llama_model_configs().get(target, {}) or {}
         st["config"] = {
             **DEFAULTS,
             **llama_cfg,
+            **({"parallel": mcfg["parallel"]} if mcfg.get("parallel") is not None else {}),
             "integrate": bool(llama_cfg.get("integrate", False)),
         }
         st["model_configs"] = load_llama_model_configs()
@@ -908,37 +1039,35 @@ class ExperimentalMixin:
         except Exception as e:
             return {"ok": False, "error": f"获取 llama.cpp 发布信息失败: {e}"}
 
-    def install_llama(self, build_sel: str = "", proxy: str = "") -> Dict[str, Any]:
-        """安装 llama.cpp。build_sel: manual（仅建目录）/ cuda-<ver>（自动下载）。"""
+    def install_llama(self, build_sel: str = "", proxy: str = "",
+                      channel: str = "stable") -> Dict[str, Any]:
+        """安装 llama.cpp。build_sel: manual（仅建目录）/ cuda-<ver>（自动下载）；
+        channel ∈ stable/pre（稳定版/预发布版）。"""
         from ..llama_cpp import install as _install
 
         if not build_sel:
             return {"ok": False, "error": "未指定构建"}
-        if not _install_lock.acquire(blocking=False):
-            return {"ok": False, "error": "已有模块正在安装，请等待完成后再试"}
-        _install_stop_event.clear()
-        try:
-            return _install(build_sel, log_fn=_push_log, proxy=proxy,
-                            stop_event=_install_stop_event)
-        except Exception as e:
-            return {"ok": False, "error": f"安装过程异常: {e}"}
-        finally:
-            _install_stop_event.clear()
-            _install_lock.release()
+        with _install_slot() as ok:
+            if not ok:
+                return {"ok": False, "error": "已有模块正在安装，请等待完成后再试"}
+            try:
+                return _install(build_sel, log_fn=_push_log, proxy=proxy,
+                                stop_event=_install_stop_event, channel=channel)
+            except Exception as e:
+                return {"ok": False, "error": f"安装过程异常: {e}"}
+        
 
     def remove_llama(self) -> Dict[str, Any]:
         """卸载 llama.cpp（先停止服务再删目录）。"""
         from ..llama_cpp import remove as _remove
 
-        if not _install_lock.acquire(blocking=False):
-            return {"ok": False, "error": "已有模块正在安装，请等待完成后再卸载"}
-        try:
+        with _install_slot(clear_stop=False) as ok:
+            if not ok:
+                return {"ok": False, "error": "已有模块正在安装，请等待完成后再卸载"}
             r = _remove(log_fn=_push_log)
             if r.get("ok"):
                 shutil.rmtree(LLAMA_CONFIG_FILE.parent, ignore_errors=True)
             return r
-        finally:
-            _install_lock.release()
 
     def scan_llama_models(self) -> Dict[str, Any]:
         """扫描模型文件夹下的 .gguf 模型；新模型同时初始化 per-model 配置。"""
@@ -982,10 +1111,9 @@ class ExperimentalMixin:
         """程序启动时按开关自动启动上次使用的模型。"""
         from ..llama_cpp import launch as _launch, get_status
 
-        cfg = load_config().get("experimental", {})
-        if not cfg.get("llama_enabled", False):
-            return {"ok": False, "skipped": "module_disabled"}
         llama_cfg = load_llama_config() or {}
+        if not llama_cfg.get("enabled", False):
+            return {"ok": False, "skipped": "module_disabled"}
         if not llama_cfg.get("auto_run", False):
             return {"ok": False, "skipped": "auto_run_off"}
         st = get_status()
@@ -1009,8 +1137,7 @@ class ExperimentalMixin:
         """「开始自动重命名」前置保障（本地推理集成模式）：服务未运行时自动拉起。"""
         from ..llama_cpp import launch as _launch, get_status
 
-        cfg = load_config().get("experimental", {})
-        if not cfg.get("llama_enabled", False):
+        if not load_llama_config().get("enabled", False):
             return {"ok": False, "error": "llama.cpp 总开关已关闭，无法自动启动服务"}
 
         st = get_status()
@@ -1026,11 +1153,53 @@ class ExperimentalMixin:
         r = _launch(target, self._llama_autostart_params(target), log_fn=_push_log,
                     server_log_fn=_push_llama_log)
         if r.get("ok"):
-            _push_log("本地推理服务已自动启动。")
             _record_last_model(r.get("model") or target or "")
         else:
             _push_log(f"本地推理服务自动启动失败：{r.get('error', '未知错误')}")
         return r
+
+    def llama_launch_plan(self) -> Optional[Dict[str, Any]]:
+        """预解析集成启动目标/参数/覆盖值；配置构建与实际启动共用同一份。"""
+        from ..llama_integration import DEFAULT_API_KEY, DEFAULT_MODEL
+        from ..llama_cpp import _local_host, get_status
+        if not load_llama_config().get("enabled", False):
+            return None
+        st = get_status()
+        if not st.get("ready"):
+            return None
+        target = self._llama_autostart_target()
+        params = self._llama_autostart_params(target)
+        if st.get("running") and st.get("port"):
+            # 已运行时以实际端口为准
+            params["port"] = st["port"]
+        try:
+            port = int(params.get("port") or 8080)
+        except (TypeError, ValueError):
+            port = 8080
+        try:
+            parallel = max(1, int(params.get("parallel") or 1))
+        except (TypeError, ValueError):
+            parallel = 1
+        host = _local_host(str(params.get("host") or "127.0.0.1"))
+        return {"target": target, "params": params,
+                "already_running": bool(st.get("running")),
+                "override": {"model": DEFAULT_MODEL, "api_key": DEFAULT_API_KEY,
+                             "base_url": f"http://{host}:{port}/v1",
+                             "ai_workers": parallel}}
+
+    def llama_start_and_wait(self, plan: Dict[str, Any],
+                             stop_event: threading.Event) -> bool:
+        """按预解析计划启动 llama-server（若需要）并阻塞至就绪；失败/停止返回 False。"""
+        from ..llama_cpp import launch as _launch
+        if not plan.get("already_running"):
+            target = plan.get("target") or ""
+            r = _launch(target, plan.get("params") or {}, log_fn=_push_log,
+                        server_log_fn=_push_llama_log)
+            if r.get("ok"):
+                _record_last_model(r.get("model") or target or "")
+            else:
+                _push_log(f"本地推理服务自动启动失败：{r.get('error', '未知错误')}")
+        return _llama_settle(stop_event)
 
     def stop_llama(self) -> Dict[str, Any]:
         """停止运行中的 llama-server。"""

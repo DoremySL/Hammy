@@ -1,6 +1,7 @@
-"""nfo_import.py — 添加源时扫描带 hammy 标记的 NFO，重建 history 与 NFO 缓存。"""
+"""添加源时扫描带 hammy 标记的 NFO，重建 history 与 NFO 缓存。"""
 from __future__ import annotations
 
+import codecs
 import os
 import re
 import shutil
@@ -12,16 +13,14 @@ from xml.etree import ElementTree as ET
 from .workspace_paths import NFO_DIR, stable_id
 from .workspace_store import append_history_entry, load_history
 from batch_rename.collector import is_video_file
-from batch_rename.utils import to_long_path
+from batch_rename.utils import norm_path, to_long_path
 
 MARKER_TAG = "hammy"
 MARKER_VERSION = "1"
 _SKIP_DIRS = frozenset({"_failed", "_duplicates"})
 _THUMB_TIME_RE = re.compile(r"\d{1,3}:\d{2}:\d{2}")
-
-
-def _norm(p: str) -> str:
-    return os.path.normcase(os.path.normpath(p))
+_XML_ENC_RE = re.compile(rb'(?:^|\s)encoding\s*=\s*(["\'])([A-Za-z0-9._-]+)\1')
+_XML_DECL_ENC_RE = re.compile(rb'(<\?xml[^>]*?encoding\s*=\s*)(["\'])([A-Za-z0-9._-]+)\2')
 
 
 def _collect_nfo_files(path: str) -> List[str]:
@@ -62,6 +61,33 @@ def _stem_video_map(directory: str) -> Dict[str, List[str]]:
     return mapping
 
 
+def _decode_nfo_bytes(data: bytes) -> Optional[bytes]:
+    """按 XML 声明编码解码并以 UTF-8 重编码（声明同步改写）；无法解码返回 None。
+
+    pyexpat 仅支持 UTF-8/UTF-16 与单字节声明，GBK 等多字节声明抛 ValueError。
+    """
+    data = data[3:] if data.startswith(b"\xef\xbb\xbf") else data
+    if not data.startswith(b"<?xml"):
+        return data
+    end = data.find(b"?>")
+    if end < 0:
+        return data
+    m = _XML_ENC_RE.search(data[:end])
+    if not m:
+        return data
+    enc = m.group(2).decode("ascii", "replace").lower()
+    if enc in ("utf-8", "utf8"):
+        return data
+    if enc in ("us-ascii", "ascii"):
+        return data if all(b < 0x80 for b in data) else None
+    try:
+        codecs.lookup(enc)
+        text = data.decode(enc)
+    except (LookupError, UnicodeDecodeError):
+        return None
+    return _XML_DECL_ENC_RE.sub(rb"\1\2utf-8\2", text.encode("utf-8"), count=1)
+
+
 def _parse_marker(nfo_path: str) -> Optional[Any]:
     """解析 hammy 标记块，返回 (标记字段, NFO root)；无标记/解析失败/版本不符返回 None。"""
     try:
@@ -70,6 +96,9 @@ def _parse_marker(nfo_path: str) -> Optional[Any]:
     except OSError:
         return None
     if b"hammy" not in data:
+        return None
+    data = _decode_nfo_bytes(data)
+    if data is None:
         return None
     try:
         root = ET.fromstring(data)
@@ -144,7 +173,7 @@ def import_from_sources(paths: List[str]) -> Dict[str, int]:
         if e.get("id"):
             known_ids.add(e["id"])
         if e.get("new_path"):
-            known_new_paths.add(_norm(e["new_path"]))
+            known_new_paths.add(norm_path(e["new_path"]))
 
     stem_maps: Dict[str, Dict[str, List[str]]] = {}
     for path in paths:
@@ -163,12 +192,12 @@ def import_from_sources(paths: List[str]) -> Dict[str, int]:
                 continue
             video_path = candidates[0]
             vid = stable_id(video_path)
-            if vid in known_ids or _norm(video_path) in known_new_paths:
+            if vid in known_ids or norm_path(video_path) in known_new_paths:
                 counts["skipped_dup"] += 1
                 continue
             append_history_entry(_build_entry(video_path, marker, root))
             _cache_nfo(nfo_path, vid)
             known_ids.add(vid)
-            known_new_paths.add(_norm(video_path))
+            known_new_paths.add(norm_path(video_path))
             counts["imported"] += 1
     return counts

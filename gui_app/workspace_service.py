@@ -1,4 +1,4 @@
-"""workspace_service.py — 业务逻辑：缓存路径解析、还原、对账、清理、统计。"""
+"""业务逻辑：缓存路径解析、还原、对账、清理与统计。"""
 from __future__ import annotations
 
 import json
@@ -7,7 +7,8 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from . import discovery
-from .workspace_paths import NFO_DIR, PROBE_CACHE_FILE, SIMILAR_CACHE_FILE, THUMB_DIR
+from .workspace_paths import (NFO_DIR, PROBE_CACHE_FILE, PROBE_KF_CACHE_FILE,
+                              SIMILAR_CACHE_FILE, THUMB_DIR)
 from .workspace_store import (
     _lock,
     load_history,
@@ -17,7 +18,8 @@ from .workspace_store import (
     get_history_by_id,
     update_adhoc_path,
 )
-from batch_rename.utils import path_exists, to_long_path
+from batch_rename.utils import norm_path, path_exists, to_long_path
+from batch_rename.video import clear_probe_cache as clear_kf_probe_cache
 
 
 # ── 缓存路径解析 ──
@@ -47,7 +49,7 @@ def restore_video(vid: str) -> Dict[str, Any]:
             return {"ok": False, "message": f"该视频状态为 {status}，无法还原"}
 
         if not original_path or not new_path or original_path == new_path:
-            # 文件名未变化，无需重命名，但删除 history 使其回到待处理
+            # 文件名未变只删 history，使其回到待处理
             remove_history_by_id(vid)
             return {"ok": True, "message": "文件名未变化，已从已处理中移除"}
 
@@ -127,14 +129,13 @@ def restore_videos(vids: List[str]) -> Dict[str, Any]:
 
 
 def remove_history_for_path(path: str) -> bool:
-    """按现路径（new_path）删除匹配的 history 条目（供去重移动已处理视频后调用），
-    同时清理其缩略图与缓存 NFO。未匹配返回 False。"""
-    target = os.path.normcase(os.path.normpath(path))
+    """按现路径（new_path）删 history 条目并清理缩略图与缓存 NFO；未匹配返回 False。"""
+    target = norm_path(path)
     vid = ""
     with _lock:
         for e in load_history().get("entries", []):
             p = e.get("new_path")
-            if p and os.path.normcase(os.path.normpath(p)) == target:
+            if p and norm_path(p) == target:
                 vid = e.get("id") or ""
                 break
         if vid:
@@ -244,6 +245,7 @@ def clear_workspace_cache(clear_history: bool = True,
             cleared["manifest"] = True
         if clear_probe:
             discovery.clear_probe_cache()
+            clear_kf_probe_cache()
             cleared["probe"] = True
         if clear_similar:
             try:
@@ -339,6 +341,12 @@ def _json_stats(p: Path) -> Dict[str, int]:
     return {"count": cached, "size": size}
 
 
+def _sum_stats(a: Dict[str, int], b: Dict[str, int]) -> Dict[str, int]:
+    """合并两个缓存统计；count=-1（过大未解析）保持 -1。"""
+    count = -1 if a["count"] < 0 or b["count"] < 0 else a["count"] + b["count"]
+    return {"count": count, "size": a["size"] + b["size"]}
+
+
 def workspace_stats() -> Dict[str, Any]:
     """缓存清理页统计：已处理/失效记录 + 四类缓存的条数与体积。"""
     rec = reconcile_history()
@@ -348,6 +356,7 @@ def workspace_stats() -> Dict[str, Any]:
         "missing_count": rec["missing"],
         "thumb": _dir_stats(THUMB_DIR),
         "nfo": _dir_stats(NFO_DIR),
-        "probe": _json_stats(PROBE_CACHE_FILE),
+        "probe": _sum_stats(_json_stats(PROBE_CACHE_FILE),
+                            _json_stats(PROBE_KF_CACHE_FILE)),
         "similar": _json_stats(SIMILAR_CACHE_FILE),
     }
