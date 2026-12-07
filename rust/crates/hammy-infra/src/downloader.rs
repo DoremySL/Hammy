@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use hammy_engine::similarity::{AtomicCancel, CancelFlag};
 use hammy_engine::utils as eng_utils;
@@ -430,6 +430,14 @@ fn default_disk_free() -> DiskFreeFn {
 
 // ═══ 事件 / 结果结构（B 层契约：字段序 = Python dict 构造序） ════
 
+/// 批次进度（Python 对位 `_batch_ev` 附加的 batch_* 三字段）。
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct BatchInfo {
+    pub batch_done: u64,
+    pub batch_total: u64,
+    pub batch_pct: f64,
+}
+
 /// 进度事件（serde tag `"type"` 首位；字段序 = Python dict 构造序；
 /// total/pct 未知为 null，并发聚合口径 idx/count 键缺席）。
 #[derive(Debug, Clone, Serialize)]
@@ -445,6 +453,10 @@ pub enum ProgressEvent {
         idx: Option<usize>,
         #[serde(skip_serializing_if = "Option::is_none")]
         count: Option<usize>,
+        #[serde(flatten, skip_serializing_if = "Option::is_none")]
+        batch: Option<BatchInfo>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        speed: Option<f64>,
     },
     #[serde(rename = "file_done")]
     FileDone {
@@ -454,6 +466,8 @@ pub enum ProgressEvent {
         idx: Option<usize>,
         #[serde(skip_serializing_if = "Option::is_none")]
         count: Option<usize>,
+        #[serde(flatten, skip_serializing_if = "Option::is_none")]
+        batch: Option<BatchInfo>,
     },
     #[serde(rename = "file_skip")]
     FileSkip {
@@ -463,12 +477,16 @@ pub enum ProgressEvent {
         idx: Option<usize>,
         #[serde(skip_serializing_if = "Option::is_none")]
         count: Option<usize>,
+        #[serde(flatten, skip_serializing_if = "Option::is_none")]
+        batch: Option<BatchInfo>,
     },
     #[serde(rename = "file_start")]
     FileStart {
         file: String,
         idx: usize,
         count: usize,
+        #[serde(flatten, skip_serializing_if = "Option::is_none")]
+        batch: Option<BatchInfo>,
     },
 }
 
@@ -486,7 +504,12 @@ impl ProgressEvent {
     pub fn wrapped(self, file: &str, idx: usize, count: usize) -> ProgressEvent {
         match self {
             ProgressEvent::Progress {
-                done, total, pct, ..
+                done,
+                total,
+                pct,
+                batch,
+                speed,
+                ..
             } => ProgressEvent::Progress {
                 file: file.to_string(),
                 done,
@@ -494,23 +517,87 @@ impl ProgressEvent {
                 pct,
                 idx: Some(idx),
                 count: Some(count),
+                batch,
+                speed,
             },
-            ProgressEvent::FileDone { size, .. } => ProgressEvent::FileDone {
+            ProgressEvent::FileDone { size, batch, .. } => ProgressEvent::FileDone {
                 file: file.to_string(),
                 size,
                 idx: Some(idx),
                 count: Some(count),
+                batch,
             },
-            ProgressEvent::FileSkip { size, .. } => ProgressEvent::FileSkip {
+            ProgressEvent::FileSkip { size, batch, .. } => ProgressEvent::FileSkip {
                 file: file.to_string(),
                 size,
                 idx: Some(idx),
                 count: Some(count),
+                batch,
             },
-            ProgressEvent::FileStart { .. } => ProgressEvent::FileStart {
+            ProgressEvent::FileStart { batch, .. } => ProgressEvent::FileStart {
                 file: file.to_string(),
                 idx,
                 count,
+                batch,
+            },
+        }
+    }
+
+    /// Python 对位 `_batch_ev`：附带批次进度与速度（仅 progress 带 speed）。
+    pub fn with_batch(self, done: u64, total: u64, speed: Option<f64>) -> ProgressEvent {
+        let batch = Some(BatchInfo {
+            batch_done: done,
+            batch_total: total,
+            batch_pct: if total > 0 {
+                done as f64 / total as f64
+            } else {
+                0.0
+            },
+        });
+        match self {
+            ProgressEvent::Progress {
+                file,
+                done: d,
+                total: t,
+                pct,
+                idx,
+                count,
+                ..
+            } => ProgressEvent::Progress {
+                file,
+                done: d,
+                total: t,
+                pct,
+                idx,
+                count,
+                batch,
+                speed,
+            },
+            ProgressEvent::FileDone {
+                file, size, idx, count, ..
+            } => ProgressEvent::FileDone {
+                file,
+                size,
+                idx,
+                count,
+                batch,
+            },
+            ProgressEvent::FileSkip {
+                file, size, idx, count, ..
+            } => ProgressEvent::FileSkip {
+                file,
+                size,
+                idx,
+                count,
+                batch,
+            },
+            ProgressEvent::FileStart {
+                file, idx, count, ..
+            } => ProgressEvent::FileStart {
+                file,
+                idx,
+                count,
+                batch,
             },
         }
     }
@@ -1611,6 +1698,8 @@ impl Downloader {
                                 pct: Some(pct),
                                 idx: None,
                                 count: None,
+                                batch: None,
+                                speed: None,
                             });
                         }
                     } else if downloaded.saturating_sub(last_report) >= 2 * 1024 * 1024 {
@@ -1622,6 +1711,8 @@ impl Downloader {
                             pct: None,
                             idx: None,
                             count: None,
+                            batch: None,
+                            speed: None,
                         });
                     }
                 }
@@ -1648,6 +1739,7 @@ impl Downloader {
                 size: final_size,
                 idx: None,
                 count: None,
+                batch: None,
             });
         }
         log(&format!(
@@ -1688,6 +1780,7 @@ impl Downloader {
                     size: exist_size,
                     idx: None,
                     count: None,
+                    batch: None,
                 });
             }
             return Ok(());
@@ -1890,6 +1983,7 @@ impl Downloader {
                                     size: expected_size,
                                     idx: None,
                                     count: None,
+                                    batch: None,
                                 });
                             }
                             log(&format!(
@@ -2124,6 +2218,8 @@ impl Downloader {
                                 pct: Some(done as f64 / expected_size as f64),
                                 idx: None,
                                 count: None,
+                                batch: None,
+                                speed: None,
                             });
                         }
                     }
@@ -2209,6 +2305,8 @@ impl Downloader {
 
         if !concurrent {
             let count = entries.len();
+            let batch_total: u64 = entries.iter().map(|e| e.size).sum();
+            let mut batch_done: u64 = 0;
             for (i, ent) in entries.iter().enumerate() {
                 let idx = i + 1; // Python enumerate(entries, 1)
                 if cancelled_now(cancel) {
@@ -2220,10 +2318,39 @@ impl Downloader {
                 let file_cb: ProgressFn = {
                     let display = ent.display.clone();
                     let outer = progress_cb.map(|p| Arc::clone(p));
+                    let exp = ent.size;
+                    let base = batch_done;
+                    let speed_state = Arc::new(Mutex::new((None::<Instant>, 0u64)));
                     Arc::new(move |ev: &ProgressEvent| {
-                        if let Some(cb) = &outer {
-                            cb(&ev.clone().wrapped(&display, idx, count));
-                        }
+                        let Some(cb) = &outer else { return };
+                        let done = base
+                            + match ev {
+                                ProgressEvent::Progress { done, .. } => *done,
+                                ProgressEvent::FileDone { size, .. }
+                                | ProgressEvent::FileSkip { size, .. } => {
+                                    if *size > 0 { *size } else { exp }
+                                }
+                                ProgressEvent::FileStart { .. } => 0,
+                            };
+                        let speed = match ev {
+                            ProgressEvent::Progress { done, .. } => {
+                                let mut st =
+                                    speed_state.lock().unwrap_or_else(|e| e.into_inner());
+                                let now = Instant::now();
+                                let v = st.0.map(|t0| {
+                                    (*done as f64 - st.1 as f64)
+                                        / now.duration_since(t0).as_secs_f64()
+                                });
+                                st.0 = Some(now);
+                                st.1 = *done;
+                                v
+                            }
+                            _ => None,
+                        };
+                        cb(&ev
+                            .clone()
+                            .wrapped(&display, idx, count)
+                            .with_batch(done, batch_total, speed));
                     })
                 };
                 if let Some(cb) = progress_cb {
@@ -2231,7 +2358,9 @@ impl Downloader {
                         file: ent.display.clone(),
                         idx,
                         count,
-                    });
+                        batch: None,
+                    }
+                    .with_batch(batch_done, batch_total, None));
                 }
                 partial_files.push(ent.dest.clone());
                 let result = if ent.size >= lim.min_size && !eng_utils::path_exists(&ent.dest) {
@@ -2275,6 +2404,7 @@ impl Downloader {
                 match result {
                     Ok(()) => {
                         ok += 1;
+                        batch_done += ent.size;
                         partial_files.retain(|p| p != &ent.dest);
                     }
                     Err(DownloadError::Cancelled) => {
@@ -2353,6 +2483,8 @@ impl Downloader {
                                                     pct: Some(pct),
                                                     idx: None,
                                                     count: None,
+                                                    batch: None,
+                                                    speed: None,
                                                 });
                                             }
                                         }
@@ -3007,10 +3139,16 @@ mod tests {
             pct: Some(0.5),
             idx: Some(1),
             count: Some(2),
+            batch: Some(BatchInfo {
+                batch_done: 150,
+                batch_total: 300,
+                batch_pct: 0.5,
+            }),
+            speed: Some(1024.0),
         };
         assert_eq!(
             serde_json::to_string(&ev).unwrap(),
-            r#"{"type":"progress","file":"m.gguf","done":50,"total":100,"pct":0.5,"idx":1,"count":2}"#
+            r#"{"type":"progress","file":"m.gguf","done":50,"total":100,"pct":0.5,"idx":1,"count":2,"batch_done":150,"batch_total":300,"batch_pct":0.5,"speed":1024.0}"#
         );
         let ev = ProgressEvent::Progress {
             file: "m.gguf".into(),
@@ -3019,6 +3157,8 @@ mod tests {
             pct: None,
             idx: None,
             count: None,
+            batch: None,
+            speed: None,
         };
         assert_eq!(
             serde_json::to_string(&ev).unwrap(),
@@ -3028,26 +3168,37 @@ mod tests {
             file: "m.gguf".into(),
             idx: 1,
             count: 2,
+            batch: Some(BatchInfo {
+                batch_done: 0,
+                batch_total: 300,
+                batch_pct: 0.0,
+            }),
         };
         assert_eq!(
             serde_json::to_string(&ev).unwrap(),
-            r#"{"type":"file_start","file":"m.gguf","idx":1,"count":2}"#
+            r#"{"type":"file_start","file":"m.gguf","idx":1,"count":2,"batch_done":0,"batch_total":300,"batch_pct":0.0}"#
         );
         let ev = ProgressEvent::FileDone {
             file: "m.gguf".into(),
             size: 100,
             idx: Some(1),
             count: Some(2),
+            batch: Some(BatchInfo {
+                batch_done: 150,
+                batch_total: 300,
+                batch_pct: 0.5,
+            }),
         };
         assert_eq!(
             serde_json::to_string(&ev).unwrap(),
-            r#"{"type":"file_done","file":"m.gguf","size":100,"idx":1,"count":2}"#
+            r#"{"type":"file_done","file":"m.gguf","size":100,"idx":1,"count":2,"batch_done":150,"batch_total":300,"batch_pct":0.5}"#
         );
         let ev = ProgressEvent::FileSkip {
             file: "m.gguf".into(),
             size: 100,
             idx: None,
             count: None,
+            batch: None,
         };
         assert_eq!(
             serde_json::to_string(&ev).unwrap(),

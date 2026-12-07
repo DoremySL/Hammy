@@ -229,7 +229,7 @@ function _bindManageButtons(uvStatus, llamaStatus, pStatus, wStatus, rvStatus) {
   const pInstallBtn = $('#btn-tagger-install');
   if (pInstallBtn && !pStatus.ready) pInstallBtn.addEventListener('click', async () => {
     const sel = await showTaggerInstallDialog();
-    if (sel) startTaggerInstall(sel.site || 'nju');
+    if (sel) startTaggerInstall(sel.site || 'aliyun');
   });
 
   const pRemoveBtn = $('#btn-tagger-remove');
@@ -261,7 +261,7 @@ function _bindManageButtons(uvStatus, llamaStatus, pStatus, wStatus, rvStatus) {
     });
     if (sel) {
       const model = sel.sel['inject-model'] || 'sensevoice';
-      startTranscribeInstall(sel.pypi || 'nju', model);
+      startTranscribeInstall(sel.pypi || 'aliyun', model);
     }
   });
 
@@ -287,7 +287,7 @@ function _bindManageButtons(uvStatus, llamaStatus, pStatus, wStatus, rvStatus) {
       payload: mirrors,
       devices: mirrors.devices || [], bannerSub: '',
     });
-    if (sel) startRagVecInstall(sel.device || 'gpu', sel.pypi || 'nju');
+    if (sel) startRagVecInstall(sel.device || 'gpu', sel.pypi || 'aliyun');
   });
 
   const rvRemoveBtn = $('#btn-ragvec-remove');
@@ -434,7 +434,7 @@ async function showMirrorSelectDialog(opts) {
         sel[ms.name] = el ? el.value : null;
       });
       resolve({ device: device ? device.value : null,
-                pypi: pypi ? pypi.value : 'nju',
+                pypi: pypi ? pypi.value : 'aliyun',
                 sel });
       dlg.close();
     });
@@ -452,7 +452,7 @@ async function showTaggerInstallDialog() {
   const gpu = mirrors.gpu || null;
   const issue = mirrors.gpu_issue || '';
   const sites = Array.isArray(mirrors.sites) ? mirrors.sites : [];
-  const defaultSite = mirrors.default_site || 'nju';
+  const defaultSite = mirrors.default_site || 'aliyun';
 
   const gpuBanner = issue
     ? `<div class="mirror-gpu-banner">
@@ -478,7 +478,7 @@ async function showTaggerInstallDialog() {
     $('#mirrorCancel').addEventListener('click', () => { resolve(null); dlg.close(); });
     $('#mirrorOk').addEventListener('click', () => {
       const site = dlg.box.querySelector('input[name="tagger-site"]:checked');
-      resolve({ site: site ? site.value : 'nju' });
+      resolve({ site: site ? site.value : 'aliyun' });
       dlg.close();
     });
   });
@@ -892,7 +892,7 @@ function _bindTranscribeEvents() {
 
 async function startTranscribeInstall(pypiMirror, model) {
   await runInstallTask(
-    () => apiCall('install_transcribe', pypiMirror || 'nju', model || 'whisper-turbo'),
+    () => apiCall('install_transcribe', pypiMirror || 'aliyun', model || 'whisper-turbo'),
     async () => {
       await apiCall('set_transcribe_enabled', true);
       state.transcribeEnabled = true;
@@ -940,14 +940,15 @@ function _makeModelDownloader(cfg) {
   function renderProgress(box) {
     const s = dl.last || {};
     const file = s.file ? String(s.file).split('/').pop() : '';
-    const pct = Math.round((s.pct || 0) * 100);
+    const pct = Math.round((s.batch_pct || 0) * 100);
+    const speed = s.speed ? ` · ${_hfFmtSize(s.speed)}/s` : '';
     box.innerHTML = `
       <div class="confirm-title">正在下载 ${esc(dl.title)}</div>
       <div class="hf-prog-file" id="dlProgFile">${file || '准备中…'}</div>
       <div class="hf-prog-bar"><div class="hf-prog-fill" id="dlProgFill" style="width:${pct}%"></div></div>
-      <div class="hf-prog-num" id="dlProgNum">${s.total
-        ? `${_hfFmtSize(s.done)} / ${_hfFmtSize(s.total)}（${pct}%）`
-        : (file ? _hfFmtSize(s.done || 0) : '正在连接下载服务器…')}</div>
+      <div class="hf-prog-num" id="dlProgNum">${s.batch_total
+        ? `${_hfFmtSize(s.batch_done)} / ${_hfFmtSize(s.batch_total)}（${pct}%）${speed}`
+        : '正在连接下载服务器…'}</div>
       <div class="confirm-foot">
         <button class="btn" id="dlBackground">后台下载</button>
         <button class="btn danger" id="dlCancel">取消下载</button>
@@ -963,11 +964,11 @@ function _makeModelDownloader(cfg) {
     if (ev && dl.active) {
       dl.last = ev;
       if (ev.type === 'file_start') {
-        state.hfDlPct = ev.count > 1 ? Math.round((ev.idx - 1) / ev.count * 100) : 0;
+        state.hfDlPct = Math.round((ev.batch_pct || 0) * 100);
+        state.hfDlSpeed = 0;
       } else if (ev.type === 'progress') {
-        state.hfDlPct = ev.count > 1
-          ? Math.round(((ev.idx - 1 + (ev.pct || 0)) / ev.count) * 100)
-          : Math.round((ev.pct || 0) * 100);
+        state.hfDlPct = Math.round((ev.batch_pct || 0) * 100);
+        state.hfDlSpeed = ev.speed || 0;
       }
       updateMiniProg();
     }
@@ -977,21 +978,23 @@ function _makeModelDownloader(cfg) {
     const file = ev && ev.file ? String(ev.file).split('/').pop() : '';
     if (t === 'file_start') {
       const pf = $('#dlProgFile'), pn = $('#dlProgNum'), fill = $('#dlProgFill');
+      const pct = Math.round((ev.batch_pct || 0) * 100);
       if (pf) pf.textContent = `[${ev.idx}/${ev.count}] ${file}`;
-      if (pn) pn.textContent = `正在下载第 ${ev.idx} / ${ev.count} 个文件`;
-      if (fill) fill.style.width = '0%';
+      if (pn) pn.textContent = `${_hfFmtSize(ev.batch_done)} / ${_hfFmtSize(ev.batch_total)}（${pct}%）`;
+      if (fill) fill.style.width = Math.min(100, pct) + '%';
     } else if (t === 'progress') {
       const pf = $('#dlProgFile'), pn = $('#dlProgNum'), fill = $('#dlProgFill');
+      const pct = Math.round((ev.batch_pct || 0) * 100);
       if (pf) pf.textContent = file;
-      if (pn) pn.textContent = ev.total
-        ? `${_hfFmtSize(ev.done)} / ${_hfFmtSize(ev.total)}（${Math.round(ev.pct * 100)}%）`
-        : `${_hfFmtSize(ev.done)}`;
-      if (fill) fill.style.width = Math.min(100, Math.round((ev.pct || 0) * 100)) + '%';
+      if (pn) pn.textContent = `${_hfFmtSize(ev.batch_done)} / ${_hfFmtSize(ev.batch_total)}（${pct}%）`
+        + (ev.speed ? ` · ${_hfFmtSize(ev.speed)}/s` : '');
+      if (fill) fill.style.width = Math.min(100, pct) + '%';
     }
   }
   function finish() {
     state.hfDownloading = false;
     state.hfDlPct = 0;
+    state.hfDlSpeed = 0;
     state.dlKind = null;
     updateMiniProg();
     dl.active = false;
@@ -1046,6 +1049,7 @@ function _makeModelDownloader(cfg) {
     dl.title = title;
     state.hfDownloading = true;
     state.hfDlPct = 0;
+    state.hfDlSpeed = 0;
     state.dlKind = cfg.kind;
     updateMiniProg();
     if (cfg.startExtra) cfg.startExtra();
@@ -1076,7 +1080,8 @@ function _makeModelDownloader(cfg) {
       delete window[cfg.progressKey];
       delete window[cfg.doneKey];
       if (state.hfDownloading && state.dlKind === cfg.kind) {
-        state.hfDownloading = false; state.hfDlPct = 0; state.dlKind = null; updateMiniProg();
+        state.hfDownloading = false; state.hfDlPct = 0; state.hfDlSpeed = 0;
+        state.dlKind = null; updateMiniProg();
       }
       dl.active = false;
       if (cfg.onClose) cfg.onClose();
@@ -2725,7 +2730,7 @@ function _bindRagVecEvents() {
 
 async function startRagVecInstall(device, site) {
   await runInstallTask(
-    () => apiCall('install_rag_vec', device || 'gpu', site || 'nju'),
+    () => apiCall('install_rag_vec', device || 'gpu', site || 'aliyun'),
     async () => {
       await apiCall('save_config', { experimental: { rag_vec_enabled: true } });
       state.ragVecEnabled = true;

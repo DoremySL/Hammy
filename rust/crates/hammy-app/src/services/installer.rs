@@ -23,8 +23,13 @@ pub struct MirrorEntry {
     pub url: &'static str,
 }
 
-/// Python 对位 `PYPI_MIRRORS`（默认 nju，表序 nju → sjtu → official）。
+/// Python 对位 `PYPI_MIRRORS`（默认 aliyun，表序 aliyun → nju → sjtu → official）。
 pub const PYPI_MIRRORS: &[MirrorEntry] = &[
+    MirrorEntry {
+        id: "aliyun",
+        name: "阿里云",
+        url: "https://mirrors.aliyun.com/pypi/simple",
+    },
     MirrorEntry {
         id: "nju",
         name: "南京大学",
@@ -43,7 +48,7 @@ pub const PYPI_MIRRORS: &[MirrorEntry] = &[
 ];
 
 /// Python 对位 `DEFAULT_PYPI_MIRROR`。
-pub const DEFAULT_PYPI_MIRROR: &str = "nju";
+pub const DEFAULT_PYPI_MIRROR: &str = "aliyun";
 
 /// NVIDIA 包索引（CUDA 依赖专用）。Python 对位 `NVIDIA_PYPI_URL`。
 pub const NVIDIA_PYPI_URL: &str = "https://pypi.nvidia.cn";
@@ -58,6 +63,12 @@ pub struct TrtSiteEntry {
 
 /// Python 对位 `TRT_SITES`（Hammy-tagger 用；pypi/nvidia 取值与 Python 逐值一致）。
 pub const TRT_SITES: &[TrtSiteEntry] = &[
+    TrtSiteEntry {
+        id: "aliyun",
+        name: "阿里云",
+        pypi: "https://mirrors.aliyun.com/pypi/simple",
+        nvidia: NVIDIA_PYPI_URL,
+    },
     TrtSiteEntry {
         id: "nju",
         name: "南京大学",
@@ -79,7 +90,7 @@ pub const TRT_SITES: &[TrtSiteEntry] = &[
 ];
 
 /// Python 对位 `DEFAULT_TRT_SITE`。
-pub const DEFAULT_TRT_SITE: &str = "nju";
+pub const DEFAULT_TRT_SITE: &str = "aliyun";
 
 // ═══ 镜像 / 站点解析 ════════════════════════════════════════════
 
@@ -223,7 +234,7 @@ pub fn ensure_module_venv(
             "--python".to_string(),
             python.to_string(),
         ];
-        run_subprocess_streaming(&cmd, UV_TIMEOUT_SEC, dyn_log, stop, uv_cache_dir)
+        run_subprocess_streaming(&cmd, UV_TIMEOUT_SEC, dyn_log, stop, uv_cache_dir, None)
     };
     let (mut rc, mut out) = run_venv(&py_arg);
     if install_cancelled(stop) {
@@ -320,6 +331,11 @@ mod tests {
             got,
             [
                 (
+                    "aliyun",
+                    "阿里云",
+                    "https://mirrors.aliyun.com/pypi/simple"
+                ),
+                (
                     "nju",
                     "南京大学",
                     "https://mirrors.nju.edu.cn/pypi/web/simple"
@@ -332,7 +348,7 @@ mod tests {
                 ("official", "PyPI 官方", "https://pypi.org/simple"),
             ]
         );
-        assert_eq!(DEFAULT_PYPI_MIRROR, "nju");
+        assert_eq!(DEFAULT_PYPI_MIRROR, "aliyun");
         assert_eq!(NVIDIA_PYPI_URL, "https://pypi.nvidia.cn");
     }
 
@@ -346,6 +362,12 @@ mod tests {
         assert_eq!(
             got,
             [
+                (
+                    "aliyun",
+                    "阿里云",
+                    "https://mirrors.aliyun.com/pypi/simple",
+                    "https://pypi.nvidia.cn"
+                ),
                 (
                     "nju",
                     "南京大学",
@@ -366,7 +388,7 @@ mod tests {
                 ),
             ]
         );
-        assert_eq!(DEFAULT_TRT_SITE, "nju");
+        assert_eq!(DEFAULT_TRT_SITE, "aliyun");
     }
 
     /// resolve_trt_site 分支：命中 / 未知回退默认 / 键序。
@@ -379,11 +401,11 @@ mod tests {
         );
         // 未知站点回退默认（Python `site if site in TRT_SITES else DEFAULT_TRT_SITE`）
         let unknown = resolve_trt_site("xyz");
-        assert_eq!(unknown["site"], "nju");
-        assert_eq!(unknown["site_name"], "南京大学");
+        assert_eq!(unknown["site"], "aliyun");
+        assert_eq!(unknown["site_name"], "阿里云");
         assert_eq!(
             unknown["pypi_url"],
-            "https://mirrors.nju.edu.cn/pypi/web/simple"
+            "https://mirrors.aliyun.com/pypi/simple"
         );
         assert_eq!(unknown["nvidia_url"], "https://pypi.nvidia.cn");
         let official = resolve_trt_site("official");
@@ -420,10 +442,11 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&g).unwrap(),
             concat!(
-                r#"{"pypi":[{"id":"nju","name":"南京大学","url":"https://mirrors.nju.edu.cn/pypi/web/simple","desc":"https://mirrors.nju.edu.cn"},"#,
+                r#"{"pypi":[{"id":"aliyun","name":"阿里云","url":"https://mirrors.aliyun.com/pypi/simple","desc":"https://mirrors.aliyun.com"},"#,
+                r#"{"id":"nju","name":"南京大学","url":"https://mirrors.nju.edu.cn/pypi/web/simple","desc":"https://mirrors.nju.edu.cn"},"#,
                 r#"{"id":"sjtu","name":"上海交通大学","url":"https://mirror.sjtu.edu.cn/pypi/web/simple","desc":"https://mirror.sjtu.edu.cn"},"#,
                 r#"{"id":"official","name":"PyPI 官方","url":"https://pypi.org/simple","desc":"https://pypi.org"}],"#,
-                r#""default_pypi":"nju"}"#
+                r#""default_pypi":"aliyun"}"#
             )
         );
         assert_eq!(get_mirror_groups(&[]).to_string(), "{}");
@@ -439,11 +462,11 @@ mod tests {
         );
         assert_eq!(
             pypi_mirror_url("nope"),
-            "https://mirrors.nju.edu.cn/pypi/web/simple"
+            "https://mirrors.aliyun.com/pypi/simple"
         );
         assert_eq!(
             pypi_mirror_url(""),
-            "https://mirrors.nju.edu.cn/pypi/web/simple"
+            "https://mirrors.aliyun.com/pypi/simple"
         );
     }
 

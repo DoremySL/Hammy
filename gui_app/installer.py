@@ -26,11 +26,12 @@ UV_CACHE_DIR = UV_RUNTIME_DIR / "cache"    # UV 下载缓存
 
 # ── 通用 PyPI 镜像 ──
 PYPI_MIRRORS = {
+    "aliyun": {"name": "阿里云", "url": "https://mirrors.aliyun.com/pypi/simple"},
     "nju": {"name": "南京大学", "url": "https://mirrors.nju.edu.cn/pypi/web/simple"},
     "sjtu": {"name": "上海交通大学", "url": "https://mirror.sjtu.edu.cn/pypi/web/simple"},
     "official": {"name": "PyPI 官方", "url": "https://pypi.org/simple"},
 }
-DEFAULT_PYPI_MIRROR = "nju"
+DEFAULT_PYPI_MIRROR = "aliyun"
 
 # ── NVIDIA 包索引（CUDA 依赖专用，国内速度快）──
 NVIDIA_PYPI_URL = "https://pypi.nvidia.cn"
@@ -44,6 +45,8 @@ _CUDA_TIERS = {
 
 # ── TensorRT 站点（Hammy-tagger）──
 TRT_SITES = {
+    "aliyun": {"name": "阿里云",
+               "pypi": PYPI_MIRRORS["aliyun"]["url"], "nvidia": NVIDIA_PYPI_URL},
     "nju": {"name": "南京大学",
             "pypi": PYPI_MIRRORS["nju"]["url"], "nvidia": NVIDIA_PYPI_URL},
     "sjtu": {"name": "上海交通大学",
@@ -51,7 +54,7 @@ TRT_SITES = {
     "official": {"name": "NVIDIA 官方",
                  "pypi": "https://pypi.org/simple", "nvidia": "https://pypi.nvidia.com"},
 }
-DEFAULT_TRT_SITE = "nju"
+DEFAULT_TRT_SITE = "aliyun"
 
 
 def resolve_trt_site(site: str = "") -> Dict[str, Any]:
@@ -63,6 +66,7 @@ def resolve_trt_site(site: str = "") -> Dict[str, Any]:
 
 # ── 超时 ──
 UV_TIMEOUT_SEC = 120.0
+IDLE_LOG_SEC = 30.0  # 下载无输出时的提示间隔
 
 # run_venv_script 返回值约定
 RC_TIMEOUT = -1
@@ -286,8 +290,11 @@ def run_subprocess_streaming(
     timeout: float,
     log_fn: Optional[Callable[[str], None]] = None,
     stop_event: Optional[threading.Event] = None,
+    idle_hint: Optional[str] = None,
 ) -> Tuple[int, str]:
-    """运行子进程，实时逐行推送输出（stderr 并入）到 log_fn。返回 (returncode, 全部stdout)。"""
+    """运行子进程，实时逐行推送输出（stderr 并入）到 log_fn。返回 (returncode, 全部stdout)。
+
+    idle_hint：长时间无输出时周期性提示（用于大文件下载）。"""
     try:
         p = subprocess.Popen(
             cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -314,6 +321,8 @@ def run_subprocess_streaming(
 
     lines: List[str] = []
     deadline = time.time() + timeout
+    last_out = time.time()
+    next_hint = last_out + IDLE_LOG_SEC
     rc: Optional[int] = None
     try:
         while True:
@@ -329,10 +338,16 @@ def run_subprocess_streaming(
             try:
                 line = q.get(timeout=0.25)
             except queue.Empty:
+                now = time.time()
+                if idle_hint and log_fn and now >= next_hint:
+                    log(f"  {idle_hint}（已等待 {int(now - last_out)} 秒）", log_fn)
+                    next_hint = now + IDLE_LOG_SEC
                 continue
             if line is None:
                 break
             lines.append(line)
+            last_out = time.time()
+            next_hint = last_out + IDLE_LOG_SEC
             if log_fn and line.strip():
                 log_fn(line.rstrip())
         if rc is None:

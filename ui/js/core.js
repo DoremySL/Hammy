@@ -136,6 +136,7 @@ const state = {
   transcribeSilentIds: new Set(),   // 无音频/无语音，导出前的自动转写不再重试
   hfDownloading: false,
   hfDlPct: 0,
+  hfDlSpeed: 0,
   dlKind: null,
   settingsOpen: new Set(),
   settingsScroll: 0,

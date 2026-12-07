@@ -469,7 +469,7 @@ pub fn install_dependencies(
             "--index-url".to_string(),
             pypi_url.to_string(),
         ];
-        run_subprocess_streaming(&cmd, INSTALL_TIMEOUT_SEC, dyn_log, stop, &uv.cache_dir)
+        run_subprocess_streaming(&cmd, INSTALL_TIMEOUT_SEC, dyn_log, stop, &uv.cache_dir, None)
     };
     if install_cancelled(stop) {
         log("安装已取消");
@@ -567,6 +567,7 @@ fn build_install_progress(
             pct: Some(pct),
             idx,
             count,
+            ..
         } if *total > 0 => {
             // Python: pct10 = int(ev["pct"] * 100 // 5)
             let pct10 = ((*pct * 100.0) / 5.0).floor() as i64;

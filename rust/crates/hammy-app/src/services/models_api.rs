@@ -524,14 +524,15 @@ mod tests {
         assert_eq!(prog.1[0]["type"], json!("progress"));
         assert_eq!(prog.1[0]["file"], json!("m.gguf"));
         assert_eq!(prog.1[0]["total"], json!(8));
-        // file_start 事件形态（Python {"type","file","idx","count"} 对位）
+        // file_start 事件形态（Python {"type","file","idx","count","batch_*"} 对位）
         let start = events
             .iter()
             .find(|(_, a)| a.first().and_then(|v| v.get("type")) == Some(&json!("file_start")))
             .unwrap();
         assert_eq!(
             start.1[0],
-            json!({"type": "file_start", "file": "m.gguf", "idx": 1, "count": 1})
+            json!({"type": "file_start", "file": "m.gguf", "idx": 1, "count": 1,
+                   "batch_done": 0, "batch_total": 8, "batch_pct": 0.0})
         );
         // appendLog 参数 = [msg, "info"]
         let log = events.iter().find(|(m, _)| m == "appendLog").unwrap();

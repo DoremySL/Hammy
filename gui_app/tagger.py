@@ -329,6 +329,7 @@ def install_dependencies(
         [uv, "pip", "install", "--python", venv_py,
          "tensorrt>=11,<12", "--extra-index-url", plan["nvidia_url"]],
         _INSTALL_TIMEOUT_SEC, log_fn, stop_event,
+        idle_hint="tensorrt-cu13-libs（约 1.8GiB）下载中，请耐心等待",
     )
     r = _cancelled()
     if r:

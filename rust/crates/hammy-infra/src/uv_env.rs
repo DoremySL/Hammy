@@ -24,6 +24,9 @@ pub const RC_CANCEL: i32 = -2;
 /// uv 操作默认超时（Python `UV_TIMEOUT_SEC`）。
 pub const UV_TIMEOUT_SEC: f64 = 120.0;
 
+/// 下载无输出时的提示间隔（Python `IDLE_LOG_SEC`）。
+pub const IDLE_LOG_SEC: f64 = 30.0;
+
 /// uv 操作结果（B 层契约：键序 ok→message→error，error 仅失败路径存在）。
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct UvActionResult {
@@ -654,12 +657,14 @@ pub fn apply_python_utf8_env(cmd: &mut Command) {
 }
 
 /// 运行子进程，实时逐行推送输出（stderr 并入）到 log_fn。返回 (returncode, 全部stdout)。
+/// `idle_hint`：长时间无输出时周期性提示（用于大文件下载）。
 pub fn run_subprocess_streaming(
     cmd: &[String],
     timeout: f64,
     log_fn: Option<&dyn Fn(&str)>,
     stop: Option<&dyn CancelFlag>,
     cache_dir: &Path,
+    idle_hint: Option<&str>,
 ) -> (i32, String) {
     let Some((prog, args)) = cmd.split_first() else {
         return (RC_TIMEOUT, String::new());
@@ -716,6 +721,8 @@ pub fn run_subprocess_streaming(
 
     let mut lines: Vec<String> = Vec::new();
     let deadline = Instant::now() + Duration::from_secs_f64(timeout.max(0.0));
+    let mut last_out = Instant::now();
+    let mut next_hint = last_out + Duration::from_secs_f64(IDLE_LOG_SEC);
     let mut rc: Option<i32> = None;
     loop {
         if let Some(s) = stop
@@ -735,6 +742,8 @@ pub fn run_subprocess_streaming(
         }
         match rx.recv_timeout(Duration::from_millis(250)) {
             Ok(Some(line)) => {
+                last_out = Instant::now();
+                next_hint = last_out + Duration::from_secs_f64(IDLE_LOG_SEC);
                 if !line.trim().is_empty()
                     && let Some(f) = log_fn
                 {
@@ -743,7 +752,19 @@ pub fn run_subprocess_streaming(
                 lines.push(line);
             }
             Ok(None) => break,
-            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                let now = Instant::now();
+                if let Some(hint) = idle_hint
+                    && let Some(f) = log_fn
+                    && now >= next_hint
+                {
+                    f(&format!(
+                        "  {hint}（已等待 {} 秒）",
+                        now.duration_since(last_out).as_secs()
+                    ));
+                    next_hint = now + Duration::from_secs_f64(IDLE_LOG_SEC);
+                }
+            }
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
@@ -1216,6 +1237,7 @@ mod tests {
             Some(&log_fn),
             None,
             d.path(),
+            None,
         );
         assert_eq!(rc, 0);
         assert!(all.contains("line1") && all.contains("line2"), "all: {all}");
@@ -1240,6 +1262,7 @@ mod tests {
             None,
             Some(flag.as_ref()),
             d.path(),
+            None,
         );
         assert_eq!(rc, RC_CANCEL);
     }

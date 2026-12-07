@@ -525,7 +525,7 @@ pub fn install_dependencies(
         pypi_url.to_string(),
     ];
     let (rc, out) =
-        run_subprocess_streaming(&cmd, INSTALL_TIMEOUT_SEC, dyn_log, stop, &uv.cache_dir);
+        run_subprocess_streaming(&cmd, INSTALL_TIMEOUT_SEC, dyn_log, stop, &uv.cache_dir, None);
     if install_cancelled(stop) {
         log("安装已取消");
         return json!({"ok": false, "cancelled": true, "error": "安装已取消"});
@@ -547,8 +547,14 @@ pub fn install_dependencies(
         "--extra-index-url".to_string(),
         nvidia_url.to_string(),
     ];
-    let (rc, out) =
-        run_subprocess_streaming(&cmd, INSTALL_TIMEOUT_SEC, dyn_log, stop, &uv.cache_dir);
+    let (rc, out) = run_subprocess_streaming(
+        &cmd,
+        INSTALL_TIMEOUT_SEC,
+        dyn_log,
+        stop,
+        &uv.cache_dir,
+        Some("tensorrt-cu13-libs（约 1.8GiB）下载中，请耐心等待"),
+    );
     if install_cancelled(stop) {
         log("安装已取消");
         return json!({"ok": false, "cancelled": true, "error": "安装已取消"});
@@ -629,7 +635,8 @@ pub fn install_dependencies(
         "--precision".to_string(),
         precision.clone(),
     ];
-    let (rc, out) = run_subprocess_streaming(&cmd, BUILD_TIMEOUT_SEC, dyn_log, stop, &uv.cache_dir);
+    let (rc, out) =
+        run_subprocess_streaming(&cmd, BUILD_TIMEOUT_SEC, dyn_log, stop, &uv.cache_dir, None);
     if install_cancelled(stop) {
         return json!({"ok": false, "cancelled": true, "error": "安装已取消"});
     }
@@ -667,6 +674,7 @@ fn build_install_progress(steps: InstallSteps, log_fn: Option<LogFn>) -> Progres
             pct: Some(pct),
             idx,
             count,
+            ..
         } if *total > 0 => {
             // Python: pct5 = int(ev["pct"] * 100 // 5)
             let pct5 = ((*pct * 100.0) / 5.0).floor() as i64;
@@ -3079,9 +3087,9 @@ mod tests {
             .map(String::as_str)
             .collect();
         assert_eq!(keys, ["sites", "default_site", "gpu", "gpu_issue"]);
-        assert_eq!(info["default_site"], "nju");
+        assert_eq!(info["default_site"], "aliyun");
         let sites = info["sites"].as_array().unwrap();
-        assert_eq!(sites.len(), 3);
+        assert_eq!(sites.len(), 4);
         let skeys: Vec<&str> = sites[0]
             .as_object()
             .unwrap()
@@ -3089,10 +3097,10 @@ mod tests {
             .map(String::as_str)
             .collect();
         assert_eq!(skeys, ["id", "name", "desc"]);
-        assert_eq!(sites[0]["id"], "nju");
-        assert_eq!(sites[0]["desc"], "https://mirrors.nju.edu.cn");
-        assert_eq!(sites[2]["id"], "official");
-        assert_eq!(sites[2]["desc"], "https://pypi.org");
+        assert_eq!(sites[0]["id"], "aliyun");
+        assert_eq!(sites[0]["desc"], "https://mirrors.aliyun.com");
+        assert_eq!(sites[3]["id"], "official");
+        assert_eq!(sites[3]["desc"], "https://pypi.org");
         // gpu 字段序（GpuInfo serde = Python dict 构造序）
         let gkeys: Vec<&str> = info["gpu"]
             .as_object()

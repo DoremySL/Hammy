@@ -526,6 +526,7 @@ pub fn install_dependencies(
         dyn_log,
         stop_flag,
         &uv.cache_dir,
+        None,
     );
     if stop_flag.is_some_and(|s| s.is_cancelled()) {
         return cancelled(&log);
@@ -548,6 +549,7 @@ pub fn install_dependencies(
         dyn_log,
         stop_flag,
         &uv.cache_dir,
+        None,
     );
     if stop_flag.is_some_and(|s| s.is_cancelled()) {
         return cancelled(&log);
@@ -583,6 +585,7 @@ pub fn install_dependencies(
             dyn_log,
             stop_flag,
             &uv.cache_dir,
+            None,
         );
         if stop_flag.is_some_and(|s| s.is_cancelled()) {
             return cancelled(&log);
@@ -667,6 +670,7 @@ fn make_install_progress(steps: InstallSteps, log_fn: Option<LogFn>) -> Progress
             pct: Some(pct),
             idx,
             count,
+            ..
         } if *total > 0 => {
             // Python: mark = int(ev["pct"] * 100 // 5)
             let mark = ((*pct * 100.0) / 5.0).floor() as i64;

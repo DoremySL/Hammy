@@ -863,7 +863,8 @@ function updateMiniProg() {
       (71.98 * (1 - Math.min(100, state.hfDlPct) / 100)).toFixed(2);
     const mpTxt = $('#miniProgPct');
     if (mpTxt) mpTxt.textContent = Math.round(state.hfDlPct);
-    el.dataset.tip = `正在后台下载模型… ${Math.round(state.hfDlPct)}%（点击查看）`;
+    el.dataset.tip = '正在后台下载模型…'
+      + (state.hfDlSpeed ? ` ${_hfFmtSize(state.hfDlSpeed)}/s` : '');
     return;
   }
   box.classList.remove('show', 'dl');

@@ -804,20 +804,42 @@ def _download_entries(entries: List[Dict[str, Any]], cleanup_dir: str,
 
     if not concurrent:
         count = len(entries)
+        batch_total = sum(max(0, e["size"]) for e in entries)
+        batch_done = 0
+        speed_t0, speed_n0 = 0.0, 0
+
+        def _batch_ev(ev: Dict[str, Any], done: int) -> Dict[str, Any]:
+            return {**ev, "batch_done": done, "batch_total": batch_total,
+                    "batch_pct": done / batch_total if batch_total else 0.0}
+
         for idx, ent in enumerate(entries, 1):
             if cancel_event and cancel_event.is_set():
                 cancelled = True
                 _on_cancel()
                 break
             url, dest, display, exp = ent["url"], ent["dest"], ent["display"], ent["size"]
+            base = batch_done
+            speed_t0, speed_n0 = 0.0, 0
 
-            def file_cb(ev: Dict[str, Any], idx: int = idx, display: str = display) -> None:
-                if progress_cb:
-                    progress_cb({**ev, "file": display, "idx": idx, "count": count})
+            def file_cb(ev: Dict[str, Any], idx: int = idx, display: str = display,
+                        base: int = base, exp: int = exp) -> None:
+                nonlocal speed_t0, speed_n0
+                if not progress_cb:
+                    return
+                typ = ev.get("type")
+                done = base + (int(ev.get("done") or 0) if typ == "progress"
+                               else int(ev.get("size") or exp))
+                out = _batch_ev({**ev, "file": display, "idx": idx, "count": count}, done)
+                if typ == "progress":
+                    now = time.monotonic()
+                    if speed_t0:
+                        out["speed"] = (int(ev.get("done") or 0) - speed_n0) / (now - speed_t0)
+                    speed_t0, speed_n0 = now, int(ev.get("done") or 0)
+                progress_cb(out)
 
             if progress_cb:
-                progress_cb({"type": "file_start", "file": display, "idx": idx,
-                             "count": count})
+                progress_cb(_batch_ev({"type": "file_start", "file": display, "idx": idx,
+                                       "count": count}, base))
             partial_files.add(dest)
             try:
                 if exp >= CHUNK_MIN_SIZE and not os.path.exists(dest):
@@ -832,6 +854,7 @@ def _download_entries(entries: List[Dict[str, Any]], cleanup_dir: str,
                     _download_file(url, dest, display, log_fn, file_cb, cancel_event,
                                    expected_size=exp)
                 ok += 1
+                batch_done += exp
                 partial_files.discard(dest)
             except DownloadCancelled:
                 cancelled = True
