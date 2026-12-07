@@ -41,10 +41,17 @@ src-tauri              Tauri 壳：窗口/托盘/单实例/命令注册
 tools/                 golden 采集/打包/e2e 辅助脚本
 ```
 
+## 正则方言
+
+手动重命名使用 fancy-regex，与 Python `re` 存在方言差异：
+
+- 不支持 Python 的 `\Z`、`\N{...}` 与三位八进制转义（如 `\123`），显式报「正则表达式错误」。
+- 额外支持 Python 拒绝的 `\p{...}` 与 `(?<name>...)` 命名组。
+
 ## 测试
 
 ```bat
-cargo test --workspace                 :: 863 单测
+cargo test --workspace                 :: 880 单测
 cargo test -p hammy-engine -- --ignored :: golden 对拍 + 真 ffmpeg 集成
 ```
 

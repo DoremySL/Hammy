@@ -1,7 +1,6 @@
 //! ort_embedding — 标签向量检索（ONNX Runtime 后端；Python `gui_app/ort_embedding.py`
 //! 全量对位；worker 脚本内嵌为 [`WORKER_SCRIPT_SRC`]，与 Python 文件逐字节一致）。
 
-
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -25,8 +24,7 @@ use md5::Digest;
 use crate::services::config_store::update_config;
 use crate::services::env::app_root;
 use crate::services::installer::{
-    ensure_module_venv, EventPush, InstallSteps, DEFAULT_PYPI_MIRROR, NVIDIA_PYPI_URL,
-    PYPI_MIRRORS,
+    ensure_module_venv, EventPush, InstallSteps, DEFAULT_PYPI_MIRROR, NVIDIA_PYPI_URL, PYPI_MIRRORS,
 };
 use crate::services::py_compat::{
     display_basename, tail_chars, trunc200, truthy, write_params_tempfile,
@@ -1652,8 +1650,7 @@ mod tests {
         h.update(WORKER_SCRIPT_SRC.as_bytes());
         assert_eq!(format!("{:x}", h.finalize()), GOLDEN_MD5);
         // 关键行抽查（黄金 MD5 漂移时的可读失败信息）
-        assert!(WORKER_SCRIPT_SRC
-            .starts_with("\"\"\"ONNX Runtime 嵌入 worker（venv 内运行）。"));
+        assert!(WORKER_SCRIPT_SRC.starts_with("\"\"\"ONNX Runtime 嵌入 worker（venv 内运行）。"));
         assert!(WORKER_SCRIPT_SRC
             .contains("MODEL_FILES = {\"gpu\": \"model.onnx\", \"cpu\": \"model_int8_qat.onnx\"}"));
         assert!(WORKER_SCRIPT_SRC.contains("np.savez_compressed(index_path,"));

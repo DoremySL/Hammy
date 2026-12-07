@@ -142,9 +142,7 @@ impl UvEnv {
     fn wheel_version(name: &str) -> (u64, u64, u64) {
         let rest = name.strip_prefix("uv-").unwrap_or(name);
         let ver = rest.split("-py3").next().unwrap_or(rest);
-        let mut it = ver
-            .split('.')
-            .map(|p| p.parse::<u64>().unwrap_or(0));
+        let mut it = ver.split('.').map(|p| p.parse::<u64>().unwrap_or(0));
         (
             it.next().unwrap_or(0),
             it.next().unwrap_or(0),
@@ -272,7 +270,10 @@ impl UvEnv {
                 return None;
             }
             if attempt > 0 {
-                log(&format!("UV 下载未完成（{last_err}），正在重试 {}/2…", attempt));
+                log(&format!(
+                    "UV 下载未完成（{last_err}），正在重试 {}/2…",
+                    attempt
+                ));
                 std::thread::sleep(Duration::from_secs(1));
             }
             match self.download_wheel_to(&client, &wheel_url, &tmp_zip, stop) {
@@ -306,8 +307,8 @@ impl UvEnv {
         };
         let mut exe_bytes: Option<Vec<u8>> = None;
         let extract = |archive: &mut zip::ZipArchive<std::fs::File>,
-                           name: &str,
-                           exe_bytes: &mut Option<Vec<u8>>| {
+                       name: &str,
+                       exe_bytes: &mut Option<Vec<u8>>| {
             if let Ok(mut entry) = archive.by_name(name) {
                 let mut buf = Vec::new();
                 if entry.read_to_end(&mut buf).is_ok() && !buf.is_empty() {
@@ -542,10 +543,7 @@ fn terminate_proc(child: &Arc<Mutex<Child>>, wait_sec: f64) {
     //（防 uv/pip 孙进程孤儿化）；spawn 失败回退 kill 循环。
     #[cfg(windows)]
     {
-        let pid = child
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .id();
+        let pid = child.lock().unwrap_or_else(|e| e.into_inner()).id();
         let mut tk = Command::new("taskkill");
         tk.args(["/T", "/F", "/PID", &pid.to_string()]);
         use std::os::windows::process::CommandExt;
@@ -1060,8 +1058,7 @@ mod tests {
             ]
         );
         // 所选即回退成员时去重，不重复出现
-        let sjtu =
-            UvEnv::uv_wheel_sources("https://mirror.sjtu.edu.cn/pypi/web/simple");
+        let sjtu = UvEnv::uv_wheel_sources("https://mirror.sjtu.edu.cn/pypi/web/simple");
         let count = sjtu
             .iter()
             .filter(|u| u.contains("mirror.sjtu.edu.cn"))
@@ -1155,8 +1152,14 @@ mod tests {
         let html2 = r#"<a href="x">uv-0.5.11-py3-none-manylinux.whl</a>"#;
         assert_eq!(env.uv_from_simple_index(html2, page), None);
         // 版本比较为数值序
-        assert_eq!(UvEnv::wheel_version("uv-0.5.9-py3-none-win_amd64.whl"), (0, 5, 9));
-        assert_eq!(UvEnv::wheel_version("uv-0.5.11-py3-none-win_amd64.whl"), (0, 5, 11));
+        assert_eq!(
+            UvEnv::wheel_version("uv-0.5.9-py3-none-win_amd64.whl"),
+            (0, 5, 9)
+        );
+        assert_eq!(
+            UvEnv::wheel_version("uv-0.5.11-py3-none-win_amd64.whl"),
+            (0, 5, 11)
+        );
     }
 
     /// 【诊断·手动】真实网络链路跑 ensure_uv 全流程（`cargo test -p hammy-infra uv_ensure_real_network -- --ignored --nocapture`）。
@@ -1296,5 +1299,4 @@ mod tests {
             Path::new("C:/venv").join("Scripts").join("python.exe")
         );
     }
-
 }

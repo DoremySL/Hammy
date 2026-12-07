@@ -127,7 +127,8 @@ class SystemMixin:
         import webbrowser
         from urllib.parse import quote
         try:
-            webbrowser.open(f"https://bing.com/search?q={quote(query)}")
+            if not webbrowser.open(f"https://bing.com/search?q={quote(query)}"):
+                return {"ok": False, "error": "打开浏览器失败"}
             return {"ok": True}
         except Exception as e:
             return {"ok": False, "error": f"打开浏览器失败: {e}"}

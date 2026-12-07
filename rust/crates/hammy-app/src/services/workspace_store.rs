@@ -195,17 +195,6 @@ fn tmp_sibling(path: &Path) -> PathBuf {
     path.with_file_name(name)
 }
 
-/// 写侧 tmp + 原子替换（rename 失败时先清目标再重试一次兜底）。
-fn atomic_replace(tmp: &Path, path: &Path) -> io::Result<()> {
-    match fs::rename(tmp, path) {
-        Ok(()) => Ok(()),
-        Err(_) => {
-            let _ = fs::remove_file(path);
-            fs::rename(tmp, path)
-        }
-    }
-}
-
 /// 须持 [`JSON_LOCK`]；serde_json pretty（2 空格、非 ASCII 不转义）对位 Python `json.dump(..., ensure_ascii=False, indent=2)`。
 fn write_json_locked(path: &Path, data: &Value) -> io::Result<()> {
     let path = to_long_path(path);
@@ -216,7 +205,8 @@ fn write_json_locked(path: &Path, data: &Value) -> io::Result<()> {
         .map_err(|e| io::Error::other(format!("JSON 序列化失败: {e}")))?;
     let tmp = tmp_sibling(&path);
     fs::write(&tmp, text.as_bytes())?;
-    atomic_replace(&tmp, &path)
+    // 原子替换：失败直接上抛，旧文件保留（旧的或新的二选一）
+    fs::rename(&tmp, &path)
 }
 
 /// Python 对位 `write_json`：原子写盘（写失败向上传播，与 Python 一致）。
@@ -296,10 +286,35 @@ fn _update_manifest<F>(mutator: F) -> io::Result<Value>
 where
     F: FnOnce(&mut Map<String, Value>) -> Mutate,
 {
-    update_json(&manifest_file(), Some(_default_manifest), |current| {
+    let _g = store_lock();
+    _update_manifest_inner(mutator)
+}
+
+/// 须持 [`STORE_LOCK`] 的读-改-写实现。
+fn _update_manifest_inner<F>(mutator: F) -> io::Result<Value>
+where
+    F: FnOnce(&mut Map<String, Value>) -> Mutate,
+{
+    let mut missing: Option<&'static str> = None;
+    let result = update_json(&manifest_file(), Some(_default_manifest), |current| {
         let m = coerce_object_mut(current, _default_manifest());
+        // Python 直接索引 m["roots"]/m["adhoc_files"]：缺键即报错
+        if let Some(k) = ["roots", "adhoc_files"]
+            .into_iter()
+            .find(|k| !m.contains_key(*k))
+        {
+            missing = Some(k);
+            return Mutate::NoWrite;
+        }
         mutator(m)
-    })
+    })?;
+    match missing {
+        Some(k) => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("manifest 缺少键: {k}"),
+        )),
+        None => Ok(result),
+    }
 }
 
 /// 追加一个根（文件夹或文件）。返回更新后的 manifest。
@@ -386,7 +401,7 @@ pub(crate) fn update_adhoc_path_inner(old_path: &str, new_path: &str) -> io::Res
     let target = normcase_normpath(old_path);
     let new_path = new_path.to_string();
     let changed = Cell::new(false);
-    _update_manifest(|m| {
+    _update_manifest_inner(|m| {
         let matches_target = |p: &Value| {
             p.as_str()
                 .map(|s| normcase_normpath(s) == target)

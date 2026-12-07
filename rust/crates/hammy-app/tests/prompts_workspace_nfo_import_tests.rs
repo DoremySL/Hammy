@@ -143,8 +143,7 @@ fn roundtrip_keeps_live_groups() {
     let items = json!([{"keyword": "a", "group": "画质"}, {"keyword": "b", "group": ""}]);
     save_term_library(&items, &json!("enhanced"), Some(&json!(["画质", ""]))).unwrap();
     let disk: Value =
-        serde_json::from_str(&fs::read_to_string(ws.0.join("term_library.json")).unwrap())
-            .unwrap();
+        serde_json::from_str(&fs::read_to_string(ws.0.join("term_library.json")).unwrap()).unwrap();
     assert_eq!(disk["disabled_groups"], json!(["画质", ""]));
     assert_eq!(load_term_library()["disabled_groups"], json!(["画质", ""]));
 }
@@ -161,8 +160,7 @@ fn stale_groups_pruned_on_save() {
     )
     .unwrap();
     let disk: Value =
-        serde_json::from_str(&fs::read_to_string(ws.0.join("term_library.json")).unwrap())
-            .unwrap();
+        serde_json::from_str(&fs::read_to_string(ws.0.join("term_library.json")).unwrap()).unwrap();
     assert_eq!(disk["disabled_groups"], json!(["画质"]));
     assert_eq!(load_term_library()["disabled_groups"], json!(["画质"]));
 }
@@ -173,8 +171,7 @@ fn disabled_groups_default_param_empty() {
     let (_g, ws) = setup("pt_dg_default");
     save_term_library(&json!([{"keyword": "a", "group": ""}]), &json!("on"), None).unwrap();
     let disk: Value =
-        serde_json::from_str(&fs::read_to_string(ws.0.join("term_library.json")).unwrap())
-            .unwrap();
+        serde_json::from_str(&fs::read_to_string(ws.0.join("term_library.json")).unwrap()).unwrap();
     assert_eq!(disk["disabled_groups"], json!([]));
 }
 
@@ -203,8 +200,7 @@ fn roundtrip_on() {
     )
     .unwrap();
     let disk: Value =
-        serde_json::from_str(&fs::read_to_string(ws.0.join("term_library.json")).unwrap())
-            .unwrap();
+        serde_json::from_str(&fs::read_to_string(ws.0.join("term_library.json")).unwrap()).unwrap();
     assert_eq!(disk["mode"], json!("on"));
     let loaded = load_term_library();
     assert_eq!(loaded["mode"], json!("on"));
@@ -1214,7 +1210,7 @@ fn marker_status_filter() {
     let src = ws.0.join("src");
     fs::create_dir_all(&src).unwrap();
     make_video(&src, "v", ".mp4");
-    // status 改成非法值：先生成完整 NFO，读出内容改写 status
+    // status 设为非法值：先生成完整 NFO，读出内容替换 status
     write_nfo_file(&src, "v.nfo", "ok", "");
     let xml = fs::read_to_string(src.join("v.nfo")).unwrap();
     let bad = xml.replace("<status>ok</status>", "<status>failed</status>");

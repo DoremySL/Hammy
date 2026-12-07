@@ -28,9 +28,7 @@ pub fn format_transcribe_block(text: &str, lang: &str, max_chars: usize) -> Stri
     }
     let mut parts = vec![
         "【语音辅助参考】".to_string(),
-        "以下结果可能混入ASR模型幻觉，仅供参考，请结合视频画面与其他辅助信息判断，"
-            .to_string(),
-        "人名部分未获得其他信息佐证不要用于输出：".to_string(),
+        "以下结果可能混入ASR模型幻觉，仅供参考，请结合视频画面与其他辅助信息判断，人名部分未获得其他信息佐证不要用于输出：".to_string(),
     ];
     if !lang.is_empty() {
         parts.push(format!("- 语言: {lang}"));
@@ -99,7 +97,10 @@ impl AsrInjectWorker {
                 Some(Value::Null) | None => "None".to_string(),
                 Some(other) => other.to_string(),
             };
-            (self.on_log)("warn", &format!("[语音辅助] 注入失败（不影响重命名）: {err}"));
+            (self.on_log)(
+                "warn",
+                &format!("[语音辅助] 注入失败（不影响重命名）: {err}"),
+            );
         } else {
             // Python: logger.debug(f"[语音辅助] 已生成 {len(r.get('texts') or {})} 个视频的参考文本")
             let n = r
@@ -118,8 +119,7 @@ impl hammy_engine::pipeline::AuxWorker for AsrInjectWorker {
     }
 
     fn run(&self, pipe: &AuxPipelineView) {
-        let r =
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.run_inner(pipe)));
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.run_inner(pipe)));
         if let Err(e) = r {
             log::error!(
                 "ASR 注入线程异常: {}",
@@ -138,7 +138,7 @@ impl hammy_engine::pipeline::AuxWorker for AsrInjectWorker {
 // ═══ Tagger 集成辅助阶段（Python `TaggerInjectWorker`） ═════════════
 
 /// 结果落盘回调（Python `save_fn=tagger_mod.save_tag_results` 对位）。
-type SaveFn = Arc<dyn Fn(&Map<String, Value>) + Send + Sync>;
+type SaveFn = Arc<dyn Fn(&Map<String, Value>) -> std::io::Result<()> + Send + Sync>;
 
 /// Tagger 集成辅助阶段：消费 tagger_queue，常驻引擎流式推理。
 pub struct TaggerInjectWorker {
@@ -156,10 +156,7 @@ const PIPE_DEPTH: usize = 2;
 type SentEntry = (Arc<TaskContext>, String, String);
 
 impl TaggerInjectWorker {
-    fn _start_engine(
-        &self,
-        total: usize,
-    ) -> Option<crate::services::tagger::AnalyzeStream<'_>> {
+    fn _start_engine(&self, total: usize) -> Option<crate::services::tagger::AnalyzeStream<'_>> {
         log::debug!("[标签辅助] 集成开启，正在启动分析引擎（与抽帧并行）…");
         let log: crate::services::tagger::AnalyzeLogFn = {
             let log_cb = self.on_log.clone();
@@ -196,7 +193,10 @@ impl TaggerInjectWorker {
             self.mark(&ctx, results, Some(&vid), &err);
             (self.on_log)(
                 "warn",
-                &format!("[标签辅助] {name} — 识别失败: {}", err.chars().take(120).collect::<String>()),
+                &format!(
+                    "[标签辅助] {name} — 识别失败: {}",
+                    err.chars().take(120).collect::<String>()
+                ),
             );
             return;
         }
@@ -207,7 +207,8 @@ impl TaggerInjectWorker {
             "error": null,
         });
         if truthy(vr.get("category")) {
-            entry["category"] = Value::String(vr.get("category").map(value_to_str).unwrap_or_default());
+            entry["category"] =
+                Value::String(vr.get("category").map(value_to_str).unwrap_or_default());
         }
         results.insert(vid, entry.clone());
         // Python: ctx.tagger_hits, ctx.literal_meta = tagger_mod.tagger_injection(entry, lib, self.general_count)
@@ -215,11 +216,8 @@ impl TaggerInjectWorker {
             let (hits, q) =
                 crate::services::tagger::tagger_injection(&entry, lib, self.general_count);
             *ctx.tagger_hits.lock().unwrap_or_else(|e| e.into_inner()) = hits;
-            *ctx.literal_meta.lock().unwrap_or_else(|e| e.into_inner()) = if q.is_empty() {
-                None
-            } else {
-                Some(q)
-            };
+            *ctx.literal_meta.lock().unwrap_or_else(|e| e.into_inner()) =
+                if q.is_empty() { None } else { Some(q) };
         }
         ctx.complete_stage("tagger");
     }
@@ -302,11 +300,10 @@ impl TaggerInjectWorker {
             self.record(&vr, sent, results, lib);
         }
         // Python 对位：send 前经 tagger_mod.per_point_frames 每点位取首帧
-        let b64s: Vec<String> =
-            crate::services::tagger::per_point_frames(&frames)
-                .iter()
-                .map(|f| f.b64.clone())
-                .collect();
+        let b64s: Vec<String> = crate::services::tagger::per_point_frames(&frames)
+            .iter()
+            .map(|f| f.b64.clone())
+            .collect();
         // Python: if not stream.send({"index": ctx.index, "name": name, "frames": [...]}): return
         if !stream.send(&json!({"index": ctx.index as i64, "name": name, "frames": b64s})) {
             return true;
@@ -331,7 +328,10 @@ impl TaggerInjectWorker {
             // Python: ctx = q.get(timeout=0.5) / Empty → 收尾判定
             match q.recv_timeout(std::time::Duration::from_millis(500)) {
                 Ok(ctx) => {
-                    // 引擎已前置启动；None = 启动失败（逐任务标记后继续）
+                    // Python 对位：stream 为 None 时逐任务重试启动
+                    if stream.is_none() && !self.stop.is_cancelled() {
+                        *stream = self._start_engine(pipe.contexts.len());
+                    }
                     let Some(st) = stream.as_mut() else {
                         self.mark(&ctx, results, None, "分析引擎启动失败");
                         continue;
@@ -339,10 +339,7 @@ impl TaggerInjectWorker {
                     if !self.handle_ctx(&ctx, st, sent, results, lib.as_ref()) {
                         if st.broken {
                             self.drain(st, sent, results, lib.as_ref());
-                            (self.on_log)(
-                                "warn",
-                                "[标签辅助] 分析引擎中断，剩余视频降级为无标签",
-                            );
+                            (self.on_log)("warn", "[标签辅助] 分析引擎中断，剩余视频降级为无标签");
                             break;
                         }
                         if self.stop.is_cancelled() {
@@ -356,8 +353,7 @@ impl TaggerInjectWorker {
                         self.drain(st, sent, results, lib.as_ref());
                     }
                     // producer_done 且队列空 → 退出
-                    if pipe.producer_done.load(std::sync::atomic::Ordering::SeqCst)
-                        && q.is_empty()
+                    if pipe.producer_done.load(std::sync::atomic::Ordering::SeqCst) && q.is_empty()
                     {
                         break;
                     }
@@ -402,11 +398,12 @@ impl hammy_engine::pipeline::AuxWorker for TaggerInjectWorker {
         }
         let lib = crate::services::tagger::load_term_library_map();
         // 引擎前置启动（未停止时）：与抽帧并行加载
-        let mut stream: Option<crate::services::tagger::AnalyzeStream<'_>> = if self.stop.is_cancelled() {
-            None
-        } else {
-            self._start_engine(pipe.contexts.len())
-        };
+        let mut stream: Option<crate::services::tagger::AnalyzeStream<'_>> =
+            if self.stop.is_cancelled() {
+                None
+            } else {
+                self._start_engine(pipe.contexts.len())
+            };
         let mut sent: HashMap<usize, SentEntry> = HashMap::new();
         let mut results: Map<String, Value> = Map::new();
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -428,12 +425,11 @@ impl hammy_engine::pipeline::AuxWorker for TaggerInjectWorker {
             ctx.fail_remaining(Some("tagger"));
         }
         if !results.is_empty() {
-            (self.save_fn)(&results);
+            if let Err(e) = (self.save_fn)(&results) {
+                (self.on_log)("err", &format!("[标签辅助] 标签结果落盘失败: {e}"));
+            }
         }
-        let ok_n = results
-            .values()
-            .filter(|r| !truthy(r.get("error")))
-            .count();
+        let ok_n = results.values().filter(|r| !truthy(r.get("error"))).count();
         if !results.is_empty() && !self.stop.is_cancelled() {
             log::debug!("[标签辅助] 集成完成：成功 {ok_n}/{}", results.len());
         }

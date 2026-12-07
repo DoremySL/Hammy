@@ -192,6 +192,9 @@ pub fn manual_rename(
     }
     if use_regex && (mode == "remove" || mode == "replace") && !text.trim().is_empty() {
         // Python: re.compile(text) 校验
+        if let Err(e) = hammy_engine::naming::check_python_regex(text) {
+            return json!({"ok": false, "error": format!("正则表达式错误: {e}")});
+        }
         if let Err(e) = fancy_regex::Regex::new(text) {
             return json!({"ok": false, "error": format!("正则表达式错误: {e}")});
         }

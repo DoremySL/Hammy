@@ -578,9 +578,8 @@ pub fn scan_full(base: &Path) -> Vec<ModelEntry> {
         let pstr = join_dir_key(&base_key, &rel_path_str(&base_norm, e.path()));
         all_gguf.push((pstr, name));
     }
-    // Python sorted(rglob)：PureWindowsPath 按 normcase 小写化比较——
-    // Rust 以 lowercase 键稳定排序对位（平局保持遍历序）
-    all_gguf.sort_by_key(|a| a.0.to_lowercase());
+    // Python sorted(rglob)：PureWindowsPath 逐段 normcase 比较
+    all_gguf.sort_by_key(|a| path_sort_key(&a.0));
     // Python mmprojs_all 为普通字符串排序（大小写敏感，与 Path 排序独立）
     let mut mmprojs_all: Vec<String> = all_gguf
         .iter()
@@ -637,6 +636,15 @@ fn join_dir_key(base_key: &str, rel: &str) -> String {
     } else {
         format!("{base_key}\\{rel}")
     }
+}
+
+/// Python PureWindowsPath 比较键：分隔符归一 + 逐段小写。
+fn path_sort_key(p: &str) -> Vec<String> {
+    p.replace('/', "\\")
+        .split('\\')
+        .filter(|s| !s.is_empty())
+        .map(str::to_lowercase)
+        .collect()
 }
 
 /// Python `str(p.relative_to(base))`：Windows 相对路径以 `\` 连接。
@@ -1288,7 +1296,7 @@ mod tests {
     fn test_truncated_kv_region() {
         let data = gguf_bytes(&[("general.name", 8, str_payload("x"))], 3);
         let mut head = data;
-        // Python struct.pack_into("<Q", head, 16, 5) 对位：kv_count 改为 5 模拟截断
+        // Python struct.pack_into("<Q", head, 16, 5) 对位：kv_count 设为 5 模拟截断
         head[16..24].copy_from_slice(&5u64.to_le_bytes());
         let td = tempfile::tempdir().unwrap();
         let p = td.path().join("x.gguf");

@@ -169,6 +169,134 @@ pub fn rmtree_ignore_errors(path: impl AsRef<Path>) {
 //
 // Python 对位 `safe_int/safe_float`：失败返回 default；需区分「值为 0」与「字段缺失」时用 *_opt 变体。
 
+/// Python 十进制数字（Unicode Nd，含全角）→ 0..9。
+pub fn py_decimal(c: char) -> Option<u32> {
+    match c {
+        '0'..='9' => return Some(c as u32 - '0' as u32),
+        '０'..='９' => return Some(c as u32 - '０' as u32),
+        _ => {}
+    }
+    // Unicode Nd 块（每块 10 位；数学数字块为连续 50 位）
+    const ND_BLOCKS: [(u32, u32); 62] = [
+        (0x0660, 0x0669),
+        (0x06F0, 0x06F9),
+        (0x07C0, 0x07C9),
+        (0x0966, 0x096F),
+        (0x09E6, 0x09EF),
+        (0x0A66, 0x0A6F),
+        (0x0AE6, 0x0AEF),
+        (0x0B66, 0x0B6F),
+        (0x0BE6, 0x0BEF),
+        (0x0C66, 0x0C6F),
+        (0x0CE6, 0x0CEF),
+        (0x0D66, 0x0D6F),
+        (0x0DE6, 0x0DEF),
+        (0x0E50, 0x0E59),
+        (0x0ED0, 0x0ED9),
+        (0x0F20, 0x0F29),
+        (0x1040, 0x1049),
+        (0x1090, 0x1099),
+        (0x17E0, 0x17E9),
+        (0x1810, 0x1819),
+        (0x1946, 0x194F),
+        (0x19D0, 0x19D9),
+        (0x1A80, 0x1A89),
+        (0x1A90, 0x1A99),
+        (0x1B50, 0x1B59),
+        (0x1BB0, 0x1BB9),
+        (0x1C40, 0x1C49),
+        (0x1C50, 0x1C59),
+        (0xA620, 0xA629),
+        (0xA8D0, 0xA8D9),
+        (0xA900, 0xA909),
+        (0xA9D0, 0xA9D9),
+        (0xA9F0, 0xA9F9),
+        (0xAA50, 0xAA59),
+        (0xABF0, 0xABF9),
+        (0x104A0, 0x104A9),
+        (0x10D30, 0x10D39),
+        (0x11066, 0x1106F),
+        (0x110F0, 0x110F9),
+        (0x11136, 0x1113F),
+        (0x111D0, 0x111D9),
+        (0x112F0, 0x112F9),
+        (0x11450, 0x11459),
+        (0x114D0, 0x114D9),
+        (0x11650, 0x11659),
+        (0x116C0, 0x116C9),
+        (0x11730, 0x11739),
+        (0x118E0, 0x118E9),
+        (0x11950, 0x11959),
+        (0x11C50, 0x11C59),
+        (0x11D50, 0x11D59),
+        (0x11DA0, 0x11DA9),
+        (0x11F50, 0x11F59),
+        (0x16A60, 0x16A69),
+        (0x16AC0, 0x16AC9),
+        (0x16B50, 0x16B59),
+        (0x1D7CE, 0x1D7FF),
+        (0x1E140, 0x1E149),
+        (0x1E2F0, 0x1E2F9),
+        (0x1E4F0, 0x1E4F9),
+        (0x1E950, 0x1E959),
+        (0x1FBF0, 0x1FBF9),
+    ];
+    let u = c as u32;
+    ND_BLOCKS
+        .iter()
+        .find(|(a, b)| (*a..=*b).contains(&u))
+        .map(|(a, _)| (u - a) % 10)
+}
+
+/// Python `int(str)` 对位：允许首尾空白、符号、数字间单个下划线、Unicode 十进制数字。
+pub fn py_int_str(s: &str) -> Option<i64> {
+    let s = py_trim(s);
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    if let Some(&c) = chars.peek()
+        && (c == '+' || c == '-')
+    {
+        out.push(c);
+        chars.next();
+    }
+    let mut prev_digit = false;
+    let mut any = false;
+    while let Some(c) = chars.next() {
+        if let Some(d) = py_decimal(c) {
+            out.push(char::from(b'0' + d as u8));
+            prev_digit = true;
+            any = true;
+        } else if c == '_' && prev_digit && chars.peek().is_some_and(|n| py_decimal(*n).is_some()) {
+            prev_digit = false;
+        } else {
+            return None;
+        }
+    }
+    (any && prev_digit)
+        .then(|| out.parse::<i64>().ok())
+        .flatten()
+}
+
+/// Python `float(str)` 对位：在 `py_int_str` 规则上允许小数点/指数与 inf/nan。
+pub fn py_float_str(s: &str) -> Option<f64> {
+    let s = py_trim(s);
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    let mut prev_digit = false;
+    while let Some(c) = chars.next() {
+        if let Some(d) = py_decimal(c) {
+            out.push(char::from(b'0' + d as u8));
+            prev_digit = true;
+        } else if c == '_' && prev_digit && chars.peek().is_some_and(|n| py_decimal(*n).is_some()) {
+            prev_digit = false;
+        } else {
+            out.push(c);
+            prev_digit = false;
+        }
+    }
+    out.parse::<f64>().ok()
+}
+
 /// Python `int(v)` 容错移植：bool → 0/1；浮点向零截断；字符串 trim 解析（不做 float 回落）；其余 → default。
 pub fn safe_int(v: &Value, default: i64) -> i64 {
     match v {
@@ -188,7 +316,7 @@ pub fn safe_int(v: &Value, default: i64) -> i64 {
                 default
             }
         }
-        Value::String(s) => s.trim().parse::<i64>().unwrap_or(default),
+        Value::String(s) => py_int_str(s).unwrap_or(default),
         _ => default,
     }
 }
@@ -198,7 +326,7 @@ pub fn safe_float(v: &Value, default: f64) -> f64 {
     match v {
         Value::Bool(b) => f64::from(i32::from(*b)),
         Value::Number(n) => n.as_f64().unwrap_or(default),
-        Value::String(s) => s.trim().parse::<f64>().unwrap_or(default),
+        Value::String(s) => py_float_str(s).unwrap_or(default),
         _ => default,
     }
 }
@@ -219,7 +347,7 @@ pub fn safe_int_opt(v: Option<&Value>) -> Option<i64> {
             }
         }
         // int("")/int("x")/int("5.0") 均抛 ValueError → None（不落 default 兜底）
-        Some(Value::String(s)) => s.trim().parse::<i64>().ok(),
+        Some(Value::String(s)) => py_int_str(s),
         _ => None, // int(数组/对象) → TypeError
     }
 }
@@ -230,7 +358,7 @@ pub fn safe_float_opt(v: Option<&Value>) -> Option<f64> {
         None | Some(Value::Null) => None, // float(None) → TypeError
         Some(Value::Bool(b)) => Some(f64::from(i32::from(*b))),
         Some(Value::Number(n)) => n.as_f64(), // 数值恒可转（i64/u64→f64 有损但成功）
-        Some(Value::String(s)) => s.trim().parse::<f64>().ok(),
+        Some(Value::String(s)) => py_float_str(s),
         _ => None, // float(数组/对象) → TypeError
     }
 }
@@ -286,6 +414,14 @@ pub fn python_round(x: f64) -> i64 {
         let fi = f as i64;
         if fi % 2 == 0 { fi } else { fi + 1 }
     }
+}
+
+/// Python `round(x, 3)` 对位：按十进制正确舍入（非 scaled 乘除）。
+pub fn py_round3(x: f64) -> f64 {
+    if !x.is_finite() {
+        return x;
+    }
+    format!("{x:.3}").parse().unwrap_or(x)
 }
 
 // ═══ 路径归一 ══════════════════════════════════════════════════
@@ -404,9 +540,45 @@ pub fn normpath(path: &str) -> String {
     format!("{drive}{slashes}{joined}")
 }
 
-/// Python `os.path.normcase`（Windows）：小写 + 分隔符归一。
+/// Python `os.path.normcase`（Windows）：LCMapStringEx 小写 + 分隔符归一。
+#[cfg(windows)]
 pub fn normcase(s: &str) -> String {
-    s.to_lowercase().replace('/', "\\")
+    use windows_sys::Win32::Globalization::{
+        LCMAP_LOWERCASE, LCMapStringEx, LOCALE_NAME_INVARIANT,
+    };
+    let src: Vec<u16> = s.encode_utf16().collect();
+    let map = |dst: *mut u16, cap: i32| unsafe {
+        LCMapStringEx(
+            LOCALE_NAME_INVARIANT,
+            LCMAP_LOWERCASE,
+            src.as_ptr(),
+            src.len() as i32,
+            dst,
+            cap,
+            std::ptr::null(),
+            std::ptr::null(),
+            0,
+        )
+    };
+    let len = map(std::ptr::null_mut(), 0);
+    let lower = if len > 0 {
+        let mut dst = vec![0u16; len as usize];
+        let n = map(dst.as_mut_ptr(), len);
+        if n > 0 {
+            String::from_utf16_lossy(&dst[..n as usize])
+        } else {
+            s.to_lowercase()
+        }
+    } else {
+        s.to_lowercase()
+    };
+    lower.replace('/', "\\")
+}
+
+/// 非 Windows：Python `posixpath.normcase` 为恒等映射。
+#[cfg(not(windows))]
+pub fn normcase(s: &str) -> String {
+    s.to_string()
 }
 
 /// Python 对位 `os.path.normcase(os.path.normpath(p))`。
@@ -499,6 +671,33 @@ mod tests {
         assert_eq!(safe_float(&json!("  1.5  "), 0.0), 1.5);
         assert_eq!(safe_float(&json!("1e400"), 0.0), f64::INFINITY);
         assert_eq!(safe_float(&json!(""), 9.5), 9.5);
+    }
+
+    #[test]
+    fn py_number_str_parsing() {
+        assert_eq!(py_int_str("5_0"), Some(50));
+        assert_eq!(py_int_str("１２３"), Some(123));
+        assert_eq!(py_int_str("  -7  "), Some(-7));
+        assert_eq!(py_int_str("5.0"), None);
+        assert_eq!(py_int_str("_5"), None);
+        assert_eq!(py_int_str("5_"), None);
+        assert_eq!(py_float_str("5_0"), Some(50.0));
+        assert_eq!(py_float_str("１.５"), Some(1.5));
+        assert_eq!(py_float_str("inf"), Some(f64::INFINITY));
+    }
+
+    #[test]
+    fn py_round3_matches_python() {
+        assert_eq!(py_round3(1.2345), 1.234);
+        assert_eq!(py_round3(1.0005), 1.0);
+    }
+
+    /// Windows normcase 用 invariant locale 映射（与 Python os.path.normcase 一致）。
+    #[cfg(windows)]
+    #[test]
+    fn normcase_invariant_locale() {
+        assert_eq!(normcase("İ/ẞ/Σ"), "İ\\ẞ\\σ");
+        assert_eq!(normcase("A/B"), "a\\b");
     }
 
     /// Python 语义直译：`safe_int(v, None)` —— int(v) 抛异常的输入一律 None，不落 default 兜底。

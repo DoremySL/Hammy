@@ -63,12 +63,13 @@ pub fn setup_shell(app: &tauri::App) {
     };
 
     let _ = win.show();
-    bind_window_events(&win);
-    setup_tray(app);
+    // 托盘不可用时不能绑定「最小化→隐藏」，否则窗口无法恢复
+    let tray_ok = setup_tray(app);
+    bind_window_events(&win, tray_ok);
 }
 
 /// 窗口事件绑定（Python `_bind_window_events` 对位）：最小化隐藏 + 关窗确认。
-fn bind_window_events(win: &WebviewWindow) {
+fn bind_window_events(win: &WebviewWindow, hide_on_minimize: bool) {
     /// 复核在途标记：Resized 连续触发时只保留一个复核线程。
     static MINIMIZE_CHECK_PENDING: std::sync::atomic::AtomicBool =
         std::sync::atomic::AtomicBool::new(false);
@@ -76,6 +77,9 @@ fn bind_window_events(win: &WebviewWindow) {
     let win_for_events = win.clone();
     win.on_window_event(move |event| match event {
         WindowEvent::Resized(_) => {
+            if !hide_on_minimize {
+                return;
+            }
             // is_minimized 可能滞后一拍：未翻转时安排 80ms 后复核
             if win_for_events.is_minimized().unwrap_or(false) {
                 let _ = win_for_events.hide();
@@ -138,34 +142,34 @@ fn confirm_close() -> bool {
     true
 }
 
-/// 托盘（Python tray.py 对位）：显示 / 退出两项；左键触发「显示」。
-fn setup_tray(app: &tauri::App) {
+/// 托盘（Python tray.py 对位）：显示 / 退出两项；左键触发「显示」。返回是否创建成功。
+fn setup_tray(app: &tauri::App) -> bool {
     let show_item = match MenuItem::with_id(app, "show", "显示", true, None::<&str>) {
         Ok(i) => i,
         Err(e) => {
             log::warn!("[tray] 菜单构建失败，托盘未启用: {e}");
-            return;
+            return false;
         }
     };
     let quit_item = match MenuItem::with_id(app, "quit", "退出", true, None::<&str>) {
         Ok(i) => i,
         Err(e) => {
             log::warn!("[tray] 菜单构建失败，托盘未启用: {e}");
-            return;
+            return false;
         }
     };
     let sep = match PredefinedMenuItem::separator(app) {
         Ok(s) => s,
         Err(e) => {
             log::warn!("[tray] 分隔线构建失败: {e}");
-            return;
+            return false;
         }
     };
     let menu = match Menu::with_items(app, &[&show_item, &sep, &quit_item]) {
         Ok(m) => m,
         Err(e) => {
             log::warn!("[tray] 菜单组装失败，托盘未启用: {e}");
-            return;
+            return false;
         }
     };
 
@@ -179,7 +183,13 @@ fn setup_tray(app: &tauri::App) {
             "show" => show_main_window(app),
             "quit" => {
                 log::info!("[tray] 用户请求退出");
-                app.exit(0);
+                match app.get_webview_window("main") {
+                    // 走 CloseRequested 流程（含处理中确认）
+                    Some(win) => {
+                        let _ = win.close();
+                    }
+                    None => app.exit(0),
+                }
             }
             _ => {}
         })
@@ -198,9 +208,11 @@ fn setup_tray(app: &tauri::App) {
         None => builder,
     };
     if let Err(e) = builder.build(app) {
-        // Python pystray 缺席降级同款：只告警不阻断
+        // 托盘启动失败：普通最小化，不隐藏窗口
         log::warn!("[tray] 托盘启动失败，降级为普通最小化: {e}");
+        return false;
     }
+    true
 }
 
 /// 进程退出回调：Exit 时统一清理。

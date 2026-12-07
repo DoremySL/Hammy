@@ -1,7 +1,7 @@
 //! 对话框类与 shell 集成命令（api_call 二级分发表，覆盖 8 个 Python API；真值源 api_mixins/）。
 
 use serde_json::{json, Value};
-use tauri::AppHandle;
+use tauri::{AppHandle, Manager};
 use tauri_plugin_dialog::DialogExt;
 
 use crate::services::env;
@@ -9,7 +9,7 @@ use crate::services::prompts;
 
 // ═══ 二级分发表（api_ext） ═══════════════════════════════════════════
 
-/// 方法名清单（与 `dispatch_ext` 的 match 分支一一对应，新增两处同步）。
+/// 方法名清单（与 `dispatch_ext` 的 match 分支一一对应，两处需同步）。
 pub const EXT_METHODS: &[&str] = &[
     "pick_files",
     "pick_folders",
@@ -165,15 +165,23 @@ fn arg_str_list(args: &[Value], idx: usize, name: &str) -> Result<Vec<String>, S
 
 // ═══ 文件/文件夹选择对话框（Python system.py `pick_files` / `pick_folders`） ═══
 
+/// 主窗存在时作为对话框 owner（模态化，Python WinForms owner 对位）。
+fn file_dialog(app: &AppHandle) -> tauri_plugin_dialog::FileDialogBuilder<tauri::Wry> {
+    let builder = app.dialog().file();
+    match app.get_webview_window("main") {
+        Some(win) => builder.set_parent(&win),
+        None => builder,
+    }
+}
+
 /// `pick_files` 命令体（Python system.py `pick_files` 对位）。
 fn pick_files_cmd(app: &AppHandle) -> Result<Value, String> {
     let exts = video_filter_exts();
     let ext_refs: Vec<&str> = exts.iter().map(String::as_str).collect();
-    let picked = app
-        .dialog()
-        .file()
+    let label = format!("视频文件 ({})", env::video_filter_glob());
+    let picked = file_dialog(app)
         .set_directory(initial_dir())
-        .add_filter("视频文件", &ext_refs)
+        .add_filter(&label, &ext_refs)
         .blocking_pick_files();
     let paths = match picked {
         None => return Ok(json!([])),
@@ -189,9 +197,7 @@ fn pick_files_cmd(app: &AppHandle) -> Result<Value, String> {
 
 /// `pick_folders` 命令体（Python system.py:89-96 对位）。
 fn pick_folders_cmd(app: &AppHandle) -> Result<Value, String> {
-    let picked = app
-        .dialog()
-        .file()
+    let picked = file_dialog(app)
         .set_directory(initial_dir())
         .blocking_pick_folders();
     let paths = match picked {
@@ -221,11 +227,9 @@ fn filepath_list_to_strings(list: Vec<tauri_plugin_dialog::FilePath>) -> Vec<Str
 
 /// `import_term_library` 命令体（Python config_presets.py 对位，文案逐字）。
 fn import_term_library_cmd(app: &AppHandle) -> Result<Value, String> {
-    let picked = app
-        .dialog()
-        .file()
+    let picked = file_dialog(app)
         .set_directory(initial_dir())
-        .add_filter("JSON 文件", &["json"])
+        .add_filter("JSON 文件 (*.json)", &["json"])
         .blocking_pick_file();
     let Some(fp) = picked else {
         return Ok(json!({"ok": false, "cancelled": true}));
@@ -261,12 +265,10 @@ fn import_term_library_cmd(app: &AppHandle) -> Result<Value, String> {
 fn export_term_library_cmd(app: &AppHandle, args: &[Value]) -> Result<Value, String> {
     // 已知名参数错先于对话框报 Some(Err)（任务契约）
     let items = args.first().cloned().ok_or("缺少 items 参数")?;
-    let picked = app
-        .dialog()
-        .file()
+    let picked = file_dialog(app)
         .set_directory(initial_dir())
         .set_file_name("term_library.json")
-        .add_filter("JSON 文件", &["json"])
+        .add_filter("JSON 文件 (*.json)", &["json"])
         .blocking_save_file();
     let Some(fp) = picked else {
         return Ok(json!({"ok": false, "cancelled": true}));

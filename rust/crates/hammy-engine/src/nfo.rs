@@ -11,10 +11,14 @@ use serde_json::Value;
 use crate::naming::parse_creation_time;
 use crate::utils::to_long_path;
 
-/// XML 1.0 不允许的字符：U+0000-U+001F 中除 tab(0x09)、LF(0x0a)、CR(0x0d) 外
+/// XML 1.0 不允许的字符：U+0000-U+001F 中除 tab(0x09)、LF(0x0a)、CR(0x0d) 外，及 U+FFFE/U+FFFF
 fn is_illegal_xml_char(c: char) -> bool {
     let u = c as u32;
-    (u <= 0x08) || (0x0b..=0x0c).contains(&u) || (0x0e..=0x1f).contains(&u)
+    (u <= 0x08)
+        || (0x0b..=0x0c).contains(&u)
+        || (0x0e..=0x1f).contains(&u)
+        || u == 0xFFFE
+        || u == 0xFFFF
 }
 
 fn _safe_xml_text(text: &str) -> String {

@@ -192,12 +192,16 @@ pub(crate) fn fetch_json(url: &str, cancel: Option<&dyn CancelFlag>) -> Result<V
             body: None,
         };
         let outcome: Result<Value, (bool, String)> = match dl.urlopen_once(&req, 20) {
-            Ok(mut resp) => resp.read_body().map_err(|e| (true, e.to_string())).and_then(
-                |body| {
+            Ok(mut resp) => {
+                let body = match cancel {
+                    Some(c) => resp.read_body_cancellable(c),
+                    None => resp.read_body(),
+                };
+                body.map_err(|e| (true, e.to_string())).and_then(|body| {
                     serde_json::from_slice(&body)
                         .map_err(|e| (true, format!("响应 JSON 解析失败: {e}")))
-                },
-            ),
+                })
+            }
             Err(e @ HttpSeamError::Http { code, .. }) => {
                 // Python 对位 `if (e.code < 500 and e.code != 429) or attempt >= 3: raise`
                 let retryable = !(code < 500 && code != 429);
@@ -1111,9 +1115,7 @@ pub fn install(
             return cancelled_result(&e, &log);
         }
         if !proxy.is_empty() {
-            log(&format!(
-                "下载将使用加速代理：{proxy}"
-            ));
+            log(&format!("下载将使用加速代理：{proxy}"));
         }
 
         let mut items: Vec<Value> = vec![json!({
@@ -1351,17 +1353,19 @@ fn model_layers(model_path: &Path) -> i64 {
     hammy_infra::gguf::extract_model_info(&meta).layers
 }
 
+/// 连接 host:port：遍历全部解析地址，IPv4 优先（Python AF_INET 口径）。
+fn connect_first(host: &str, port: u16, timeout: Duration) -> Option<TcpStream> {
+    use std::net::ToSocketAddrs;
+    let mut addrs: Vec<_> = (host, port).to_socket_addrs().ok()?.collect();
+    addrs.sort_by_key(|a| !a.is_ipv4());
+    addrs
+        .iter()
+        .find_map(|a| TcpStream::connect_timeout(a, timeout).ok())
+}
+
 /// 端口占用预检：connect 成功 = 已有监听者；异常情况视为无法判定。
 pub fn port_in_use(host: &str, port: i64) -> bool {
-    use std::net::ToSocketAddrs;
-    let addr = match (host, port as u16).to_socket_addrs() {
-        Ok(mut it) => match it.next() {
-            Some(a) => a,
-            None => return false,
-        },
-        Err(_) => return false,
-    };
-    TcpStream::connect_timeout(&addr, Duration::from_millis(500)).is_ok()
+    connect_first(host, port as u16, Duration::from_millis(500)).is_some()
 }
 
 /// 宽松转 int；失败返回 default（Python `_to_int`）。
@@ -1617,11 +1621,13 @@ fn reader_thread(
     out_tail: Option<OutTail>,
 ) {
     loop {
-        let mut line = String::new();
-        match pipe.read_line(&mut line) {
+        let mut buf = Vec::new();
+        match pipe.read_until(b'\n', &mut buf) {
             Ok(0) | Err(_) => break,
             Ok(_) => {}
         }
+        // 非 UTF-8 字节按替换字符读入，避免读取线程提前退出
+        let line = String::from_utf8_lossy(&buf);
         let s = line.trim();
         if s.is_empty() {
             continue;
@@ -1725,15 +1731,7 @@ fn wait_for_health(
 }
 
 fn health_ok(host: &str, port: i64) -> bool {
-    use std::net::ToSocketAddrs;
-    let Some(addr) = (host, port as u16)
-        .to_socket_addrs()
-        .ok()
-        .and_then(|mut it| it.next())
-    else {
-        return false;
-    };
-    let Ok(mut s) = TcpStream::connect_timeout(&addr, Duration::from_secs(2)) else {
+    let Some(mut s) = connect_first(host, port as u16, Duration::from_secs(2)) else {
         return false;
     };
     let _ = s.set_read_timeout(Some(Duration::from_secs(2)));

@@ -1,7 +1,7 @@
 //! GPU 检测与 CUDA 档位推荐（Python gui_app/installer.py 检测部分对位）。
 
 use std::process::{Command, Stdio};
-use std::sync::{LazyLock, Mutex};
+use std::sync::LazyLock;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[cfg(windows)]
@@ -234,9 +234,6 @@ pub fn recommend_cuda(cuda_max: &str) -> String {
 
 // ═══ TTL 缓存 ═══════════════════════════════════════════════════
 
-/// Python `detect_gpu_cached(ttl=60.0)` 的默认 TTL。
-pub const DETECT_TTL_SEC: f64 = 60.0;
-
 /// TTL 缓存（Python `_GPU_CACHE` 对位；测试可用局部实例）。
 #[derive(Debug, Default)]
 pub struct GpuTtlCache {
@@ -261,21 +258,6 @@ impl GpuTtlCache {
         }
         self.data.clone().expect("just populated")
     }
-}
-
-static GPU_CACHE: LazyLock<Mutex<GpuTtlCache>> = LazyLock::new(|| Mutex::new(GpuTtlCache::new()));
-
-/// Python 对位 `detect_gpu_cached(ttl=60.0)`：带 TTL 缓存的 detect_gpu。
-pub fn detect_gpu_cached(ttl: f64) -> GpuInfo {
-    detect_gpu_cached_with(&RealNvidiaSmiRunner, ttl)
-}
-
-/// [`detect_gpu_cached`] 的测试 seam 版。
-pub fn detect_gpu_cached_with(runner: &dyn NvidiaSmiRunner, ttl: f64) -> GpuInfo {
-    GPU_CACHE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get_or_detect(runner, ttl)
 }
 
 // ═══ Tensor Core 判定 ═══════════════════════════════════════════

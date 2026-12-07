@@ -28,7 +28,11 @@ fn mime(rel: &str) -> &'static str {
 /// 解析 URI 路径 → `(文件字节, Content-Type)`；拒绝 `..`/越界路径（穿越防护），缺失 → None（404）。
 pub fn resolve(uri_path: &str) -> Option<(Vec<u8>, String)> {
     let rel = uri_path.trim_start_matches('/');
-    let rel = if rel.is_empty() { "index_tauri.html" } else { rel };
+    let rel = if rel.is_empty() {
+        "index_tauri.html"
+    } else {
+        rel
+    };
     if rel.split(['/', '\\']).any(|seg| seg == "..") {
         return None;
     }

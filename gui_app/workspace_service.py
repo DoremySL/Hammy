@@ -18,7 +18,7 @@ from .workspace_store import (
     get_history_by_id,
     update_adhoc_path,
 )
-from batch_rename.utils import norm_path, path_exists, to_long_path
+from batch_rename.utils import norm_path, os_error_text, path_exists, to_long_path
 from batch_rename.video import clear_probe_cache as clear_kf_probe_cache
 
 
@@ -72,7 +72,7 @@ def restore_video(vid: str) -> Dict[str, Any]:
                         f"请手动移动文件：\n  {new_path}\n  → {original_path}"
                     ),
                 }
-            return {"ok": False, "message": f"重命名失败: {e}"}
+            return {"ok": False, "message": f"重命名失败: {os_error_text(e)}"}
 
         # 字幕等附件跟随还原（.srt/.zh.srt 改回原名；NFO 由下方删除逻辑处理）
         try:

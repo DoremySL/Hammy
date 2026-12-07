@@ -1,4 +1,4 @@
-"""runner._build_transcribe_meta_map：已有 SRT → 辅助上下文块（缺失视频由 ASR worker 交付）。"""
+"""runner 辅助上下文 map：已有 SRT / 标签存储 → 注入上下文，损坏数据降级跳过。"""
 import json
 import sys
 import tempfile
@@ -75,6 +75,36 @@ class TestBuildTranscribeMetaMap(unittest.TestCase):
         vp = "C:/c.mp4"
         self._write_srt(vp, "")
         r = self._make_runner()._build_transcribe_meta_map([vp], EXP)
+        self.assertEqual(r, {})
+
+    def test_non_utf8_srt_skipped_others_kept(self):
+        bad, good = "C:/bad.mp4", "C:/good.mp4"
+        self._write_srt(good)
+        (self.srt_dir / f"{stable_id(bad)}.srt").write_bytes(b"\xff\xfe\x00")
+        r = self._make_runner()._build_transcribe_meta_map([bad, good], EXP)
+        self.assertNotIn(bad, r)
+        self.assertIn(good, r)
+
+    def test_non_dict_transcripts_store_ignored(self):
+        vp = "C:/a.mp4"
+        self._write_srt(vp)
+        self.tx_file.parent.mkdir(parents=True, exist_ok=True)
+        self.tx_file.write_text("[]", encoding="utf-8")
+        r = self._make_runner()._build_transcribe_meta_map([vp], EXP)
+        self.assertIn("【语音辅助参考】", r[vp])
+        self.assertNotIn("- 语言:", r[vp])
+
+
+class TestBuildTaggerMetaMapCorrupt(unittest.TestCase):
+    """非 dict 的标签存储按空处理，不中断批量。"""
+
+    def test_non_dict_tags_store_ignored(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        f = Path(tmp.name) / "tags.json"
+        f.write_text("[]", encoding="utf-8")
+        with mock.patch("gui_app.workspace_paths.TAGGER_TAGS_FILE", f):
+            r = PipelineRunner()._build_tagger_meta_map(["C:/a.mp4"], {"enabled": True})
         self.assertEqual(r, {})
 
 

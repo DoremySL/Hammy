@@ -87,9 +87,9 @@ pub enum DownloadError {
     /// Python 对位 `ChunkedFallback`：分片下载不可用（服务端忽略 Range），回退单流。
     #[error("分片下载不可用，回退单流")]
     ChunkedFallback,
-    /// Python 对位私有 `_SegmentIncomplete`：单段未下满即连接提前关闭，触发该段重试。
-    #[error("单段未下满即连接提前关闭，触发该段重试")]
-    SegmentIncomplete,
+    /// Python 对位私有 `_SegmentIncomplete`：连接提前关闭/速度过低，触发该段重试。
+    #[error("{0}")]
+    SegmentIncomplete(String),
 }
 
 // ═══ HTTP seam（设计决策注入点） ════════════════════════════════
@@ -143,15 +143,40 @@ impl HttpResponse {
     pub fn read_body(&mut self) -> std::io::Result<Vec<u8>> {
         let mut v = Vec::new();
         self.reader.read_to_end(&mut v)?;
-        if v.len() >= 2 && v[0] == 0x1f && v[1] == 0x8b {
-            let mut out = Vec::new();
-            let mut dec = flate2::read::GzDecoder::new(&v[..]);
-            if dec.read_to_end(&mut out).is_ok() {
-                return Ok(out);
-            }
-        }
-        Ok(v)
+        Ok(decode_gzip_if_needed(v))
     }
+
+    /// 可取消读体：每块之间检查取消（Python `start_cancel_watcher` 对位）。
+    pub fn read_body_cancellable(&mut self, cancel: &dyn CancelFlag) -> std::io::Result<Vec<u8>> {
+        let mut v = Vec::new();
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            if cancel.is_cancelled() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Interrupted,
+                    "已取消",
+                ));
+            }
+            let n = self.reader.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            v.extend_from_slice(&buf[..n]);
+        }
+        Ok(decode_gzip_if_needed(v))
+    }
+}
+
+/// gzip 魔数兜底解压。
+fn decode_gzip_if_needed(v: Vec<u8>) -> Vec<u8> {
+    if v.len() >= 2 && v[0] == 0x1f && v[1] == 0x8b {
+        let mut out = Vec::new();
+        let mut dec = flate2::read::GzDecoder::new(&v[..]);
+        if dec.read_to_end(&mut out).is_ok() {
+            return out;
+        }
+    }
+    v
 }
 
 /// HTTP 执行 seam（Python 测试 `mock.patch("urllib.request.urlopen")` 的注入对位）。
@@ -216,25 +241,33 @@ impl Read for PumpReader {
             }
             return Ok(n);
         }
-        match self.rx.recv_timeout(self.timeout) {
-            Ok(Ok(chunk)) => {
-                let n = chunk.len().min(buf.len());
-                buf[..n].copy_from_slice(&chunk[..n]);
-                if n < chunk.len() {
-                    self.leftover = chunk;
-                    self.off = n;
+        // 短轮询等待：取消检查最迟在下一个 read 生效，不活动超时口径不变
+        let deadline = std::time::Instant::now() + self.timeout;
+        loop {
+            let wait = deadline.saturating_duration_since(std::time::Instant::now());
+            if wait.is_zero() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "读取响应体超时（不活动）",
+                ));
+            }
+            match self.rx.recv_timeout(wait.min(Duration::from_millis(200))) {
+                Ok(Ok(chunk)) => {
+                    let n = chunk.len().min(buf.len());
+                    buf[..n].copy_from_slice(&chunk[..n]);
+                    if n < chunk.len() {
+                        self.leftover = chunk;
+                        self.off = n;
+                    }
+                    return Ok(n);
                 }
-                Ok(n)
+                Ok(Err(e)) => {
+                    self.failed = Some(std::io::Error::new(e.kind(), e.to_string()));
+                    return Err(std::io::Error::new(e.kind(), e.to_string()));
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(0), // EOF
             }
-            Ok(Err(e)) => {
-                self.failed = Some(std::io::Error::new(e.kind(), e.to_string()));
-                Err(std::io::Error::new(e.kind(), e.to_string()))
-            }
-            Err(mpsc::RecvTimeoutError::Timeout) => Err(std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                "读取响应体超时（不活动）",
-            )),
-            Err(mpsc::RecvTimeoutError::Disconnected) => Ok(0), // EOF
         }
     }
 }
@@ -385,11 +418,7 @@ fn default_disk_free() -> DiskFreeFn {
             let ok = unsafe {
                 GetDiskFreeSpaceExW(wide.as_ptr(), &mut quota_free, &mut total, &mut total_free)
             };
-            if ok != 0 {
-                Some(total_free)
-            } else {
-                None
-            }
+            if ok != 0 { Some(total_free) } else { None }
         }
         #[cfg(not(windows))]
         {
@@ -744,7 +773,10 @@ fn delete_sibling_parts(dest_path: &Path) {
     let Some(parent) = dest_path.parent() else {
         return;
     };
-    let prefix = format!("{}.part", dest_path.file_name().unwrap_or_default().to_string_lossy());
+    let prefix = format!(
+        "{}.part",
+        dest_path.file_name().unwrap_or_default().to_string_lossy()
+    );
     if let Ok(rd) = std::fs::read_dir(parent) {
         for e in rd.flatten() {
             let name = e.file_name();
@@ -1558,7 +1590,10 @@ impl Downloader {
                 if dt >= SPEED_WINDOW {
                     let speed = (downloaded - speed_n0) as f64 / dt;
                     if speed < MIN_SPEED && slow_kick {
-                        return Err(DownloadError::SegmentIncomplete);
+                        return Err(DownloadError::SegmentIncomplete(format!(
+                            "速度过低 {}/s",
+                            eng_utils::fmt_size(speed)
+                        )));
                     }
                     speed_t0 = std::time::Instant::now();
                     speed_n0 = downloaded;
@@ -2022,9 +2057,7 @@ impl Downloader {
                             }
                             // Python 对位：非 416 4xx（除 408/429）_retriable=false → 立即上抛
                             Ok(Err(HttpSeamError::Http { code, .. }))
-                                if (400..500).contains(&code)
-                                    && code != 408
-                                    && code != 429 =>
+                                if (400..500).contains(&code) && code != 408 && code != 429 =>
                             {
                                 break Err(DownloadError::Http(format!(
                                     "分片下载失败: {filename}（段 {idx}: HTTP {code}）"
@@ -2064,7 +2097,9 @@ impl Downloader {
                         let want = (DOWNLOAD_CHUNK as u64).min(seg_bytes - written) as usize;
                         let chunk = resp.read_chunk(want).map_err(io_to_net)?;
                         if chunk.is_empty() {
-                            return Err(DownloadError::SegmentIncomplete);
+                            return Err(DownloadError::SegmentIncomplete(
+                                "连接提前关闭".to_string(),
+                            ));
                         }
                         wfd.write_all(&chunk).map_err(io_to_net)?;
                         written += chunk.len() as u64;
@@ -2072,7 +2107,10 @@ impl Downloader {
                         if dt >= SPEED_WINDOW {
                             let speed = (written - speed_n0) as f64 / dt;
                             if speed < MIN_SPEED && attempt < DEFAULT_RETRIES {
-                                return Err(DownloadError::SegmentIncomplete);
+                                return Err(DownloadError::SegmentIncomplete(format!(
+                                    "速度过低 {}/s",
+                                    eng_utils::fmt_size(speed)
+                                )));
                             }
                             speed_t0 = std::time::Instant::now();
                             speed_n0 = written;
@@ -2208,10 +2246,7 @@ impl Downloader {
                         CHUNK_TIMEOUT,
                     ) {
                         Err(DownloadError::ChunkedFallback) => {
-                            log(&format!(
-                                "  分片不可用，回退单流: {}",
-                                ent.display
-                            ));
+                            log(&format!("  分片不可用，回退单流: {}", ent.display));
                             self.download_file(
                                 &ent.url,
                                 &ent.dest,

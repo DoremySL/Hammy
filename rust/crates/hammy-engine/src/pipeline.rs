@@ -17,9 +17,9 @@ use crate::env::SEP_INDENT;
 use crate::failed::move_to_failed;
 use crate::naming::{build_new_stem, rename_video};
 use crate::nfo::write_nfo;
-use crate::similarity::CancelFlag;
 #[cfg(test)]
 use crate::similarity::AtomicCancel;
+use crate::similarity::CancelFlag;
 use crate::stats::{AI_FAILURE_THRESHOLD, CIRCUIT_WINDOW_SEC, Circuit, PipelineStats, StatKey};
 use crate::subprocess::SubprocessRunner;
 use crate::term_recall::{Mode, TagItem, TermRecall};
@@ -160,18 +160,12 @@ impl TaskContext {
 
     /// Python 对位 `queued` 标志。
     pub fn queued(&self) -> bool {
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .queued
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).queued
     }
 
     /// 投递进就绪队列后置位（on_ready 内调用）。
     pub fn mark_queued(&self) {
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .queued = true;
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).queued = true;
     }
 
     /// 阶段是否尚未终态。Python 对位 `stage_pending`。
@@ -279,10 +273,7 @@ impl TaskContext {
 
     /// 取走帧数据（LLM 消费用；Python 先读后 release 置 None，此处等价取走）。
     pub fn take_frames(&self) -> Option<Vec<Frame>> {
-        self.frames
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
+        self.frames.lock().unwrap_or_else(|e| e.into_inner()).take()
     }
 }
 
@@ -452,14 +443,14 @@ impl FrameProducer {
                 return false;
             }
             if sem.try_acquire() {
-                ctx.state
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .aux_slot = true;
+                ctx.state.lock().unwrap_or_else(|e| e.into_inner()).aux_slot = true;
                 return true;
             }
             if Instant::now() > deadline {
-                error!("辅助限速额度等待超过 {:.0} 秒，强制停止管线。", self.ai_secs);
+                error!(
+                    "辅助限速额度等待超过 {:.0} 秒，强制停止管线。",
+                    self.ai_secs
+                );
                 self.stop.cancel();
                 return false;
             }
@@ -805,7 +796,16 @@ impl AIWorker {
         self.stats
             .record_failure(self.stop.as_ref(), "抽帧失败", Circuit::Frame);
         // 抽帧失败回调：status="frame_error"
-        self.emit_file_done(vp, vp, "frame_error", &VideoMeta::default(), "", "", &[], None);
+        self.emit_file_done(
+            vp,
+            vp,
+            "frame_error",
+            &VideoMeta::default(),
+            "",
+            "",
+            &[],
+            None,
+        );
         format!("{name} — 抽帧失败{}", Self::move_failed_hint())
     }
 
@@ -874,9 +874,7 @@ impl AIWorker {
                     // Python 对位 literal_meta=ctx.literal_meta（None 时不参与字面查询）
                     literal_meta.as_deref(),
                     // Python 对位 tagger_hits=ctx.tagger_hits
-                    &ctx.tagger_hits
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner()),
+                    &ctx.tagger_hits.lock().unwrap_or_else(|e| e.into_inner()),
                     self.slot_id,
                     self.term_recall.as_deref(),
                 );
@@ -1136,9 +1134,8 @@ impl BatchPipeline {
     fn run_workers(&mut self, stats: &Arc<PipelineStats>, videos: &[String]) -> Instant {
         let videos_len = videos.len();
         let ai_max_per_video = ai_seconds_per_video(&self.config, self.two_round());
-        let (ready_tx, ready_rx) = bounded::<Task>(
-            (self.config.ai_workers.max(1) as usize) * _TASK_QUEUE_FACTOR,
-        );
+        let (ready_tx, ready_rx) =
+            bounded::<Task>((self.config.ai_workers.max(1) as usize) * _TASK_QUEUE_FACTOR);
         // Tagger 待推理队列（tagger 阶段才建；发送端归生产者，接收端归 worker）
         let has_tagger = self.aux_stages.contains("tagger");
         let (tq_tx, tq_rx) = bounded::<Arc<TaskContext>>(_TAGGER_QUEUE_MAX);
@@ -1176,34 +1173,33 @@ impl BatchPipeline {
             let stop2 = self.stop.clone();
             let config2 = self.config.clone();
             let ctx2 = ctx.clone();
-            *ctx.on_ready.lock().unwrap_or_else(|e| e.into_inner()) =
-                Some(Arc::new(move || {
-                    let ctx = ctx2.clone();
-                    let deadline = Instant::now()
-                        + Duration::from_secs_f64(max_ai_seconds_per_video(&config2));
-                    while !stop2.is_cancelled() {
-                        match ready_tx2
-                            .send_timeout(Task::Ready(ctx.clone()), Duration::from_millis(500))
-                        {
-                            Ok(()) => {
-                                ctx.mark_queued();
-                                return;
-                            }
-                            Err(crossbeam_channel::SendTimeoutError::Timeout(_)) => {
-                                if Instant::now() > deadline {
-                                    error!("LLM 就绪队列阻塞超时，强制停止管线。");
-                                    stop2.cancel();
-                                    break;
-                                }
-                            }
-                            Err(crossbeam_channel::SendTimeoutError::Disconnected(_)) => break,
+            *ctx.on_ready.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(move || {
+                let ctx = ctx2.clone();
+                let deadline =
+                    Instant::now() + Duration::from_secs_f64(max_ai_seconds_per_video(&config2));
+                while !stop2.is_cancelled() {
+                    match ready_tx2
+                        .send_timeout(Task::Ready(ctx.clone()), Duration::from_millis(500))
+                    {
+                        Ok(()) => {
+                            ctx.mark_queued();
+                            return;
                         }
+                        Err(crossbeam_channel::SendTimeoutError::Timeout(_)) => {
+                            if Instant::now() > deadline {
+                                error!("LLM 就绪队列阻塞超时，强制停止管线。");
+                                stop2.cancel();
+                                break;
+                            }
+                        }
+                        Err(crossbeam_channel::SendTimeoutError::Disconnected(_)) => break,
                     }
-                    if stop2.is_cancelled() {
-                        stats2.inc_cancelled();
-                        ctx.release();
-                    }
-                }));
+                }
+                if stop2.is_cancelled() {
+                    stats2.inc_cancelled();
+                    ctx.release();
+                }
+            }));
             // release_hook：帧缓存额度归位（TaskContext.release 触发）
             let sem = producer.cache_sem();
             *ctx.release_hook.lock().unwrap_or_else(|e| e.into_inner()) =
@@ -1224,7 +1220,11 @@ impl BatchPipeline {
         for (wi, worker) in self.aux_workers.iter().enumerate() {
             let view = AuxPipelineView {
                 contexts: contexts.clone(),
-                tagger_queue: if has_tagger { Some(tq_rx.clone()) } else { None },
+                tagger_queue: if has_tagger {
+                    Some(tq_rx.clone())
+                } else {
+                    None
+                },
                 producer_done: producer_done.clone(),
                 stop: self.stop.clone(),
             };
@@ -1518,8 +1518,8 @@ mod tests {
         let (tx, rx) = bounded::<Task>(4);
         let captured = Captured::new();
         let cb = captured.clone();
-        let on_file_done: OnFileDone =
-            Arc::new(move |vp, new_path, status, _info, title, _plot, tags, thumb| {
+        let on_file_done: OnFileDone = Arc::new(
+            move |vp, new_path, status, _info, title, _plot, tags, thumb| {
                 cb.calls.lock().unwrap().push((
                     vp.to_string(),
                     new_path.to_string(),
@@ -1528,7 +1528,8 @@ mod tests {
                     tags.to_vec(),
                 ));
                 cb.thumb_lookups.lock().unwrap().push(thumb.cloned());
-            });
+            },
+        );
         let worker = AIWorker::new(
             client,
             config,
@@ -1540,8 +1541,8 @@ mod tests {
             None,
             None,
             None,
-                    None,
-    );
+            None,
+        );
         (worker, stats, captured)
     }
 
@@ -1587,7 +1588,14 @@ mod tests {
 
     #[test]
     fn task_context_delivers_once_when_all_stages_complete() {
-        let ctx = Arc::new(TaskContext::new("C:/v.mp4", 0, &["tagger".to_string(), "asr".to_string()], "", None, Vec::new()));
+        let ctx = Arc::new(TaskContext::new(
+            "C:/v.mp4",
+            0,
+            &["tagger".to_string(), "asr".to_string()],
+            "",
+            None,
+            Vec::new(),
+        ));
         let deliveries = Arc::new(AtomicUsize::new(0));
         let d2 = deliveries.clone();
         let c2 = ctx.clone();
@@ -1615,7 +1623,14 @@ mod tests {
     #[test]
     fn task_context_prefill_delivered_without_on_ready() {
         // 构造期预完成（on_ready 未装配）→ delivered 置位且不触发回调
-        let ctx = Arc::new(TaskContext::new("C:/v.mp4", 0, &["asr".to_string()], "", None, Vec::new()));
+        let ctx = Arc::new(TaskContext::new(
+            "C:/v.mp4",
+            0,
+            &["asr".to_string()],
+            "",
+            None,
+            Vec::new(),
+        ));
         ctx.complete_stage("asr");
         ctx.complete_stage("frames");
         assert!(ctx.delivered());
@@ -1623,7 +1638,14 @@ mod tests {
 
     #[test]
     fn task_context_fail_remaining_scopes() {
-        let ctx = TaskContext::new("C:/v.mp4", 0, &["tagger".to_string(), "asr".to_string()], "", None, Vec::new());
+        let ctx = TaskContext::new(
+            "C:/v.mp4",
+            0,
+            &["tagger".to_string(), "asr".to_string()],
+            "",
+            None,
+            Vec::new(),
+        );
         ctx.fail_remaining(Some("tagger"));
         assert!(!ctx.stage_pending("tagger"));
         assert!(ctx.stage_pending("asr"));
@@ -1639,10 +1661,13 @@ mod tests {
         let cache_fires = Arc::new(AtomicUsize::new(0));
         let aux_fires = Arc::new(AtomicUsize::new(0));
         let cf = cache_fires.clone();
-        *ctx.release_hook.lock().unwrap() =
-            Some(Arc::new(move || { cf.fetch_add(1, Ordering::SeqCst); }));
+        *ctx.release_hook.lock().unwrap() = Some(Arc::new(move || {
+            cf.fetch_add(1, Ordering::SeqCst);
+        }));
         let af = aux_fires.clone();
-        *ctx.aux_release.lock().unwrap() = Some(Arc::new(move || { af.fetch_add(1, Ordering::SeqCst); }));
+        *ctx.aux_release.lock().unwrap() = Some(Arc::new(move || {
+            af.fetch_add(1, Ordering::SeqCst);
+        }));
         // 置位额度标志（模拟 acquire 成功）
         ctx.state.lock().unwrap().cache_slot = true;
         ctx.state.lock().unwrap().aux_slot = true;
@@ -1866,8 +1891,8 @@ mod tests {
             None,
             None,
             None,
-                    None,
-    );
+            None,
+        );
         let vp2 = dir.path().join("v2.mp4");
         std::fs::write(&vp2, b"x").unwrap();
         let mut info2 = VideoMeta::default();
@@ -1925,10 +1950,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let vp = dir.path().join("v.mp4");
         std::fs::write(&vp, b"x").unwrap();
-        let ctx = ctx_with_frames(
-            &vp.to_string_lossy(),
-            Some(vec![frame("b64")]),
-        );
+        let ctx = ctx_with_frames(&vp.to_string_lossy(), Some(vec![frame("b64")]));
         worker.process_task(ctx);
         assert_eq!(stats.to_summary(0.0).processed_count, 1);
         assert_eq!(stats.ok(), 1);
@@ -2091,8 +2113,8 @@ mod tests {
             None,
             None,
             None,
-                    None,
-    );
+            None,
+        );
         tx.send(Task::Ready(ctx_with_frames("C:/a.mp4", None)))
             .unwrap();
         tx.send(Task::Ready(ctx_with_frames("C:/b.mp4", None)))

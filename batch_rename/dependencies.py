@@ -89,6 +89,11 @@ def find_tool(name: str) -> str:
             p = winget_links / (name + ext)
             if p.exists():
                 return str(p)
+        # WinGet portable 包归档布局（Gyan.FFmpeg）
+        winget_packages = Path(os.environ.get("LOCALAPPDATA", "")) / "Microsoft" / "WinGet" / "Packages"
+        for pkg in winget_packages.glob("Gyan.FFmpeg*"):
+            for p in pkg.rglob(name + ext):
+                return str(p)
         # 常见安装路径
         for base in (
             r"C:\ffmpeg\bin",

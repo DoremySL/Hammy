@@ -51,7 +51,10 @@ pub fn init_job_object() -> bool {
     // SAFETY：CreateJobObjectW 两个参数均可为 NULL；返回的 HANDLE 由本模块独占管理。
     let h = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
     if h.is_null() {
-        eprintln!("[job_object] 初始化失败: {}", std::io::Error::last_os_error());
+        eprintln!(
+            "[job_object] 初始化失败: {}",
+            std::io::Error::last_os_error()
+        );
         s.init_failed = true;
         return false;
     }
@@ -69,7 +72,10 @@ pub fn init_job_object() -> bool {
     if ok == 0 {
         // SAFETY：h 由 CreateJobObjectW 返回，尚未托管，需立即关闭防泄漏
         unsafe { CloseHandle(h) };
-        eprintln!("[job_object] 初始化失败: {}", std::io::Error::last_os_error());
+        eprintln!(
+            "[job_object] 初始化失败: {}",
+            std::io::Error::last_os_error()
+        );
         s.init_failed = true;
         return false;
     }

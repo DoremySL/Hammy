@@ -6,12 +6,13 @@ use std::sync::{Mutex, OnceLock};
 
 use chrono::{DateTime, Datelike, FixedOffset, Local, NaiveDateTime, TimeZone};
 use filetime::FileTime;
-use log::{debug, error};
+use log::{debug, error, info};
 use serde_json::Value;
 
 use crate::config::Config;
 use crate::utils::{
-    normcase, path_stat, py_is_space, py_trim, py_trim_end, py_trim_start, rename_file, to_long_path,
+    normcase, path_stat, py_decimal, py_int_str, py_is_space, py_trim, py_trim_end, py_trim_start,
+    rename_file, to_long_path,
 };
 
 const _MIN_VALID_YEAR: i32 = 2000; // 早于此的日期视为占位/无效
@@ -93,12 +94,20 @@ pub fn extract_date_str(video_path: &str, creation_time: &str) -> String {
             debug!("读取文件时间戳失败 ({name}): {e}");
         }
         Ok(st) => {
-            // Windows py3.11 无 st_birthtime → min(mtime, ctime)（Windows ctime 即创建时间）
+            // 创建时间优先（Python ≥3.12 st_birthtime 语义），否则取较早的 mtime/ctime
             let modified = st.modified().ok();
             let created = st.created().ok();
-            let ts = match (modified, created) {
-                (Some(m), Some(c)) => Some(m.min(c)),
-                (m, c) => m.or(c),
+            let created_valid = created.is_some_and(|t| {
+                t.duration_since(std::time::UNIX_EPOCH)
+                    .is_ok_and(|d| d.as_secs_f64() > _MIN_VALID_TIMESTAMP)
+            });
+            let ts = if created_valid {
+                created
+            } else {
+                match (modified, created) {
+                    (Some(m), Some(c)) => Some(m.min(c)),
+                    (m, c) => m.or(c),
+                }
             };
             if let Some(ts) = ts
                 // 负时间戳 → duration_since 失败 → 落到 now()（与 Python 一致）
@@ -262,7 +271,7 @@ pub fn rename_video(
         }
         return (video_path.to_string(), "error");
     }
-    debug!("[改名] {} -> {}", py_name(p), py_name(&target));
+    info!("[改名] {} -> {}", py_name(p), py_name(&target));
     if let Some(st) = orig_stat {
         // os.utime(target, (st_atime, st_mtime))：保留时间戳
         let at = system_time_to_filetime(st.accessed().ok());
@@ -577,7 +586,7 @@ fn parse_template(
             // Python 对位「Unknown escapes such as \& are left alone」：反斜杠与字符都保留
             toks.push(TplTok::Lit('\\'));
             toks.push(TplTok::Lit(nc));
-            rest = &rest[i + 2..];
+            rest = &rest[i + 1 + nc.len_utf8()..];
             continue;
         }
     }
@@ -605,10 +614,41 @@ fn expand_template(toks: &[TplTok], caps: &fancy_regex::Captures) -> String {
     out
 }
 
+/// 检出 fancy-regex 不支持但 Python re 合法的构造（\Z、\N、三位八进制转义）。
+pub fn check_python_regex(pattern: &str) -> Result<(), String> {
+    let mut chars = pattern.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            continue;
+        }
+        match chars.peek().copied() {
+            Some('\\') => {
+                chars.next();
+            }
+            Some('Z') => return Err("不支持的 Python 正则构造 \\Z".to_string()),
+            // Python 只接受 \N{...}，裸 \N 本就报错；两者 fancy-regex 均不可用
+            Some('N') => return Err("不支持的 Python 正则构造 \\N".to_string()),
+            Some('0'..='7') => {
+                let mut n = 0;
+                while n < 3 && matches!(chars.peek(), Some('0'..='7')) {
+                    chars.next();
+                    n += 1;
+                }
+                if n >= 3 {
+                    return Err("不支持的 Python 正则构造：三位八进制转义".to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 /// Python `re.sub(pattern, repl, text, count)` 对位：count=0 全部替换。
 /// 空匹配后同位置仍允许非空匹配（Python 3.7+ must_advance 语义）；
 /// fancy_regex 无该开关，用「终点钉扎探测」模拟引擎回溯（见 `find_non_empty_at`）。
 fn regex_sub(pattern: &str, repl: &str, text: &str, count: usize) -> Result<String, String> {
+    check_python_regex(pattern)?;
     let re = fancy_regex::Regex::new(pattern).map_err(|e| e.to_string())?;
     let group_count = re.captures_len().saturating_sub(1);
     let named_groups: std::collections::HashSet<String> =
@@ -683,9 +723,7 @@ fn find_non_empty_at<'a>(
         .take(SUB_PROBE_CAP);
     for e in ends {
         let rc = total_chars - text[..e].chars().count();
-        let probe = format!(
-            "(?<=\\A[\\s\\S]{{{char_pos}}})(?:{pattern})(?=[\\s\\S]{{{rc}}}\\z)"
-        );
+        let probe = format!("(?<=\\A[\\s\\S]{{{char_pos}}})(?:{pattern})(?=[\\s\\S]{{{rc}}}\\z)");
         let pre = fancy_regex::Regex::new(&probe).map_err(|e| e.to_string())?;
         if let Some(caps) = pre.captures_from_pos(text, at).map_err(|e| e.to_string())? {
             let m = caps.get(0).expect("group 0 always present");
@@ -859,9 +897,9 @@ fn nat_sort_key(s: &str) -> Vec<NatPart> {
         if !cur.is_empty() {
             if is_num {
                 // Python int() 任意精度；超长数字串按 i64 溢出处理为 Text（实际文件名不会出现）
-                parts.push(match cur.parse::<i64>() {
-                    Ok(n) => NatPart::Num(n),
-                    Err(_) => NatPart::Text(cur.to_lowercase()),
+                parts.push(match py_int_str(cur) {
+                    Some(n) => NatPart::Num(n),
+                    None => NatPart::Text(cur.to_lowercase()),
                 });
             } else {
                 parts.push(NatPart::Text(cur.to_lowercase()));
@@ -870,7 +908,7 @@ fn nat_sort_key(s: &str) -> Vec<NatPart> {
         }
     };
     for c in s.chars() {
-        let d = c.is_ascii_digit();
+        let d = py_decimal(c).is_some();
         if d != cur_is_num {
             flush(&mut cur, cur_is_num, &mut parts);
             cur_is_num = d;
@@ -1098,6 +1136,20 @@ mod tests {
         assert_date_format(&s);
     }
 
+    #[test]
+    fn prefers_creation_time_over_modified() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("v.mp4");
+        fs::write(&p, "x").unwrap();
+        filetime::set_file_mtime(&p, filetime::FileTime::from_unix_time(1_200_000_000, 0)).unwrap();
+        let s = extract_date_str(p.to_str().unwrap(), "");
+        let created: DateTime<Local> = fs::metadata(&p).unwrap().created().unwrap().into();
+        assert!(
+            s.starts_with(&created.format("%Y%m%d").to_string()),
+            "s={s}"
+        );
+    }
+
     // ═══ TestBuildNewStem ═══
 
     #[test]
@@ -1181,6 +1233,23 @@ mod tests {
     }
 
     #[test]
+    fn python_regex_dialect_rejected() {
+        for p in [r"\Z", r"\N{BULLET}", r"\N", r"\123"] {
+            let r = apply_manual_transform("abc", "remove", p, "", true, None, true, "");
+            assert!(
+                r.as_ref().is_err_and(|e| e.starts_with("正则表达式错误")),
+                "pattern={p} r={r:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn escaped_backslash_not_misdetected() {
+        let r = apply_manual_transform(r"a\Zb", "remove", r"\\Z", "", true, None, true, "");
+        assert_eq!(r, Ok("ab".into()));
+    }
+
+    #[test]
     fn replace_regex_backref() {
         let r = apply_manual_transform(
             "abc_第1集",
@@ -1193,6 +1262,12 @@ mod tests {
             "",
         );
         assert_eq!(r, Ok("abc_S1".into()));
+    }
+
+    #[test]
+    fn replacement_unknown_escape_with_multibyte_char() {
+        let r = apply_manual_transform("abc", "replace", "b", r"\中", true, None, true, "");
+        assert_eq!(r, Ok("a_中c".into()));
     }
 
     #[test]

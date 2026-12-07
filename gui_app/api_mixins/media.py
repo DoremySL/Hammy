@@ -124,7 +124,7 @@ class MediaMixin:
 
     def move_failed_out(self, paths: List[str]) -> Dict[str, Any]:
         """把排除视频移出 _failed/_duplicates 目录回到上级目录（重新作为待处理）。"""
-        from batch_rename.utils import to_long_path
+        from batch_rename.utils import rename_file, to_long_path
         from batch_rename.naming import resolve_collision
         moved, errors, old_dirs = 0, [], []
         for fp in paths:
@@ -144,7 +144,10 @@ class MediaMixin:
                     continue
                 if status == "skipped":
                     continue
-                os.replace(src_long, to_long_path(str(dest)))
+                ok, err = rename_file(src_long, to_long_path(str(dest)))
+                if not ok:
+                    errors.append(f"{p.name}: {err}")
+                    continue
                 moved += 1
                 old_dirs.append(str(p.parent))
             except Exception as e:
@@ -182,14 +185,14 @@ class MediaMixin:
     def export_to_folder(self, items: List[Dict[str, str]], dest: str,
                          with_nfo: bool = False) -> Dict[str, Any]:
         """将视频移动到目标文件夹。"""
-        from batch_rename.utils import to_long_path
+        from batch_rename.utils import os_error_text, rename_file, to_long_path
         from batch_rename.naming import resolve_collision
 
         dest_dir = Path(dest)
         try:
             dest_dir.mkdir(parents=True, exist_ok=True)
-        except Exception as e:
-            return {"ok": False, "error": f"无法创建目标目录: {e}"}
+        except OSError as e:
+            return {"ok": False, "error": f"无法创建目标目录: {os_error_text(e)}"}
 
     # 转写开启时随视频带走同目录字幕
         from ..config_store import load_transcribe_config
@@ -213,7 +216,10 @@ class MediaMixin:
                     continue
                 if status == "skipped":
                     continue
-                os.replace(src_long, to_long_path(str(target)))
+                ok, err = rename_file(src_long, to_long_path(str(target)))
+                if not ok:
+                    errors.append(f"{p.name}: {err}")
+                    continue
                 moved += 1
                 exported_paths.append(fp)
 
@@ -292,7 +298,7 @@ class MediaMixin:
         """手动批量重命名视频（添加前缀/后缀、删除、替换文件名主干）。"""
         from batch_rename.naming import (apply_manual_transform, resolve_collision,
                                          rename_video, match_subtitle_files)
-        from batch_rename.utils import to_long_path, path_exists
+        from batch_rename.utils import os_error_text, to_long_path, path_exists
 
         if not isinstance(items, list) or not items:
             return {"ok": False, "error": "没有选中文件"}
@@ -431,7 +437,7 @@ class MediaMixin:
                     os.replace(to_long_path(str(sub_path)),
                                to_long_path(str(sub_path.parent / sub_name)))
                 except OSError as e:
-                    errors.append(f"{sub_path.name}: {e}")
+                    errors.append(f"{sub_path.name}: {os_error_text(e)}")
                     continue
                 sub_renamed += 1
 

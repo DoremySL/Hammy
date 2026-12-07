@@ -21,7 +21,7 @@ use hammy_engine::similarity::AtomicCancel;
 use hammy_engine::subprocess::RealSubprocessRunner;
 use hammy_engine::utils::to_long_path;
 use hammy_engine::video::{
-    VideoCtx, _staggered_keyframe_probe, probe_and_extract_keyframes, probe_meta,
+    _staggered_keyframe_probe, VideoCtx, probe_and_extract_keyframes, probe_meta,
     select_point_samples,
 };
 use serde_json::Value;
@@ -113,7 +113,9 @@ fn normalize_py_meta(v: &Value) -> Value {
 #[ignore]
 fn golden_videos() {
     let Some(fixture) = videos_fixture() else {
-        eprintln!("golden.json 缺失：先运行 tools/collect_golden.py（含本机视频元数据，不入库），跳过");
+        eprintln!(
+            "golden.json 缺失：先运行 tools/collect_golden.py（含本机视频元数据，不入库），跳过"
+        );
         return;
     };
     let runner = RealSubprocessRunner;
@@ -149,16 +151,10 @@ fn golden_videos() {
         );
 
         // ── 关键帧时间戳（错位短读探针）──
-        let key_ts = _staggered_keyframe_probe(
-            &vp_str,
-            &cfg,
-            &stop,
-            meta.duration,
-            meta.start_time,
-            &ctx,
-        )
-        .expect("staggered probe")
-        .unwrap_or_default();
+        let key_ts =
+            _staggered_keyframe_probe(&vp_str, &cfg, &stop, meta.duration, meta.start_time, &ctx)
+                .expect("staggered probe")
+                .unwrap_or_default();
         let theirs_ts: Vec<f64> = entry["key_ts"]
             .as_array()
             .unwrap()
@@ -206,12 +202,14 @@ fn golden_videos() {
             dec.decode().expect("[{name}] 帧解码失败");
             let info = dec.info().expect("[{name}] 帧信息缺失");
             assert_eq!(
-                info.width as i64, want["w"].as_i64().unwrap(),
+                info.width as i64,
+                want["w"].as_i64().unwrap(),
                 "[{name}] 帧宽不一致 (ts={})",
                 f.ts
             );
             assert_eq!(
-                info.height as i64, want["h"].as_i64().unwrap(),
+                info.height as i64,
+                want["h"].as_i64().unwrap(),
                 "[{name}] 帧高不一致 (ts={})",
                 f.ts
             );

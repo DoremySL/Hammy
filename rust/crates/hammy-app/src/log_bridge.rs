@@ -78,7 +78,11 @@ impl log::Log for Multiplexer {
 }
 
 /// GUI 转发过滤（Python `_UIHandler.emit` 对位）；None = 不转发，verbose = 全量推送。
-pub fn ui_forward_filter(level: log::Level, msg: &str, verbose: bool) -> Option<(&'static str, String)> {
+pub fn ui_forward_filter(
+    level: log::Level,
+    msg: &str,
+    verbose: bool,
+) -> Option<(&'static str, String)> {
     let stripped = msg.trim();
     if stripped.is_empty() {
         return None;
@@ -119,7 +123,8 @@ mod tests {
         assert_eq!(text, "警告");
         let (lv, _) = ui_forward_filter(log::Level::Error, "boom", false).unwrap();
         assert_eq!(lv, "err");
-        let (lv, _) = ui_forward_filter(log::Level::Info, "[debug] LLM 输入 ━━ a.mp4", false).unwrap();
+        let (lv, _) =
+            ui_forward_filter(log::Level::Info, "[debug] LLM 输入 ━━ a.mp4", false).unwrap();
         assert_eq!(lv, "debug");
         let (lv, _) = ui_forward_filter(log::Level::Debug, "细节", false).unwrap();
         assert_eq!(lv, "debug");

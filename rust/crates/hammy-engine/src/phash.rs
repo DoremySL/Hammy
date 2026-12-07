@@ -195,7 +195,9 @@ mod tests {
 
     #[test]
     fn resample_upscale_two_by_two() {
-        let src = vec![0u8, 0, 200, 200, 0, 0, 200, 200, 100, 100, 100, 100, 100, 100, 100, 100];
+        let src = vec![
+            0u8, 0, 200, 200, 0, 0, 200, 200, 100, 100, 100, 100, 100, 100, 100, 100,
+        ];
         let out = resample_gray(&src, 4, 4, 8, 8);
         assert_eq!(out.len(), 64);
         let tl: u32 = out[0..4].iter().map(|v| *v as u32).sum();
@@ -253,7 +255,11 @@ mod tests {
             assert_eq!(out[..12], head, "{w}x{h}→{nw}x{nh} 前 12 字节");
             let mut md = Md5::new();
             md.update(&out);
-            assert_eq!(format!("{:x}", md.finalize()), md5_hex, "{w}x{h}→{nw}x{nh} md5");
+            assert_eq!(
+                format!("{:x}", md.finalize()),
+                md5_hex,
+                "{w}x{h}→{nw}x{nh} md5"
+            );
         }
     }
 
@@ -261,7 +267,10 @@ mod tests {
     #[test]
     fn resample_gray_orientation() {
         // 6×2：上行全 0，下行全 255 → 上暗下亮
-        let src = vec![0u8; 6].into_iter().chain(vec![255u8; 6]).collect::<Vec<u8>>();
+        let src = vec![0u8; 6]
+            .into_iter()
+            .chain(vec![255u8; 6])
+            .collect::<Vec<u8>>();
         let out = resample_gray(&src, 6, 2, 3, 2);
         assert!(out[..3].iter().all(|&v| v < 128), "上排应暗: {out:?}");
         assert!(out[3..].iter().all(|&v| v > 128), "下排应亮: {out:?}");

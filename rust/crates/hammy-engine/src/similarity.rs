@@ -426,9 +426,15 @@ pub fn align(
         } else {
             duration_a
         };
-        Some((Vec::new(), bin_by_windows(sb[0], dur_b, mode.window_sec, mode.windows)))
+        Some((
+            Vec::new(),
+            bin_by_windows(sb[0], dur_b, mode.window_sec, mode.windows),
+        ))
     } else {
-        Some((bin_by_windows(sa[0], duration_a, mode.window_sec, mode.windows), Vec::new()))
+        Some((
+            bin_by_windows(sa[0], duration_a, mode.window_sec, mode.windows),
+            Vec::new(),
+        ))
     };
     let bins_a: Vec<&[FrameHash]>;
     let bins_b: Vec<&[FrameHash]>;
@@ -479,9 +485,9 @@ pub fn align(
         .iter()
         .map(|b| b.iter().map(|f| f.0).collect())
         .collect();
-    let gate_ok = probe_deltas.iter().any(|&d| {
-        match_count_with_tb(bins_a[0], bins_b[0], &tbs_b[0], d as f64, 2) >= 2
-    });
+    let gate_ok = probe_deltas
+        .iter()
+        .any(|&d| match_count_with_tb(bins_a[0], bins_b[0], &tbs_b[0], d as f64, 2) >= 2);
     if !gate_ok {
         return None;
     }

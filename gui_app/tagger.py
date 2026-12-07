@@ -19,6 +19,7 @@ from batch_rename.config import Config
 from batch_rename.utils import fmt_size, safe_int
 from batch_rename.video import probe_and_extract_point_keyframes
 from .env import APP_ROOT, PYTHON_EXE, make_logger
+from .js_push import js_pusher
 from . import installer
 from .installer import (
     DEFAULT_TRT_SITE,
@@ -135,8 +136,8 @@ def load_term_library_map() -> Optional[Dict[str, Dict[str, str]]]:
             if lib:
                 mapping = lib
             if dup:
-                _log("[词条检索] 词条库存在重复英文名（取首见为准，请清理）: "
-                     + ", ".join(sorted(set(dup))))
+                js_pusher.push("appendLog", "[词条检索] 词条库存在重复英文名（取首见为准，请清理）: "
+                               + ", ".join(sorted(set(dup))), "info")
     except Exception as e:
         _log(f"[词条检索] 词条库解析失败，本次不过滤降级为仅英文: {e}")
         mapping = None

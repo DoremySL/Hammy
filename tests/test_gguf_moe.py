@@ -91,7 +91,7 @@ class TestReadGgufMeta(unittest.TestCase):
         # 头部声明 5 个 KV 但实际只有 1 个 → 返回已解析部分，不抛异常
         data = _gguf_bytes([("general.name", 8, _str("x"))])
         head = bytearray(data)
-        # 把 kv_count 改为 5（越界），模拟截断
+        # kv_count 设为 5（越界），模拟截断
         struct.pack_into("<Q", head, 16, 5)
         with tempfile.TemporaryDirectory() as td:
             p = Path(td) / "x.gguf"

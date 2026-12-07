@@ -59,22 +59,21 @@ def _check_ai_connection_impl() -> Dict[str, Any]:
 
 def _classify_conn_err(e: Exception, base_url: str) -> Dict[str, Any]:
     """分类连接错误，给出友好提示。"""
-    msg = str(e)
+    sc = getattr(e, "status_code", None)
+    if sc is not None:
+        if sc in (401, 403):
+            return {"ok": False, "message": f"认证失败 ({sc})，请检查 api_key", "kind": "auth"}
+        if sc == 404:
+            return {"ok": False, "message": f"端点不存在 ({sc})，请检查 base_url", "kind": "url"}
+        if 500 <= sc < 600:
+            return {"ok": False, "message": f"服务器错误 ({sc})", "kind": "server"}
+        return {"ok": False, "message": f"API 错误 ({sc})", "kind": "api"}
     cls_name = type(e).__name__
     if cls_name == "APIConnectionError":
         return {"ok": False, "message": f"无法连接服务器: {base_url}", "kind": "conn"}
     if cls_name == "APITimeoutError":
         return {"ok": False, "message": "连接超时", "kind": "timeout"}
-    if cls_name == "APIStatusError":
-        sc = getattr(e, "status_code", 0)
-        if sc in (401, 403):
-            return {"ok": False, "message": f"认证失败 ({sc})，请检查 api_key", "kind": "auth"}
-        if sc == 404:
-            return {"ok": False, "message": f"端点不存在 ({sc})，请检查 base_url", "kind": "url"}
-        if sc and 500 <= sc < 600:
-            return {"ok": False, "message": f"服务器错误 ({sc})", "kind": "server"}
-        return {"ok": False, "message": f"API 错误 ({sc})", "kind": "api"}
-    return {"ok": False, "message": msg[:120], "kind": "other"}
+    return {"ok": False, "message": str(e)[:120], "kind": "other"}
 
 
 # ── Mixin ──

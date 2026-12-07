@@ -79,20 +79,17 @@ pub fn ai_override() -> Option<Value> {
     let port: i64 = pick_port(&model_cfg)
         .or_else(|| pick_port(&llama))
         .unwrap_or(8080);
-    // Python 对位 model_cfg.get("parallel") or llama.get("parallel") or 1
-    let model_parallel = model_cfg
-        .get("parallel")
-        .map(|v| py_int(v, 0))
-        .unwrap_or(0);
-    let workers = if model_parallel != 0 {
-        model_parallel
+    // Python 对位 max(1, int(model_cfg.get("parallel") or llama.get("parallel") or 1))
+    let model_par = model_cfg.get("parallel");
+    let chosen = if py_flag(model_par) {
+        model_par
+    } else if py_flag(llama.get("parallel")) {
+        llama.get("parallel")
     } else {
-        llama
-            .get("parallel")
-            .map(|v| py_int(v, 1).max(1))
-            .unwrap_or(1)
-    }
-    .max(1);
+        None
+    };
+    // int() 失败回落 1（Python except (TypeError, ValueError)）
+    let workers = chosen.map(|v| py_int(v, 1)).unwrap_or(1).max(1);
     Some(serde_json::json!({
         "model": DEFAULT_MODEL,
         "api_key": DEFAULT_API_KEY,

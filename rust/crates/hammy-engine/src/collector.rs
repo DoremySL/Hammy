@@ -112,19 +112,14 @@ pub fn py_norm_input(s: &str) -> String {
             return ".".to_string();
         }
         // 裸 UNC 共享根（\\server\share）补尾分隔；其余根形态原样保留
-        if root.starts_with("\\\\")
-            && !root.ends_with('\\')
-            && root[2..].matches('\\').count() == 1
+        if root.starts_with("\\\\") && !root.ends_with('\\') && root[2..].matches('\\').count() == 1
         {
             return format!("{root}\\");
         }
         return root.to_string();
     }
     // 接段：无根直接接；根以分隔符结尾或盘符相对形态（X:）直接接；裸 UNC 共享根补分隔
-    if root.is_empty()
-        || root.ends_with('\\')
-        || (root.len() == 2 && root.as_bytes()[1] == b':')
-    {
+    if root.is_empty() || root.ends_with('\\') || (root.len() == 2 && root.as_bytes()[1] == b':') {
         return format!("{root}{}", parts.join("\\"));
     }
     format!("{root}\\{}", parts.join("\\"))

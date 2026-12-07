@@ -201,6 +201,8 @@ mod tests {
 
     #[test]
     fn thumb_and_nfo_paths() {
+        // 全局根会随其他用例切换，需持共享测试锁
+        let _g = crate::services::test_util::test_lock();
         let root = workspace_root();
         assert_eq!(
             thumb_path("abc123"),

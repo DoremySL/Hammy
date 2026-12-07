@@ -20,17 +20,26 @@ pub type EventPush = Arc<dyn Fn(&str, &[Value]) + Send + Sync>;
 // ═══ 进程级状态（Python 模块级全局量对位） ═══════════════════════
 
 struct ModelState {
-    /// 下载引擎（HTTP seam 可注入；Mutex 仅测试换装用）
-    downloader: Mutex<Downloader>,
+    /// 下载引擎（HTTP seam 可注入；锁只保护换装，调用不持锁）
+    downloader: Mutex<Arc<Downloader>>,
     event_push: Mutex<Option<EventPush>>,
 }
 
 fn state() -> &'static ModelState {
     static STATE: OnceLock<ModelState> = OnceLock::new();
     STATE.get_or_init(|| ModelState {
-        downloader: Mutex::new(Downloader::new()),
+        downloader: Mutex::new(Arc::new(Downloader::new())),
         event_push: Mutex::new(None),
     })
+}
+
+/// 取下载引擎快照：搜索与下载互不阻塞。
+fn downloader() -> Arc<Downloader> {
+    state()
+        .downloader
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
 }
 
 /// 注册/清除 JS 推送回调（Python `js_pusher.set_window` 的对位）。
@@ -71,8 +80,7 @@ pub fn get_models_dir() -> PathBuf {
 /// 搜索模型仓库；Python 对位 `model_search(...)`（cursor = 上一页 next_cursor，空串为第一页）。
 pub fn model_search(source: &str, keyword: &str, sort: &str, limit: i64, cursor: &str) -> Value {
     let src = norm_source(source);
-    let downloader = state().downloader.lock().unwrap_or_else(|e| e.into_inner());
-    match downloader.api_search_models(&src, keyword, sort, limit, cursor) {
+    match downloader().api_search_models(&src, keyword, sort, limit, cursor) {
         Ok((results, next_cursor)) => json!({
             "ok": true,
             "source": src,
@@ -103,8 +111,7 @@ pub fn model_open_repo(source: &str, repo_id: &str) -> Value {
 /// 获取仓库文件列表并按 gguf/mmproj 分类（Python `model_repo_files` 对位）。
 pub fn model_repo_files(source: &str, repo_id: &str, revision: &str) -> Value {
     let src = norm_source(source);
-    let downloader = state().downloader.lock().unwrap_or_else(|e| e.into_inner());
-    match downloader.api_list_files(&src, repo_id, revision, None) {
+    match downloader().api_list_files(&src, repo_id, revision, None) {
         Ok(files) => {
             let classified = classify_files(&files);
             json!({
@@ -167,7 +174,6 @@ pub fn cancel_model_download() -> Value {
 
 /// 下载本体（前提 `begin_download()` 已成功；Python 内层 try/except/finally 对位）。
 fn download_after_begin(source: &str, repo_id: &str, files: &[String]) -> Value {
-    let st = state();
     // Python 对位 _log/_progress（经 js_pusher.push 推事件）
     let log_fn: LogFn = Arc::new(|msg: &str| {
         push_event("appendLog", &[json!(msg), json!("info")]);
@@ -178,7 +184,7 @@ fn download_after_begin(source: &str, repo_id: &str, files: &[String]) -> Value 
         }
     });
     let models_dir = get_models_dir();
-    let downloader = st.downloader.lock().unwrap_or_else(|e| e.into_inner());
+    let downloader = downloader();
     // Python 对位 try/except/finally：异常转错误 dict，finally 推 hfDownloadDone + end_download
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let cancel_event = gates::download_controls().get_cancel_event();
@@ -212,9 +218,9 @@ fn download_after_begin(source: &str, repo_id: &str, files: &[String]) -> Value 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::Path;
     use hammy_engine::similarity::CancelFlag;
     use hammy_infra::downloader::{HttpRequest, HttpResponse, HttpSeamError};
+    use std::path::Path;
 
     /// 触盘/全局根测试一律持共享锁（test_util 纪律）。
     fn disk_lock() -> std::sync::MutexGuard<'static, ()> {
@@ -247,7 +253,7 @@ mod tests {
         let dl = Downloader::with_http(Arc::new(MockHttp {
             handler: Box::new(handler),
         }));
-        *state().downloader.lock().unwrap_or_else(|e| e.into_inner()) = dl;
+        *state().downloader.lock().unwrap_or_else(|e| e.into_inner()) = Arc::new(dl);
     }
 
     /// 收集 (method, args) 的事件日志类型（clippy type_complexity 别名）。

@@ -1,7 +1,6 @@
 //! transcribe — transcribe.cpp 语音转录（Python `gui_app/transcribe_cpp.py` 全量对位；
 //! 内嵌 Python worker 经 venv 执行；安装/GPU 锁与取消走 services::gates）。
 
-
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -144,9 +143,8 @@ fn download_vad(
 ) -> bool {
     let (gguf, hf_repo, _) = VAD_MODEL_META;
     // Python: log_fn=lambda m: _log(m, log_fn)（缺省写 stderr）
-    let log_fn = Some(log_fn.unwrap_or_else(|| {
-        Arc::new(|m: &str| eprintln!("[transcribe_cpp] {m}"))
-    }));
+    let log_fn =
+        Some(log_fn.unwrap_or_else(|| Arc::new(|m: &str| eprintln!("[transcribe_cpp] {m}"))));
     match downloader.download_files(
         "hf",
         hf_repo,
@@ -213,7 +211,10 @@ pub fn get_current_model() -> String {
 pub fn get_inject_model() -> String {
     // Python 对位: key = load_transcribe_config()["inject_model"]
     let cfg = load_transcribe_config();
-    let key = cfg.get("inject_model").and_then(Value::as_str).unwrap_or("");
+    let key = cfg
+        .get("inject_model")
+        .and_then(Value::as_str)
+        .unwrap_or("");
     if model_meta(key).is_some() {
         key.to_string()
     } else {
@@ -315,7 +316,15 @@ pub fn download_model(
         }
     };
     let result = download_model_inner(
-        downloader, dl_mgr, meta, &log_fn, progress_cb, cancel, cleanup_on_cancel, events, &log,
+        downloader,
+        dl_mgr,
+        meta,
+        &log_fn,
+        progress_cb,
+        cancel,
+        cleanup_on_cancel,
+        events,
+        &log,
     );
     // Python finally: models_downloader.end_download()
     dl_mgr.end_download();
@@ -430,7 +439,15 @@ pub fn install_dependencies(
     steps.push(2, 0.0);
     log("━━ 步骤 2/4：创建虚拟环境 ━━");
     let vd = venv_dir();
-    if let Err(e) = ensure_module_venv(&uv_str, &uv.cache_dir, &vd, vd.is_dir(), dyn_log, stop, &log) {
+    if let Err(e) = ensure_module_venv(
+        &uv_str,
+        &uv.cache_dir,
+        &vd,
+        vd.is_dir(),
+        dyn_log,
+        stop,
+        &log,
+    ) {
         return e;
     }
     log("虚拟环境就绪");
@@ -659,14 +676,7 @@ pub fn run_transcription_batch(
     );
 
     let mut per_video: Vec<Value> = Vec::new();
-    let error = run_batch_script(
-        &params,
-        &mut per_video,
-        on_video_done,
-        on_log,
-        stop,
-        "转写",
-    );
+    let error = run_batch_script(&params, &mut per_video, on_video_done, on_log, stop, "转写");
     match error {
         Some(e) => json!({"ok": false, "per_video": per_video, "error": e}),
         None => json!({"ok": true, "per_video": per_video, "error": null}),
@@ -758,12 +768,7 @@ fn run_batch_script(
 }
 
 /// spawn seam（测试注入桩）：参数 (params, timeout, stop, on_line) → (rc, last, err_tail)。
-type BatchSpawn<'a> = dyn Fn(
-    &Value,
-    f64,
-    Option<&dyn CancelFlag>,
-    Option<&dyn Fn(&str)>,
-) -> (i32, String, String)
+type BatchSpawn<'a> = dyn Fn(&Value, f64, Option<&dyn CancelFlag>, Option<&dyn Fn(&str)>) -> (i32, String, String)
     + 'a;
 
 /// 转录 worker 落盘：缺失或内容漂移时重写；Python 对位 `_WORKER_SCRIPT`。
@@ -825,14 +830,15 @@ fn run_batch_script_impl(
     let video_paths: Vec<String> = params
         .get("video_paths")
         .and_then(Value::as_array)
-        .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect()
+        })
         .unwrap_or_default();
     let timeout = batch_timeout(&video_paths);
     // Python 对位：临时目录由父进程持有，残留由 finally 统一清理（TempDir drop 即删除）
-    let work_dir = match tempfile::Builder::new()
-        .prefix("transcribe_job_")
-        .tempdir()
-    {
+    let work_dir = match tempfile::Builder::new().prefix("transcribe_job_").tempdir() {
         Ok(t) => t,
         // Python: mkdtemp 异常上抛至调用层捕获；此处归一为失败返回
         Err(e) => return Some(format!("{err_label}失败: {e}")),
@@ -870,11 +876,7 @@ fn batch_timeout(video_paths: &[String]) -> f64 {
 }
 
 /// 注入模式分窗时长（秒）；Python 对位 `INJECT_WIN_SEC`（经 params 传给脚本）。
-const INJECT_WIN_SEC: &[(&str, f64)] = &[
-    ("sensevoice", 30.0),
-    ("whisper", 60.0),
-    ("moss", 300.0),
-];
+const INJECT_WIN_SEC: &[(&str, f64)] = &[("sensevoice", 30.0), ("whisper", 60.0), ("moss", 300.0)];
 
 /// Python 对位 `INJECT_WIN_SEC[family]`（缺项 Python 为 KeyError，此处防御回退 30.0）。
 fn inject_win_sec_by_family(family: &str) -> f64 {
@@ -917,9 +919,7 @@ fn config_workers() -> i64 {
     // Python int(w)：TypeError/ValueError → 2（None/容器/非法字符串）
     let n = match w {
         Value::Bool(b) => Some(if b { 1 } else { 0 }),
-        Value::Number(n) => n
-            .as_i64()
-            .or_else(|| n.as_f64().map(|f| f.trunc() as i64)),
+        Value::Number(n) => n.as_i64().or_else(|| n.as_f64().map(|f| f.trunc() as i64)),
         Value::String(s) => s.trim().parse::<i64>().ok(),
         _ => None,
     };
@@ -1671,7 +1671,9 @@ pub fn transcribe_videos(items: &[(String, String)]) -> Value {
     }
 
     // 保存 SRT 文件 + 索引
-    save_transcribe_srt(&results);
+    if let Err(e) = save_transcribe_srt(&results) {
+        push_log(&format!("  转写结果落盘失败: {e}"), "err");
+    }
     // Python 对位 `not r.get("error")`：error 为 null/缺失/空串/False 均算成功
     let ok_count = results
         .values()
@@ -1740,9 +1742,9 @@ fn assemble_transcribe_results(
 }
 
 /// 保存 SRT 文件 + 轻量索引 JSON（索引存语言与生成模型）；Python `_save_transcribe_srt` 对位。
-fn save_transcribe_srt(results: &Map<String, Value>) {
+fn save_transcribe_srt(results: &Map<String, Value>) -> std::io::Result<()> {
     let srt_dir = crate::services::workspace_paths::transcribe_srt_dir();
-    let _ = std::fs::create_dir_all(&srt_dir);
+    std::fs::create_dir_all(&srt_dir)?;
     let mut langs = Map::new();
     for (vid, data) in results {
         // Python: if data.get("error"): continue（falsy = 无错误，正常落盘）
@@ -1773,7 +1775,7 @@ fn save_transcribe_srt(results: &Map<String, Value>) {
             }),
         );
     }
-    let _ = crate::services::workspace_store::update_json(
+    crate::services::workspace_store::update_json(
         &crate::services::workspace_paths::transcribe_transcripts_file(),
         Some(|| json!({})),
         |current| {
@@ -1786,7 +1788,8 @@ fn save_transcribe_srt(results: &Map<String, Value>) {
             }
             Mutate::Modified
         },
-    );
+    )
+    .map(|_| ())
 }
 
 /// 获取指定视频的转录内容（读 SRT 文件；Python `get_transcribe_transcript`）。
@@ -1814,10 +1817,12 @@ pub fn get_transcribe_transcript(video_id: &str) -> Value {
 
 /// 清除所有转录数据（SRT 文件 + 索引；Python `clear_transcribe_transcripts`）。
 pub fn clear_transcribe_transcripts() -> Value {
-    let _ = crate::services::workspace_store::write_json(
+    if let Err(e) = crate::services::workspace_store::write_json(
         &crate::services::workspace_paths::transcribe_transcripts_file(),
         &json!({}),
-    );
+    ) {
+        return json!({"ok": false, "error": format!("清除转写数据失败: {e}")});
+    }
     let srt_dir = crate::services::workspace_paths::transcribe_srt_dir();
     if srt_dir.exists() {
         let _ = std::fs::remove_dir_all(srt_dir);
@@ -2172,8 +2177,14 @@ mod tests {
             .iter()
             .map(|m| {
                 (
-                    m.key, m.title, m.family, m.gguf, m.hf_repo, m.desc,
-                    m.recommended, m.timestamps,
+                    m.key,
+                    m.title,
+                    m.family,
+                    m.gguf,
+                    m.hf_repo,
+                    m.desc,
+                    m.recommended,
+                    m.timestamps,
                 )
             })
             .collect();
@@ -2551,7 +2562,13 @@ mod tests {
         assert!(st.per_video.is_empty());
 
         // log 行
-        handle_transcribe_line(&mut st, r#"{"log": "加载模型"}"#, None, Some(&log_cb), &missing);
+        handle_transcribe_line(
+            &mut st,
+            r#"{"log": "加载模型"}"#,
+            None,
+            Some(&log_cb),
+            &missing,
+        );
         assert_eq!(logs.lock().unwrap().as_slice(), ["加载模型".to_string()]);
 
         // idx=2 先到：0/1 填坑 {"ok":false,"srt":"","error":"缺失"}，键序保留去 idx
@@ -2629,7 +2646,10 @@ mod tests {
         assert!(!r.contains_key(r"D:\vids\中文 a.mp4"), "路径不得成为键");
         assert_eq!(r["abc123def4567890"]["model"], "whisper-turbo");
         assert_eq!(r["abc123def4567890"]["language"], "zh");
-        assert!(r["abc123def4567890"]["srt"].as_str().unwrap().contains("你好"));
+        assert!(r["abc123def4567890"]["srt"]
+            .as_str()
+            .unwrap()
+            .contains("你好"));
 
         let per_err = vec![json!({"ok": false, "error": "boom"})];
         let r2 = assemble_transcribe_results(&items, &per_err, "whisper-turbo");
@@ -2656,10 +2676,7 @@ mod tests {
             st.per_video[0],
             json!({"ok": false, "text": "", "error": "缺失"})
         );
-        assert_eq!(
-            st.per_video[1].to_string(),
-            r#"{"ok":true,"text":"T"}"#
-        );
+        assert_eq!(st.per_video[1].to_string(), r#"{"ok":true,"text":"T"}"#);
     }
 
     /// finish_transcription 各分支：取消/超时/失败尾部截断/无输出。
@@ -2726,7 +2743,7 @@ mod tests {
                               _t: f64,
                               _s: Option<&dyn CancelFlag>,
                               _ol: Option<&dyn Fn(&str)>|
-                   -> (i32, String, String) {
+                  -> (i32, String, String) {
                 let wd = params["work_dir"].as_str().unwrap().to_string();
                 let v1 = std::path::Path::new(&wd).join("v1");
                 std::fs::create_dir_all(&v1).unwrap();
@@ -2739,7 +2756,10 @@ mod tests {
             let (wd, exists_during) = box1.lock().unwrap().clone();
             assert!(exists_during, "运行中存在");
             assert_eq!(err.as_deref(), Some("转写无输出"));
-            assert!(!std::path::Path::new(&wd).is_dir(), "结束后清理（含残留 wav）");
+            assert!(
+                !std::path::Path::new(&wd).is_dir(),
+                "结束后清理（含残留 wav）"
+            );
         }
 
         #[test]
@@ -2750,7 +2770,7 @@ mod tests {
                               _t: f64,
                               _s: Option<&dyn CancelFlag>,
                               _ol: Option<&dyn Fn(&str)>|
-                   -> (i32, String, String) {
+                  -> (i32, String, String) {
                 *b2.lock().unwrap() = params["work_dir"].as_str().unwrap().to_string();
                 (1, String::new(), "boom".to_string())
             };
@@ -2975,7 +2995,16 @@ mod tests {
                 .push((name.to_string(), args.to_vec()));
         });
 
-        let r = download_model(&dl, &mgr, "whisper-turbo", None, None, None, false, Some(ev));
+        let r = download_model(
+            &dl,
+            &mgr,
+            "whisper-turbo",
+            None,
+            None,
+            None,
+            false,
+            Some(ev),
+        );
         assert_eq!(r["ok"], true, "result: {r}");
         assert_eq!(r["downloaded"], 1);
         assert_eq!(r["cancelled"], false);

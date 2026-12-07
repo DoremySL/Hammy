@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::Serialize;
 use serde_json::Value;
@@ -152,7 +153,8 @@ fn compact_of_norm(normed: &str) -> String {
 
 /// Python 对位 `_LATIN_RE.search(norm)`：norm 中存在 [a-z0-9] 字符。
 fn has_latin(s: &str) -> bool {
-    s.chars().any(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+    s.chars()
+        .any(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
 }
 
 /// 条目列表 → 提示词段落（- 关键词：描述；不含关联词）。Python 对位 `build_section`。
@@ -209,10 +211,7 @@ impl Entry {
             }
             // Python 对位 `if _LATIN_RE.search(norm):` → 拉丁边界 + flex 紧凑；else → CJK 词边界（compact 置空）
             let (comp, exact_kind) = if has_latin(&norm) {
-                (
-                    compact_of_norm(&norm),
-                    ExactKind::LatinBoundary,
-                )
+                (compact_of_norm(&norm), ExactKind::LatinBoundary)
             } else {
                 (String::new(), ExactKind::CjkBoundary)
             };
@@ -311,8 +310,7 @@ fn cjk_hit(hay: &str, pat: &str) -> bool {
                 .chars()
                 .next_back()
                 .is_some_and(is_cjk_boundary_char);
-        let after_ok = e >= hay.len()
-            || !hay[e..].chars().next().is_some_and(is_cjk_boundary_char);
+        let after_ok = e >= hay.len() || !hay[e..].chars().next().is_some_and(is_cjk_boundary_char);
         if before_ok && after_ok {
             return true;
         }
@@ -333,9 +331,7 @@ fn match_entry(e: &Entry, hay_n: &str, hay_c: &str) -> Option<MatchKind> {
         if exact {
             return Some(MatchKind::Exact);
         }
-        if !t.compact.is_empty()
-            && hay_c.contains(&t.compact)
-            && flex_hit(hay_n, &t.compact_chars)
+        if !t.compact.is_empty() && hay_c.contains(&t.compact) && flex_hit(hay_n, &t.compact_chars)
         {
             return Some(MatchKind::Compact);
         }
@@ -428,6 +424,8 @@ pub struct TermRecall {
     vec_top_n: usize,
     /// Python 对位 `self.dense` + `_dense_built`/`_dense_lock`
     dense: Mutex<DenseState>,
+    /// provider 是否存在（无锁快查，避免 has_dense 等 build_index）
+    dense_present: AtomicBool,
     /// on/enhanced 的预计算匹配索引（Python 对位 `self._entries`）
     entries: Vec<Entry>,
 }
@@ -495,6 +493,7 @@ impl TermRecall {
         } else {
             Vec::new()
         };
+        let dense_present = dense.is_some();
         TermRecall {
             total_items,
             items,
@@ -506,20 +505,14 @@ impl TermRecall {
                 provider: dense,
                 built: false,
             }),
+            dense_present: AtomicBool::new(dense_present),
             entries,
         }
     }
 
     /// enhanced 档两轮生效的前提：向量后端存在（Python `has_dense` property）。
     pub fn has_dense(&self) -> bool {
-        if self.mode != Mode::Enhanced {
-            return false;
-        }
-        self.dense
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .provider
-            .is_some()
+        self.mode == Mode::Enhanced && self.dense_present.load(Ordering::SeqCst)
     }
 
     /// 首轮字面召回（关键词+关联词两级匹配，top_k 截断）；Python 对位 `recall_literal(parts)`。
@@ -593,21 +586,19 @@ impl TermRecall {
         }
         // Python 对位 `try/except Exception: return []`：构建失败置空 provider（后续恒跳过）；搜索失败不动 provider，下轮重试
         // 超额取回：排除首轮命中后仍能补足 vec_top_n 条
-        let searched = self
-            .ensure_dense_built(stop)
-            .and_then(|()| {
-                if let Some(s) = stop
-                    && s.is_cancelled()
-                {
-                    return Err(DenseError("已取消".to_string()));
-                }
-                let mut st = self.dense.lock().unwrap_or_else(|p| p.into_inner());
-                match st.provider.as_mut() {
-                    Some(p) => p.search(parts, self.vec_top_n + exclude.len()),
-                    // 不可达：构建成功 ⟹ provider 仍在（防御性空结果）
-                    None => Ok(Vec::new()),
-                }
-            });
+        let searched = self.ensure_dense_built(stop).and_then(|()| {
+            if let Some(s) = stop
+                && s.is_cancelled()
+            {
+                return Err(DenseError("已取消".to_string()));
+            }
+            // 持锁搜索：并发 recall_dense 串行化，provider 不会被取空
+            let mut st = self.dense.lock().unwrap_or_else(|p| p.into_inner());
+            match st.provider.as_mut() {
+                Some(p) => p.search(parts, self.vec_top_n + exclude.len()),
+                None => Ok(Vec::new()),
+            }
+        });
         let vec = match searched {
             Ok(v) => v,
             Err(_) => return Vec::new(),
@@ -641,8 +632,15 @@ impl TermRecall {
     /// 预热：提前构建向量索引；Python 对位 `warmup_dense`（构建失败上抛，向量层已禁用）。
     pub fn warmup_dense(&self, stop: Option<&dyn CancelFlag>) -> Result<(), DenseError> {
         // Python 对位 `if self.dense is not None and self.mode == "enhanced"`
-        if self.mode == Mode::Enhanced && self.has_dense() {
-            self.ensure_dense_built(stop)?;
+        if self.mode == Mode::Enhanced
+            && self.has_dense()
+            && let Err(e) = self.ensure_dense_built(stop)
+        {
+            // 停止路径静默（Python ensure 遇 stop 直接 return）
+            if stop.is_some_and(|s| s.is_cancelled()) {
+                return Ok(());
+            }
+            return Err(e);
         }
         Ok(())
     }
@@ -663,7 +661,12 @@ impl TermRecall {
                 }
             }
         };
-        ensure_built_locked(&mut st_guard, &self.items)
+        let result = ensure_built_locked(&mut st_guard, &self.items);
+        if result.is_err() {
+            // 构建失败 → provider 已被清空，同步无锁状态
+            self.dense_present.store(false, Ordering::SeqCst);
+        }
+        result
     }
 
     /// 候选条目 → 第二轮提示词段落。Python 对位 `build_candidates_section`。
@@ -861,7 +864,10 @@ mod tests {
     #[test]
     fn test_on_with_single_item() {
         let single = vec![items()[0].clone()];
-        assert_eq!(TermRecall::new(single, 40, None, None, 20, "on").mode, Mode::On);
+        assert_eq!(
+            TermRecall::new(single, 40, None, None, 20, "on").mode,
+            Mode::On
+        );
     }
 
     /// Python 测试直译：TestModeRouting::test_empty_items_off
@@ -878,16 +884,19 @@ mod tests {
     fn test_has_dense() {
         assert!(!TermRecall::new(items(), 40, None, None, 20, "on").has_dense()); // on 档不用向量
         assert!(!TermRecall::new(items(), 40, None, None, 20, "enhanced").has_dense()); // 无后端
-        assert!(TermRecall::new(items(), 40, Some(Box::new(NoDense)), None, 20, "enhanced").has_dense());
-        assert!(!TermRecall::new(items(), 40, Some(Box::new(NoDense)), None, 20, "off").has_dense());
+        assert!(
+            TermRecall::new(items(), 40, Some(Box::new(NoDense)), None, 20, "enhanced").has_dense()
+        );
+        assert!(
+            !TermRecall::new(items(), 40, Some(Box::new(NoDense)), None, 20, "off").has_dense()
+        );
     }
 
     /// Python 测试直译：TestModeRouting::test_off_no_injection
     #[test]
     fn test_off_no_injection() {
-        let (section, kws) =
-            TermRecall::new(items(), 40, None, None, 20, "off")
-                .merged_injection(&parts(&[("filename", "制服")]), &[]);
+        let (section, kws) = TermRecall::new(items(), 40, None, None, 20, "off")
+            .merged_injection(&parts(&[("filename", "制服")]), &[]);
         assert_eq!(section, "");
         assert!(kws.is_empty());
     }
@@ -902,9 +911,10 @@ mod tests {
         assert!(got.contains(&"制服"));
         assert!(!got.contains(&"未命中词"));
         // 词边界语义：中文邻接裸子串不再命中
-        assert!(on()
-            .recall_literal(&parts(&[("filename", "她穿着制服奔跑")]))
-            .is_empty());
+        assert!(
+            on().recall_literal(&parts(&[("filename", "她穿着制服奔跑")]))
+                .is_empty()
+        );
     }
 
     /// Python 测试直译：TestRecallMatch::test_compact_match
@@ -953,14 +963,38 @@ mod tests {
                 .collect()
         };
         // 拒
-        assert!(!kws_of(&[("filename", "我的日常vlog记录")]).iter().any(|k| k == "日常"));
-        assert!(!kws_of(&[("filename", "原神同人志整理")]).iter().any(|k| k == "原神"));
-        assert!(!kws_of(&[("filename", "初音ミク演唱会现场")]).iter().any(|k| k == "初音ミク"));
+        assert!(
+            !kws_of(&[("filename", "我的日常vlog记录")])
+                .iter()
+                .any(|k| k == "日常")
+        );
+        assert!(
+            !kws_of(&[("filename", "原神同人志整理")])
+                .iter()
+                .any(|k| k == "原神")
+        );
+        assert!(
+            !kws_of(&[("filename", "初音ミク演唱会现场")])
+                .iter()
+                .any(|k| k == "初音ミク")
+        );
         // 收
-        assert!(kws_of(&[("filename", "【日常】制作花絮")]).iter().any(|k| k == "日常"));
-        assert!(kws_of(&[("filename", "原神2024新春会")]).iter().any(|k| k == "原神"));
+        assert!(
+            kws_of(&[("filename", "【日常】制作花絮")])
+                .iter()
+                .any(|k| k == "日常")
+        );
+        assert!(
+            kws_of(&[("filename", "原神2024新春会")])
+                .iter()
+                .any(|k| k == "原神")
+        );
         assert!(kws_of(&[("filename", "原神")]).iter().any(|k| k == "原神"));
-        assert!(kws_of(&[("filename", "【初音ミク】演唱会")]).iter().any(|k| k == "初音ミク"));
+        assert!(
+            kws_of(&[("filename", "【初音ミク】演唱会")])
+                .iter()
+                .any(|k| k == "初音ミク")
+        );
     }
 
     /// Python 测试直译：TestRecallMatch::test_cjk_boundary_group_agnostic
@@ -979,9 +1013,10 @@ mod tests {
             20,
             "on",
         );
-        assert!(tr
-            .recall_literal(&parts(&[("filename", "我的日常vlog记录")]))
-            .is_empty());
+        assert!(
+            tr.recall_literal(&parts(&[("filename", "我的日常vlog记录")]))
+                .is_empty()
+        );
     }
 
     /// Python 测试直译：TestRecallMatch::test_cjk_boundary_latin_unchanged
@@ -1036,10 +1071,8 @@ mod tests {
                 group: String::new(),
             },
         ];
-        let cands = TermRecall::new(its, 1, None, None, 20, "on").recall_literal(&parts(&[(
-            "filename",
-            "officelady主题【制服】",
-        )]));
+        let cands = TermRecall::new(its, 1, None, None, 20, "on")
+            .recall_literal(&parts(&[("filename", "officelady主题【制服】")]));
         assert_eq!(kws(&cands), vec!["制服"]);
     }
 
@@ -1065,7 +1098,10 @@ mod tests {
     /// Python 测试直译：TestRecallMatch::test_multi_part_joined
     #[test]
     fn test_multi_part_joined() {
-        let cands = on().recall_literal(&parts(&[("filename", "【制服】合集"), ("aux", "1girl 题材")]));
+        let cands = on().recall_literal(&parts(&[
+            ("filename", "【制服】合集"),
+            ("aux", "1girl 题材"),
+        ]));
         assert_eq!(kws(&cands), vec!["制服", "1girl"]);
     }
 
@@ -1141,9 +1177,7 @@ mod tests {
             20,
             "on",
         );
-        assert!(tr
-            .recall_literal(&parts(&[("aux", "画质细腻")]))
-            .is_empty());
+        assert!(tr.recall_literal(&parts(&[("aux", "画质细腻")])).is_empty());
     }
 
     /// Python 测试直译：TestRelatedRecall::test_section_excludes_related
@@ -1239,8 +1273,8 @@ mod tests {
             .merged_injection(&parts(&[("filename", "【制服】【海边】")]), &hits);
         // 预算被置顶条目吃满，海边挤出
         assert_eq!(kws, vec!["视觉确认", "制服"]);
-        let (section, kws) = on_top(its, 3)
-            .merged_injection(&parts(&[("filename", "【制服】【海边】")]), &hits);
+        let (section, kws) =
+            on_top(its, 3).merged_injection(&parts(&[("filename", "【制服】【海边】")]), &hits);
         assert_eq!(kws, vec!["视觉确认", "制服", "海边"]);
         assert!(
             section.find("- 视觉确认").unwrap() < section.find("- 海边").unwrap(),
@@ -1407,8 +1441,11 @@ mod tests {
     #[test]
     fn test_dense_candidate() {
         let dense = FakeDense::new(vec![("演播室", 0.68)], fake_obs());
-        let cands = enh(Some(Box::new(dense)))
-            .recall_dense(&parts(&[("plot", "女主播在演播室播报")]), &[], None);
+        let cands = enh(Some(Box::new(dense))).recall_dense(
+            &parts(&[("plot", "女主播在演播室播报")]),
+            &[],
+            None,
+        );
         assert!(kws(&cands).contains(&"演播室"));
     }
 
@@ -1434,7 +1471,12 @@ mod tests {
     #[test]
     fn test_top_n_cap() {
         let dense = FakeDense::new(
-            vec![("海边", 0.9), ("制服", 0.9), ("演播室", 0.9), ("洛丽塔", 0.9)],
+            vec![
+                ("海边", 0.9),
+                ("制服", 0.9),
+                ("演播室", 0.9),
+                ("洛丽塔", 0.9),
+            ],
             fake_obs(),
         );
         let cands = TermRecall::new(
@@ -1479,20 +1521,75 @@ mod tests {
         assert!(out.is_empty());
     }
 
+    /// 并发 recall_dense：后进调用等待在途搜索，而不是拿到空候选。
+    #[test]
+    fn recall_dense_concurrent_waits() {
+        struct BlockingDense {
+            started: std::sync::mpsc::Sender<()>,
+            gate: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+        }
+        impl DenseProvider for BlockingDense {
+            fn build_index(&mut self, _items: &[TagItem]) -> Result<(), DenseError> {
+                Ok(())
+            }
+            fn search(
+                &mut self,
+                _parts: &BTreeMap<String, String>,
+                _top_k: usize,
+            ) -> Result<Vec<DenseMatch>, DenseError> {
+                let _ = self.started.send(());
+                let (lock, cvar) = &*self.gate;
+                let mut released = lock.lock().unwrap();
+                while !*released {
+                    released = cvar.wait(released).unwrap();
+                }
+                Ok(vec![DenseMatch { idx: 0, score: 0.9 }])
+            }
+        }
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let gate = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let tr = Arc::new(enh(Some(Box::new(BlockingDense {
+            started: started_tx,
+            gate: Arc::clone(&gate),
+        }))));
+        let p = parts(&[("plot", "海边")]);
+
+        let tr1 = Arc::clone(&tr);
+        let p1 = p.clone();
+        let h1 = std::thread::spawn(move || tr1.recall_dense(&p1, &[], None));
+        started_rx.recv().unwrap(); // 首个搜索已持锁
+
+        let tr2 = Arc::clone(&tr);
+        let p2 = p.clone();
+        let h2 = std::thread::spawn(move || tr2.recall_dense(&p2, &[], None));
+        std::thread::sleep(std::time::Duration::from_millis(100));
+
+        let (lock, cvar) = &*gate;
+        *lock.lock().unwrap() = true;
+        cvar.notify_all();
+
+        let first = h1.join().unwrap();
+        let second = h2.join().unwrap();
+        assert!(!first.is_empty());
+        assert!(!second.is_empty(), "并发调用不应拿到空候选");
+    }
+
     /// Python 测试直译：TestDenseRecall::test_dense_failure_skips_round2
     #[test]
     fn test_dense_failure_skips_round2() {
         let dense = FakeDense::failing(fake_obs());
         let tr = enh(Some(Box::new(dense)));
-        assert!(tr
-            .recall_dense(&parts(&[("plot", "她在海边漫步")]), &[], None)
-            .is_empty());
-        assert!(tr
-            .dense
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .provider
-            .is_none());
+        assert!(
+            tr.recall_dense(&parts(&[("plot", "她在海边漫步")]), &[], None)
+                .is_empty()
+        );
+        assert!(
+            tr.dense
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .provider
+                .is_none()
+        );
         assert!(!tr.has_dense());
     }
 
@@ -1505,15 +1602,17 @@ mod tests {
         let tr = enh(Some(Box::new(dense)));
         tr.recall_dense(&parts(&[("plot", "海边")]), &[], None); // 触发 build
         *fail_flag.lock().unwrap() = true; // Python 对位 `dense.fail = True`
-        assert!(tr
-            .recall_dense(&parts(&[("plot", "海边")]), &[], None)
-            .is_empty());
-        assert!(tr
-            .dense
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .provider
-            .is_some());
+        assert!(
+            tr.recall_dense(&parts(&[("plot", "海边")]), &[], None)
+                .is_empty()
+        );
+        assert!(
+            tr.dense
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .provider
+                .is_some()
+        );
     }
 
     /// Python 测试直译：TestDenseRecall::test_build_once
@@ -1572,7 +1671,10 @@ mod tests {
         assert_eq!(tr.mode, Mode::On);
         assert_eq!(obs.lock().unwrap().build_count, 0); // on 模式不构建向量索引
         assert!(!tr.has_dense());
-        assert!(tr.recall_dense(&parts(&[("plot", "海边")]), &[], None).is_empty()); // on 模式不走向量召回
+        assert!(
+            tr.recall_dense(&parts(&[("plot", "海边")]), &[], None)
+                .is_empty()
+        ); // on 模式不走向量召回
     }
 
     /// Python 测试直译：TestDenseRecall::test_off_mode_ignores_dense
@@ -1581,7 +1683,10 @@ mod tests {
         let dense = FakeDense::new(vec![("海边", 0.6)], fake_obs());
         let tr = TermRecall::new(items(), 40, Some(Box::new(dense)), None, 20, "off");
         assert!(!tr.has_dense());
-        assert!(tr.recall_dense(&parts(&[("plot", "海边")]), &[], None).is_empty());
+        assert!(
+            tr.recall_dense(&parts(&[("plot", "海边")]), &[], None)
+                .is_empty()
+        );
     }
 
     /// Python 测试直译：TestDenseRecall::test_enhanced_without_dense_degrades（字面召回照常，等同 on）

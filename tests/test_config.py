@@ -7,6 +7,13 @@ from batch_rename.config import Config
 from batch_rename.utils import safe_int, safe_float
 
 
+class TestGuiDefaultConfig(unittest.TestCase):
+    def test_new_install_sampling(self):
+        from gui_app.config_store import _default_config
+        v = _default_config()["video"]
+        self.assertEqual((v["sampling_points"], v["frames_per_point"]), (11, 2))
+
+
 class TestConfigValidate(unittest.TestCase):
     def test_sampling_defaults(self):
         c = Config()

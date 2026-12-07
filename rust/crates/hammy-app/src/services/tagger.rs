@@ -1,7 +1,6 @@
 //! tagger — Hammy Tagger 辅助分类标签（Python `gui_app/tagger.py` 全量对位；
 //! 后段为 experimental.py tagger 命令编排对位；安装/GPU 锁与取消走 services::gates）。
 
-
 use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -267,6 +266,9 @@ pub fn load_term_library_map() -> Option<HashMap<String, TermLibEntry>> {
     let mut mapping: Option<HashMap<String, TermLibEntry>> = None;
     // Python: data = read_json(TERM_LIBRARY_FILE, None)；items 为 list 才进入
     let data = crate::services::workspace_store::read_json(&path, Value::Null);
+    if !data.is_object() {
+        push_log("[词条检索] 词条库解析失败，本次不过滤降级为仅英文", "warn");
+    }
     let items = data.get("items").cloned().unwrap_or(Value::Null);
     if let Some(list) = items.as_array() {
         let mut lib: HashMap<String, TermLibEntry> = HashMap::new();
@@ -320,7 +322,7 @@ pub fn load_term_library_map() -> Option<HashMap<String, TermLibEntry>> {
 }
 
 /// 安装尾部导入预设标签包到词条检索库（幂等）；Python 对位 `import_preset_terms`。
-pub fn import_preset_terms(log_fn: Option<&dyn Fn(&str)>) -> Value {
+pub fn import_preset_terms(log_fn: Option<&dyn Fn(&str)>) -> Result<Value, String> {
     let log = |m: &str| match log_fn {
         Some(f) => f(m),
         None => push_log(m, "info"),
@@ -328,7 +330,7 @@ pub fn import_preset_terms(log_fn: Option<&dyn Fn(&str)>) -> Value {
     let src = repo_dir().join(PRESET_TERMS_FILE);
     if !src.is_file() {
         log("[词条检索] 预设标签包缺失，跳过导入");
-        return json!({"imported": 0, "skipped": 0, "missing": true});
+        return Ok(json!({"imported": 0, "skipped": 0, "missing": true}));
     }
     let data = crate::services::workspace_store::read_json(&src, Value::Null);
     // Python: data 本身是 list → entries；否则 dict 的 items 键为 list 才有效
@@ -344,7 +346,7 @@ pub fn import_preset_terms(log_fn: Option<&dyn Fn(&str)>) -> Value {
         Some(e) if !e.as_array().map(Vec::is_empty).unwrap_or(true) => e,
         _ => {
             log("[词条检索] 预设标签包格式无效，跳过导入");
-            return json!({"imported": 0, "skipped": 0});
+            return Ok(json!({"imported": 0, "skipped": 0}));
         }
     };
     let lib = crate::services::prompts::load_term_library();
@@ -358,9 +360,7 @@ pub fn import_preset_terms(log_fn: Option<&dyn Fn(&str)>) -> Value {
     // Python: lib_en 为 tagger 两分组；lib_kw 为全库 keyword
     let mut lib_en: std::collections::HashSet<String> = items
         .iter()
-        .filter(|it| {
-            TAGGER_GROUPS.contains(&it.get("group").and_then(Value::as_str).unwrap_or(""))
-        })
+        .filter(|it| TAGGER_GROUPS.contains(&it.get("group").and_then(Value::as_str).unwrap_or("")))
         .filter_map(|it| it.get("related").and_then(Value::as_str))
         .map(str::to_string)
         .collect();
@@ -398,18 +398,19 @@ pub fn import_preset_terms(log_fn: Option<&dyn Fn(&str)>) -> Value {
         fresh.push(entry);
     }
     if !fresh.is_empty() {
-        let _ = crate::services::prompts::save_term_library(
+        crate::services::prompts::save_term_library(
             &Value::Array(items),
             &json!(mode),
             Some(&disabled_groups),
-        );
+        )
+        .map_err(|e| e.to_string())?;
     }
     log(&format!(
         "[词条检索] 预设标签导入完成: 新增 {} 条，跳过 {} 条（已存在）",
         fresh.len(),
         skipped
     ));
-    json!({"imported": fresh.len(), "skipped": skipped, "mode": mode})
+    Ok(json!({"imported": fresh.len(), "skipped": skipped, "mode": mode}))
 }
 
 /// Python 对位 `get_status`：安装状态（键序 dir_exists → precision → ready）。
@@ -888,15 +889,22 @@ fn child_alive(child: &Arc<Mutex<Child>>) -> bool {
         .unwrap_or(false)
 }
 
+/// 限时 join：超时后丢弃句柄，读取线程仍在后台等待 EOF。
+fn join_timeout(h: std::thread::JoinHandle<()>, timeout: Duration) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = h.join();
+        let _ = tx.send(());
+    });
+    let _ = rx.recv_timeout(timeout);
+}
+
 /// 子进程终止收尾；Python `_terminate_proc` 对位（Windows 上 taskkill /T /F 连进程树一起杀）。
 fn terminate_child(child: &Arc<Mutex<Child>>, wait_sec: f64) {
     // Windows 优先 taskkill /T /F：连子进程树一起杀，防引擎孙进程孤儿化（spawn 失败回退原路径）
     #[cfg(windows)]
     {
-        let pid = child
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .id();
+        let pid = child.lock().unwrap_or_else(|e| e.into_inner()).id();
         let mut tk = std::process::Command::new("taskkill");
         tk.args(["/T", "/F", "/PID", &pid.to_string()]);
         use std::os::windows::process::CommandExt;
@@ -1202,12 +1210,13 @@ impl<'a> AnalyzeStream<'a> {
             }
             std::thread::sleep(Duration::from_millis(50));
         }
-        // Python: self._out_thread.join(timeout=join_sec)（Rust 无超时 join；进程已终止保证管道 EOF）
+        // Python: self._out_thread.join(timeout=join_sec)（join_sec 停止 2s、否则 10s）
+        let join_secs = if stopped { 2 } else { 10 };
         if let Some(h) = self.out_thread.take() {
-            let _ = h.join();
+            join_timeout(h, Duration::from_secs(join_secs));
         }
         if let Some(h) = self.err_thread.take() {
-            let _ = h.join();
+            join_timeout(h, Duration::from_secs(join_secs));
         }
         // Python: unregister_subprocess(self.p) + os.unlink(self._params_path)
         unregister_subprocess(self.registry_key);
@@ -1332,7 +1341,12 @@ pub fn tagger_injection(
     let mut hits: Vec<(f64, TagItem)> = Vec::new();
     let mut c_words: Vec<(f64, String, String)> = Vec::new();
     for (_, key) in SEC_KEYS.iter() {
-        for t in entry.get(*key).and_then(Value::as_array).into_iter().flatten() {
+        for t in entry
+            .get(*key)
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
             let name = py_or_str(t.get("name"));
             let Some(v) = lib.get(&name) else {
                 continue; // 白名单外丢弃
@@ -1362,7 +1376,9 @@ pub fn tagger_injection(
     hits.sort_by(|a, b| a.0.total_cmp(&b.0));
     // Python: sorted(c_words)[:max(0, gen_n)] —— (score, en, zh) 元组序
     c_words.sort_by(|a, b| {
-        a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(&b.2))
+        a.0.total_cmp(&b.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.cmp(&b.2))
     });
     c_words.truncate(gen_n);
     // Python: " ".join(x for _, en, zh in ... for x in (en, zh) if x)
@@ -1376,8 +1392,8 @@ pub fn tagger_injection(
 }
 
 /// 将辅助分类标签结果合并保存到 tagger/tags.json（失败条目不落盘）；Python 对位 `save_tag_results`。
-pub fn save_tag_results(results: &Map<String, Value>) {
-    let _ = update_json(&tagger_tags_file(), Some(|| json!({})), |current| {
+pub fn save_tag_results(results: &Map<String, Value>) -> std::io::Result<()> {
+    update_json(&tagger_tags_file(), Some(|| json!({})), |current| {
         // Python: if not isinstance(current, dict): current = {}
         if !current.is_object() {
             *current = json!({});
@@ -1400,7 +1416,8 @@ pub fn save_tag_results(results: &Map<String, Value>) {
             }
         }
         Mutate::Modified
-    });
+    })
+    .map(|_| ())
 }
 
 /// 获取 Hammy-tagger 安装状态与模块配置（Python `get_tagger_status`）。
@@ -1464,10 +1481,15 @@ pub fn install_tagger(site: &str) -> Value {
         // Python `_auto_clean_uv_cache`：安装成功后自动清空 UV 包缓存
         let _ = uv.clean_uv_cache(Some(&|m: &str| push_log(m, "info")));
         // Python experimental.py 对位：安装尾部导入预设标签包（r["import"]）
-        let imp = import_preset_terms(None);
-        r.as_object_mut()
-            .unwrap()
-            .insert("import".to_string(), imp);
+        let imp = match import_preset_terms(None) {
+            Ok(imp) => imp,
+            Err(e) => {
+                let msg = format!("预设标签导入失败（不影响标签生成，可卸载重装重试）: {e}");
+                push_log(&msg, "err");
+                json!({"imported": 0, "skipped": 0, "error": e})
+            }
+        };
+        r.as_object_mut().unwrap().insert("import".to_string(), imp);
     }
     crate::services::gates::install_stop().reset();
     r
@@ -1704,7 +1726,9 @@ pub fn detect_ip_tags(items: &[(String, String)]) -> Value {
     }
 
     // 保存结果（取消/失败时保留已完成部分）
-    save_tag_results(&results);
+    if let Err(e) = save_tag_results(&results) {
+        push_log(&format!("  标签结果落盘失败: {e}"), "err");
+    }
 
     let ok_count = results.values().filter(|r| !truthy(r.get("error"))).count();
     if stopped {
@@ -1758,8 +1782,14 @@ impl Pipeline<'_, '_> {
     /// Python 对位 `_record_result`（done 先自增；未知 index 不记录；错误条目记 error 形态）。
     fn record_result(&mut self, vr: Value) {
         self.done += 1;
-        // Python: vi = int(vr.get("index", -1))——非数值按 -1 处理
-        let vi = vr.get("index").and_then(Value::as_i64).unwrap_or(-1);
+        // Python: vi = int(vr.get("index", -1))——浮点向零截断，非数值按 -1 处理
+        let vi = vr
+            .get("index")
+            .and_then(|v| match v {
+                Value::Number(n) => n.as_i64().or_else(|| n.as_f64().map(|f| f as i64)),
+                _ => None,
+            })
+            .unwrap_or(-1);
         // Python: vid, name = sent.pop(vi, (None, f"视频{vi + 1}"))
         let Some((vid, name)) = sent_remove(&mut self.sent, vi) else {
             return;
@@ -1949,8 +1979,13 @@ fn tagger_engine_unavailable(items: &[(String, String)]) -> Value {
 
 /// General 标签展示/使用个数（存储为全量，截取在消费侧）；Python 对位 `_general_count`。
 fn general_count() -> usize {
-    safe_int(load_tagger_config().get("general_count").unwrap_or(&Value::Null), 15).max(0)
-        as usize
+    safe_int(
+        load_tagger_config()
+            .get("general_count")
+            .unwrap_or(&Value::Null),
+        15,
+    )
+    .max(0) as usize
 }
 
 /// 获取指定视频的可展示 tagger 标签（仅映射命中，附中文=库 keyword）；Python `get_tagger_tags` 对位。
@@ -2005,7 +2040,7 @@ pub fn delete_tagger_tag(video_id: &str, group: &str, name: &str) -> Value {
     if group != "character_tags" && group != "ip_tags" && group != "general_tags" {
         return json!({"ok": false, "error": format!("无效的标签组: {group}")});
     }
-    let _ = update_json(&tagger_tags_file(), Some(|| json!({})), |current| {
+    let written = update_json(&tagger_tags_file(), Some(|| json!({})), |current| {
         if !current.is_object() {
             *current = json!({});
         }
@@ -2028,6 +2063,9 @@ pub fn delete_tagger_tag(video_id: &str, group: &str, name: &str) -> Value {
         }
         Mutate::Modified
     });
+    if let Err(e) = written {
+        return json!({"ok": false, "error": format!("保存标签失败: {e}")});
+    }
     let entry = load_tags().get(video_id).cloned().unwrap_or(json!({}));
     let char_ip = truthy(entry.get("character_tags")) || truthy(entry.get("ip_tags"));
     json!({"ok": true, "char_ip": char_ip})
@@ -2084,7 +2122,9 @@ pub fn get_tagger_all_tags() -> Value {
 
 /// 清除所有已保存的 tagger 标签（Python `clear_tagger_tags`）。
 pub fn clear_tagger_tags() -> Value {
-    let _ = write_json(&tagger_tags_file(), &json!({}));
+    if let Err(e) = write_json(&tagger_tags_file(), &json!({})) {
+        return json!({"ok": false, "error": format!("清除标签失败: {e}")});
+    }
     json!({"ok": true, "message": "已清除所有IP标签数据"})
 }
 
@@ -2212,7 +2252,6 @@ mod tests {
         assert_eq!(INFERENCE_BASE_SEC, 240.0);
         assert_eq!(INFERENCE_PER_VIDEO_SEC, 120.0);
     }
-
 
     /// 路径派生（作者/仓库 布局）。
     #[test]
@@ -2412,7 +2451,7 @@ mod tests {
         assert_eq!(m1.get("1girl").map(|e| e.zh.as_str()), Some("一个女孩"));
         assert_eq!(m1.get("touhou").map(|e| e.zh.as_str()), Some("东方Project"));
         assert_eq!(m1.len(), 2); // 非 tagger 组 / 重复 related（首见为准）不计入
-        // 缓存命中：改文件内容但 mtime 拨回 → 仍返回旧缓存
+                                 // 缓存命中：改文件内容但 mtime 拨回 → 仍返回旧缓存
         std::fs::write(
             &lib_path,
             r#"{"mode":"on","items":[{"keyword":"新内容","description":"","related":"changed","group":"Hammy-tagger"}]}"#,
@@ -2515,7 +2554,14 @@ mod tests {
             b64: format!("b{ts}"),
             point_index: pi,
         };
-        let frames = vec![f(0.0, 0), f(1.0, 0), f(2.0, 1), f(3.0, -1), f(4.0, -1), f(5.0, 1)];
+        let frames = vec![
+            f(0.0, 0),
+            f(1.0, 0),
+            f(2.0, 1),
+            f(3.0, -1),
+            f(4.0, -1),
+            f(5.0, 1),
+        ];
         let picked = per_point_frames(&frames);
         let got: Vec<(f64, i64)> = picked.iter().map(|x| (x.ts, x.point_index)).collect();
         assert_eq!(got, vec![(0.0, 0), (2.0, 1), (3.0, -1)]);
@@ -2848,7 +2894,7 @@ mod tests {
             "vid2": {"character_tags": [], "ip_tags": [], "error": "抽帧失败"},
             "vid3": {"character_tags": [], "ip_tags": [], "error": null}
         });
-        save_tag_results(results.as_object().unwrap());
+        save_tag_results(results.as_object().unwrap()).unwrap();
         reset_for_tests();
         // tagged ids：有 character/ip 标签的才计入（vid3 空标签不计）
         assert_eq!(get_tagger_tagged_ids().to_string(), r#"["vid1"]"#);
@@ -2865,12 +2911,21 @@ mod tests {
         )
         .unwrap();
         // mtime 粒度粗于连续写入间隔，显式拨 mtime 保证缓存失效
-        set_mtime(&crate::services::workspace_paths::term_library_file(), lib_t);
+        set_mtime(
+            &crate::services::workspace_paths::term_library_file(),
+            lib_t,
+        );
         let r = get_tagger_tags("vid1");
         let keys: Vec<&str> = r.as_object().unwrap().keys().map(String::as_str).collect();
         assert_eq!(
             keys,
-            ["ok", "character_tags", "ip_tags", "general_tags", "category"]
+            [
+                "ok",
+                "character_tags",
+                "ip_tags",
+                "general_tags",
+                "category"
+            ]
         );
         assert_eq!(r["ok"], true);
         assert_eq!(r["character_tags"][0]["name"], "1girl");
@@ -2887,11 +2942,14 @@ mod tests {
         let results2 = json!({
             "vid4": {"character_tags": [{"name": "unknown_en"}], "ip_tags": [], "category": "real", "error": null}
         });
-        save_tag_results(results2.as_object().unwrap());
+        save_tag_results(results2.as_object().unwrap()).unwrap();
         reset_for_tests();
         let r = get_tagger_tags("vid4");
         assert_eq!(r["character_tags"].as_array().unwrap().len(), 0);
-        assert_eq!(get_tagger_all_tags().to_string(), r#"{"vid1":["1girl","一个女孩","Touhou","东方Project"]}"#);
+        assert_eq!(
+            get_tagger_all_tags().to_string(),
+            r#"{"vid1":["1girl","一个女孩","Touhou","东方Project"]}"#
+        );
         // 库缺失（None）→ 不过滤、无 zh（文件已删，下一次 stat 失败即重置缓存）
         std::fs::remove_file(crate::services::workspace_paths::term_library_file()).unwrap();
         reset_for_tests();

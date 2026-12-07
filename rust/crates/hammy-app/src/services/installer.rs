@@ -179,9 +179,7 @@ if sys.platform == "win32":
 
 /// 写入/刷新 venv 补丁（幂等；site-packages 不存在时跳过）。
 fn install_no_console_patch(venv_dir: &std::path::Path) {
-    let site = hammy_engine::utils::to_long_path(
-        venv_dir.join("Lib").join("site-packages"),
-    );
+    let site = hammy_engine::utils::to_long_path(venv_dir.join("Lib").join("site-packages"));
     if !site.is_dir() {
         return;
     }
@@ -520,7 +518,7 @@ mod tests {
         assert_eq!(pcts, [100.0, 0.0, 33.3]);
     }
 
-    // 取消看门狗已随 Python 对位移除：取消语义由各安装循环的 stop 轮询承接，无对应测试。
+    // 取消语义由各安装循环的 stop 轮询承接。
 
     /// venv 无窗口补丁：写入 .pth + 模块，重复调用幂等。
     #[test]

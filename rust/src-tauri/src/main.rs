@@ -161,6 +161,12 @@ fn main() {
             .min_inner_size(900.0, 600.0)
             .resizable(true)
             .visible(false)
+            // WebView2 数据目录落到工作区（与 env::localize_runtime_dirs 同源）
+            .data_directory(
+                hammy_app::services::env::app_root()
+                    .join("_workspace")
+                    .join("webview"),
+            )
             .center()
             .build()
             .unwrap_or_else(|e| {

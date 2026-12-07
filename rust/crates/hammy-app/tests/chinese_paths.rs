@@ -47,10 +47,7 @@ fn set_roots(ws: &Path, app: &Path) {
 }
 
 fn find_ffmpeg() -> Option<PathBuf> {
-    let out = Command::new("where")
-        .arg("ffmpeg")
-        .output()
-        .ok()?;
+    let out = Command::new("where").arg("ffmpeg").output().ok()?;
     let s = String::from_utf8_lossy(&out.stdout);
     s.lines()
         .next()
@@ -142,7 +139,10 @@ fn collect_probe_extract_rename_nfo_chinese() {
     // 探测 + 抽帧（黑帧/黑边裁剪管线一并走到）
     let tools = FFmpegTools {
         ffmpeg: ffmpeg.to_string_lossy().to_string(),
-        ffprobe: ffmpeg.with_file_name("ffprobe.exe").to_string_lossy().to_string(),
+        ffprobe: ffmpeg
+            .with_file_name("ffprobe.exe")
+            .to_string_lossy()
+            .to_string(),
     };
     assert!(!tools.ffprobe.is_empty() && Path::new(&tools.ffprobe).is_file());
     let stop = AtomicCancel::new();
@@ -157,8 +157,7 @@ fn collect_probe_extract_rename_nfo_chinese() {
         ..Config::default()
     };
     let (info, frames) =
-        probe_and_extract_keyframes(&vp_str, &cfg, &stop, None, &ctx)
-            .expect("中文路径抽帧");
+        probe_and_extract_keyframes(&vp_str, &cfg, &stop, None, &ctx).expect("中文路径抽帧");
     assert!(info.duration > 0.0, "duration: {}", info.duration);
     assert!(!frames.is_empty(), "抽帧数: {}", frames.len());
     // 点位语义：帧带点位索引
@@ -228,8 +227,9 @@ fn workspace_store_history_thumbs_chinese() {
     assert_eq!(got["title"], "中文标题");
 
     // read_json_cached mtime 缓存（中文路径）
-    let cached =
-        hammy_app::services::workspace_store::read_json_cached(&hammy_app::services::workspace_paths::history_file());
+    let cached = hammy_app::services::workspace_store::read_json_cached(
+        &hammy_app::services::workspace_paths::history_file(),
+    );
     assert!(!cached["entries"].as_array().unwrap().is_empty());
 
     // config 读写（中文工作区根）
@@ -244,12 +244,12 @@ fn workspace_store_history_thumbs_chinese() {
     fs::create_dir_all(&lib).unwrap();
     let vp = make_video(&lib, "缩略图 测试.mp4", &ffmpeg);
     let vid2 = hammy_app::services::workspace_paths::stable_id(&vp.to_string_lossy());
-    let url = hammy_app::services::discovery::generate_thumbnail(
-        &vp.to_string_lossy(),
-        &vid2,
-    );
+    let url = hammy_app::services::discovery::generate_thumbnail(&vp.to_string_lossy(), &vid2);
     assert!(url.is_some(), "中文路径缩略图生成");
-    assert!(url.as_deref().unwrap_or("").starts_with("data:image/jpeg;base64,"));
+    assert!(url
+        .as_deref()
+        .unwrap_or("")
+        .starts_with("data:image/jpeg;base64,"));
 
     // 缓存帧 → 缩略图（generate_thumbnail_from_jpeg）
     let cache = hammy_app::services::workspace_paths::thumb_path(&vid2);

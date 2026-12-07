@@ -4,7 +4,7 @@ members = ["crates/hammy-engine", "crates/hammy-infra", "crates/hammy-app", "src
 
 [workspace.package]
 edition = "2024"
-version = "0.3.4"
+version = "0.3.5"
 license = "MIT"
 
 [workspace.dependencies]
@@ -31,6 +31,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_Graphics_Dwm",
     "Win32_UI_WindowsAndMessaging",
     "Win32_UI_Shell",
+    "Win32_Globalization",
 ] }
 
 # release 配置：opt-level="s" + fat LTO + CGU1 + panic=abort + strip，

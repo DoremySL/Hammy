@@ -234,9 +234,8 @@ fn test_save_config_deep_merge_keeps_other_keys() {
 #[test]
 fn test_set_tagger_config_merges_into_module_file() {
     let (_g, _ws) = setup("cfg_set_tagger");
-    let r = hammy_app::services::tagger::set_tagger_config(
-        &json!({"enabled": true, "threshold": 0.8}),
-    );
+    let r =
+        hammy_app::services::tagger::set_tagger_config(&json!({"enabled": true, "threshold": 0.8}));
     assert_eq!(r, json!({"ok": true}));
     let cfg = config_store::load_tagger_config();
     assert_eq!(cfg["enabled"], json!(true));

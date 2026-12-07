@@ -36,13 +36,19 @@ def path_stat(path: Union[str, Path]) -> os.stat_result:
     return os.stat(to_long_path(str(path)))
 
 
+def os_error_text(e: OSError) -> str:
+    """OS 错误简短文案：{strerror} (os error {code})。"""
+    code = getattr(e, "winerror", None) or e.errno
+    return f"{e.strerror} (os error {code})"
+
+
 def rename_file(src: str, dst: str) -> Tuple[bool, str]:
     try:
         os.replace(to_long_path(src), to_long_path(dst))
         return True, ""
     except OSError as e:
         logger.error(f"系统重命名失败: {e}")
-        return False, str(e)
+        return False, os_error_text(e)
 
 
 def force_rmtree(path: Union[str, Path]) -> None:

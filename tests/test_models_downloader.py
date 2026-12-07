@@ -917,6 +917,12 @@ class TestModelDownloadMixin(unittest.TestCase):
         self.assertEqual(r["url"], md.HF_ENDPOINT + "/unsloth/Qwen-GGUF")
         mo.assert_called_once_with(r["url"])
 
+    def test_open_repo_browser_failure(self):
+        with mock.patch("webbrowser.open", return_value=False):
+            r = self.api.model_open_repo("hf", "unsloth/Qwen-GGUF")
+        self.assertFalse(r["ok"])
+        self.assertEqual(r["error"], "打开浏览器失败")
+
     def test_open_repo_rejects_bad_id(self):
         with mock.patch("webbrowser.open") as mo:
             r = self.api.model_open_repo("hf", "../etc/passwd")

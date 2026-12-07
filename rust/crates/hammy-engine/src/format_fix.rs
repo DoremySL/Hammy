@@ -17,7 +17,9 @@ use crate::env::CREATE_NO_WINDOW;
 use crate::failed::move_with_companion;
 use crate::naming::{CollisionStatus, resolve_collision};
 use crate::similarity::{AtomicCancel, CancelFlag};
-use crate::utils::{normcase_normpath, path_exists, path_stat, rename_file, to_long_path};
+use crate::utils::{
+    is_junction, normcase_normpath, path_exists, path_stat, rename_file, to_long_path,
+};
 
 const _SKIP_DIRS: [&str; 2] = ["_failed", DUPLICATES_DIR];
 
@@ -138,16 +140,19 @@ impl FormatFixer {
         let mut comm_failed = false;
         let mut timed_out = false;
         loop {
-            let rc = child
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .try_wait();
+            let rc = child.lock().unwrap_or_else(|e| e.into_inner()).try_wait();
             match rc {
                 Ok(Some(code)) => {
                     returncode = Some(code.code().unwrap_or(1));
                     break;
                 }
                 Ok(None) => {
+                    if self.cancel.is_cancelled() {
+                        // 取消：立即终止子进程（Python run_subprocess_with_cancel 对位）
+                        let _ = child.lock().unwrap_or_else(|e| e.into_inner()).kill();
+                        comm_failed = true;
+                        break;
+                    }
                     if std::time::Instant::now() > deadline {
                         // TimeoutExpired → kill → communicate(5) → Python 侧返回 (None, None, None)
                         let _ = child.lock().unwrap_or_else(|e| e.into_inner()).kill();
@@ -262,11 +267,7 @@ fn matroska_doctype(path: &str) -> &'static str {
     }
 }
 
-fn map_extension(
-    fmt_name: &str,
-    major_brand: &str,
-    path: &str,
-) -> Option<&'static str> {
+fn map_extension(fmt_name: &str, major_brand: &str, path: &str) -> Option<&'static str> {
     let fmt_name = fmt_name.trim();
     if fmt_name == _MOV_FAMILY {
         let brand = major_brand.trim().to_uppercase();
@@ -485,7 +486,7 @@ fn walk_for_extensionless(root: &str, candidates: &mut Vec<String>, seen: &mut H
     if _SKIP_DIRS.contains(&root_name.as_str()) {
         return;
     }
-    let mut dirs: Vec<(String, PathBuf, bool)> = Vec::new();
+    let mut dirs: Vec<(String, PathBuf)> = Vec::new();
     let mut files: Vec<String> = Vec::new();
     let Ok(rd) = std::fs::read_dir(root) else {
         return;
@@ -494,7 +495,11 @@ fn walk_for_extensionless(root: &str, candidates: &mut Vec<String>, seen: &mut H
         let Ok(ft) = entry.file_type() else { continue };
         let name = entry.file_name().to_string_lossy().to_string();
         if ft.is_dir() {
-            dirs.push((name, entry.path(), ft.is_symlink()));
+            // Python os.walk：符号链接目录不跟随，junction 按目录递归
+            if ft.is_symlink() && !is_junction(entry.path()) {
+                continue;
+            }
+            dirs.push((name, entry.path()));
         } else {
             files.push(name);
         }
@@ -506,7 +511,8 @@ fn walk_for_extensionless(root: &str, candidates: &mut Vec<String>, seen: &mut H
             continue;
         }
         let full = Path::new(root).join(f);
-        if full.extension().is_some() {
+        // Python Path.suffix：尾点文件名（"a."）视为无扩展名
+        if full.extension().is_some_and(|e| !e.is_empty()) {
             continue;
         }
         let full_str = full.to_string_lossy().to_string();
@@ -514,10 +520,7 @@ fn walk_for_extensionless(root: &str, candidates: &mut Vec<String>, seen: &mut H
             candidates.push(full_str);
         }
     }
-    for (_, d, is_link) in dirs {
-        if is_link {
-            continue;
-        }
+    for (_, d) in dirs {
         walk_for_extensionless(&d.to_string_lossy(), candidates, seen);
     }
 }
@@ -852,8 +855,15 @@ fn py_splitlines(s: &str) -> Vec<&str> {
         let c = s[i..].chars().next().unwrap();
         if matches!(
             c,
-            '\n' | '\r' | '\u{0B}' | '\u{0C}' | '\u{1C}' | '\u{1D}' | '\u{1E}' | '\u{85}'
-                | '\u{2028}' | '\u{2029}'
+            '\n' | '\r'
+                | '\u{0B}'
+                | '\u{0C}'
+                | '\u{1C}'
+                | '\u{1D}'
+                | '\u{1E}'
+                | '\u{85}'
+                | '\u{2028}'
+                | '\u{2029}'
         ) {
             out.push(&s[start..i]);
             i += if c == '\r' && s[i + 1..].starts_with('\n') {

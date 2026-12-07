@@ -1,6 +1,5 @@
 //! srt_translate — SRT 字幕翻译（Python `gui_app/srt_translate.py` 全量对位；AI 调用走 hammy_engine::ai）。
 
-
 use std::collections::HashMap;
 use std::fmt;
 use std::path::Path;
@@ -9,6 +8,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use fancy_regex::Regex;
 use hammy_engine::ai::{AiClient, AiError, ChatTransport};
 use hammy_engine::similarity::CancelFlag;
+use hammy_engine::utils::py_decimal;
 use serde_json::{json, Map, Value};
 
 // ═══ 常量（Python 模块级常量逐项对照，数值与文本不得漂移） ═══════
@@ -108,24 +108,10 @@ fn py_splitlines(s: &str) -> Vec<String> {
     lines
 }
 
-/// Unicode Nd 数字块内的数值（各块起始均为 …0，低 4 位即值；Python `int()` 接受 Nd）。
-fn nd_digit_value(c: char) -> Option<u32> {
-    let u = c as u32;
-    match u {
-        0x0030..=0x0039 | 0x0660..=0x0669 | 0x06F0..=0x06F9 | 0x07C0..=0x07C9
-        | 0x0966..=0x096F | 0x09E6..=0x09EF | 0x0A66..=0x0A6F | 0x0AE6..=0x0AEF
-        | 0x0B66..=0x0B6F | 0x0BE6..=0x0BEF | 0x0C66..=0x0C6F | 0x0CE6..=0x0CEF
-        | 0x0D66..=0x0D6F | 0x0DE6..=0x0DEF | 0x0E50..=0x0E59 | 0x0ED0..=0x0ED9
-        | 0x0F20..=0x0F29 | 0x1040..=0x1049 | 0x17E0..=0x17E9 | 0x1810..=0x1819
-        | 0xFF10..=0xFF19 => Some(u & 0x0F),
-        _ => None,
-    }
-}
-
 /// Python 对位 `str.isdigit()`（Nd 数字并集；'²' 等上标 Python isdigit 为真但 int() 崩溃，
 /// 此处按非数字跳过）。
 fn py_isdigit(s: &str) -> bool {
-    !s.is_empty() && s.chars().all(|c| nd_digit_value(c).is_some())
+    !s.is_empty() && s.chars().all(|c| py_decimal(c).is_some())
 }
 
 /// Nd 数字串 → i64（Python `int()` 对位；空串/非 Nd/溢出 → None）。
@@ -135,7 +121,7 @@ fn py_nd_parse_i64(s: &str) -> Option<i64> {
     }
     let mut v: i64 = 0;
     for c in s.chars() {
-        let d = nd_digit_value(c)? as i64;
+        let d = py_decimal(c)? as i64;
         v = v.checked_mul(10)?.checked_add(d)?;
     }
     Some(v)

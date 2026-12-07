@@ -31,7 +31,7 @@ const _DEDUP_NCC_MIN: f64 = 0.80;
 /// PIL `convert("L")` 的定点灰度公式（RGB → u8）。
 #[inline]
 fn pil_luma(r: u8, g: u8, b: u8) -> u8 {
-    let v = (r as u32 * 19595 + g as u32 * 38470 + b as u32 * 7471) >> 16;
+    let v = (r as u32 * 19595 + g as u32 * 38470 + b as u32 * 7471 + 0x8000) >> 16;
     v as u8
 }
 
@@ -127,22 +127,28 @@ pub fn preprocess_frame_signature(jpeg: &[u8]) -> Option<(Vec<u8>, u64, Vec<u8>)
         if cw == 0 || ch == 0 {
             return None;
         }
-        // 裁剪取色复用已解码像素（Python 对位 im.crop；RGB 重编码）
-        let rgb: Vec<u8> = if is_luma {
-            pix.iter().flat_map(|&v| [v, v, v]).collect()
-        } else {
-            pix.clone()
-        };
-        let mut crop = Vec::with_capacity(cw * ch * 3);
-        for y in top..bottom {
-            let row = &rgb[y * w * 3..(y + 1) * w * 3];
-            for x in left..right {
-                crop.extend_from_slice(&row[x * 3..x * 3 + 3]);
-            }
-        }
         let mut buf = Cursor::new(Vec::new());
         let enc = jpeg_encoder::Encoder::new(&mut buf, JPEG_QUALITY);
-        enc.encode(&crop, cw as u16, ch as u16, ColorType::Rgb).ok()?;
+        if is_luma {
+            // PIL 对 L 模式原样保存为灰度 JPEG
+            let mut crop = Vec::with_capacity(cw * ch);
+            for y in top..bottom {
+                crop.extend_from_slice(&pix[y * w + left..y * w + right]);
+            }
+            enc.encode(&crop, cw as u16, ch as u16, ColorType::Luma)
+                .ok()?;
+        } else {
+            // 裁剪取色复用已解码像素（Python 对位 im.crop；RGB 重编码）
+            let mut crop = Vec::with_capacity(cw * ch * 3);
+            for y in top..bottom {
+                let row = &pix[y * w * 3..(y + 1) * w * 3];
+                for x in left..right {
+                    crop.extend_from_slice(&row[x * 3..x * 3 + 3]);
+                }
+            }
+            enc.encode(&crop, cw as u16, ch as u16, ColorType::Rgb)
+                .ok()?;
+        }
         // 裁剪后灰度提取为连续缓冲（行主序 cw×ch）
         let mut gray_crop = Vec::with_capacity(cw * ch);
         for y in top..bottom {
@@ -166,13 +172,11 @@ fn _dedup_point_frames(items: Vec<(Frame, u64, Vec<u8>)>) -> Vec<Frame> {
     let mut kept: Vec<(Frame, u64, Vec<u8>)> = Vec::new();
     let mut by_point: HashMap<i64, Vec<(u64, Vec<u8>)>> = HashMap::new();
     for (frame, dh, sig) in items {
-        let dup = by_point
-            .get(&frame.point_index)
-            .is_some_and(|prev| {
-                prev.iter().any(|(h, s)| {
-                    (dh ^ h).count_ones() <= _DEDUP_DHASH_MAX && ncc(&sig, s) >= _DEDUP_NCC_MIN
-                })
-            });
+        let dup = by_point.get(&frame.point_index).is_some_and(|prev| {
+            prev.iter().any(|(h, s)| {
+                (dh ^ h).count_ones() <= _DEDUP_DHASH_MAX && ncc(&sig, s) >= _DEDUP_NCC_MIN
+            })
+        });
         if dup {
             continue;
         }
@@ -203,10 +207,7 @@ pub fn preprocess_frames(frames: Vec<Frame>) -> Vec<Frame> {
                 .chunks(chunk)
                 .map(|c| s.spawn(|| c.iter().filter_map(signature_one).collect::<Vec<_>>()))
                 .collect();
-            handles
-                .into_iter()
-                .filter_map(|h| h.join().ok())
-                .collect()
+            handles.into_iter().filter_map(|h| h.join().ok()).collect()
         });
         items.extend(outs.into_iter().flatten());
     }
@@ -395,7 +396,11 @@ mod tests {
         let mut dec = JpegDecoder::new(Cursor::new(&out[..]));
         let _ = dec.decode().unwrap();
         let meta = dec.info().unwrap();
-        assert!(meta.height <= h - 16 && meta.height >= h - 24, "h: {}", meta.height);
+        assert!(
+            meta.height <= h - 16 && meta.height >= h - 24,
+            "h: {}",
+            meta.height
+        );
         assert_eq!(meta.width, w);
         assert_eq!(sig.len(), 32 * 32);
     }
@@ -456,7 +461,11 @@ mod tests {
 
     #[test]
     fn dedup_same_point_similar_dropped_cross_point_kept() {
-        let f = |ts: f64, pi: i64| Frame { ts, b64: String::new(), point_index: pi };
+        let f = |ts: f64, pi: i64| Frame {
+            ts,
+            b64: String::new(),
+            point_index: pi,
+        };
         let sig = vec![10u8; 1024];
         let items = vec![
             (f(0.0, 0), 0u64, sig.clone()),
@@ -469,12 +478,13 @@ mod tests {
 
     #[test]
     fn dedup_dhash_prefilter_keeps_distinct() {
-        let f = |ts: f64, pi: i64| Frame { ts, b64: String::new(), point_index: pi };
+        let f = |ts: f64, pi: i64| Frame {
+            ts,
+            b64: String::new(),
+            point_index: pi,
+        };
         let sig = vec![10u8; 1024];
-        let items = vec![
-            (f(0.0, 0), 0u64, sig.clone()),
-            (f(1.0, 0), u64::MAX, sig),
-        ];
+        let items = vec![(f(0.0, 0), 0u64, sig.clone()), (f(1.0, 0), u64::MAX, sig)];
         assert_eq!(_dedup_point_frames(items).len(), 2);
     }
 

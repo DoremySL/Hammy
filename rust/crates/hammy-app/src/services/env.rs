@@ -49,11 +49,7 @@ pub fn reset_caches_for_tests() {
 /// 运行期三类目录在应用目录下的落点：`(临时, WebView2 用户数据, uv 托管 Python)`。
 pub fn runtime_dir_paths(app_root: &Path) -> (PathBuf, PathBuf, PathBuf) {
     let ws = app_root.join("_workspace");
-    (
-        ws.join("temp"),
-        ws.join("webview"),
-        app_root.join("python"),
-    )
+    (ws.join("temp"), ws.join("webview"), app_root.join("python"))
 }
 
 /// 运行期系统盘写入重定向到应用目录（main 最早处调用，先于一切子进程与 WebView2 创建）。
@@ -92,7 +88,11 @@ pub fn venv_python_arg_detail() -> (String, bool, Option<&'static str>) {
         return venv_python_arg_decide(true, false, "", false);
     }
     let available = python_available();
-    let candidate = if available { resolve_python() } else { String::new() };
+    let candidate = if available {
+        resolve_python()
+    } else {
+        String::new()
+    };
     let usable = available && python_usable(&candidate);
     venv_python_arg_decide(false, available, &candidate, usable)
 }
@@ -324,11 +324,7 @@ pub fn python_usable(path: &str) -> bool {
     if path.trim().is_empty() || std::env::current_exe().ok().as_deref() == Some(p) {
         return false;
     }
-    let cmd = vec![
-        path.to_string(),
-        "-c".to_string(),
-        "import sys".to_string(),
-    ];
+    let cmd = vec![path.to_string(), "-c".to_string(), "import sys".to_string()];
     let cache_dir = app_root().join("UV-Tool").join("cache");
     let (rc, _, _) = hammy_infra::uv_env::run_subprocess(&cmd, 5.0, &cache_dir);
     let ok = rc == 0;

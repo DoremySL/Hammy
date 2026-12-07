@@ -15,6 +15,7 @@ use hammy_engine::pipeline::BatchPipeline;
 use hammy_engine::similarity::{AtomicCancel, CancelFlag};
 use hammy_engine::subprocess::RealSubprocessRunner;
 use hammy_engine::term_recall::TermRecall;
+use hammy_engine::utils::py_decimal;
 use hammy_engine::video::VideoMeta;
 
 use crate::log_bridge;
@@ -23,7 +24,7 @@ use crate::services::discovery;
 use crate::services::env::app_root;
 use crate::services::llama_integration;
 use crate::services::prompts;
-use crate::services::py_compat::truthy;
+use crate::services::py_compat::{truthy, value_to_str};
 use crate::services::rename_aux::{AsrInjectWorker, TaggerInjectWorker};
 use crate::services::workspace_paths::{nfo_dir, stable_id, tagger_tags_file, transcribe_srt_dir};
 use crate::services::workspace_service;
@@ -73,7 +74,10 @@ fn safe_float(d: &Value, key: &str, default: f64) -> f64 {
 // ═══ 引擎配置装配（Python `build_engine_config` 对位） ════════════════
 
 /// 从 GUI config.json 构建 Config；`llama_override` 为启动预案 override。
-pub fn build_engine_config(cfg_dict: &Value, llama_override: Option<&Value>) -> Result<Config, String> {
+pub fn build_engine_config(
+    cfg_dict: &Value,
+    llama_override: Option<&Value>,
+) -> Result<Config, String> {
     let mut cfg = Config::default();
 
     let section = |name: &str| -> Value { cfg_dict.get(name).cloned().unwrap_or(Value::Null) };
@@ -137,11 +141,14 @@ pub fn build_engine_config(cfg_dict: &Value, llama_override: Option<&Value>) -> 
     cfg.frame_time_tags = safe_int(&video, "frame_time_tags", cfg.frame_time_tags);
 
     let naming = section("naming");
-    cfg.naming_mode = match naming
-        .get("naming_mode")
-        .and_then(Value::as_str)
-        .unwrap_or("date")
-    {
+    // Python: str(naming.get("naming_mode", cfg.naming_mode) or "date")
+    let mode_val = naming.get("naming_mode");
+    let mode_str = if truthy(mode_val) {
+        value_to_str(mode_val.unwrap())
+    } else {
+        "date".to_string()
+    };
+    cfg.naming_mode = match mode_str.as_str() {
         "date" => NamingMode::Date,
         "original" => NamingMode::Original,
         "both" => NamingMode::Both,
@@ -216,7 +223,10 @@ fn llama_vram_warning(on_log: &LogCb) {
         // Python: subprocess.run(["nvidia-smi", …], timeout=5)
         use hammy_infra::gpu::{NvidiaSmiRunner, RealNvidiaSmiRunner};
         let r = RealNvidiaSmiRunner
-            .run(&["--query-gpu=memory.free", "--format=csv,noheader,nounits"], 5.0)
+            .run(
+                &["--query-gpu=memory.free", "--format=csv,noheader,nounits"],
+                5.0,
+            )
             .ok()?;
         // Python: frees = [int(x) for x in (r.stdout or "").split() if x.strip().isdigit()]
         let frees: Vec<i64> = r
@@ -258,7 +268,7 @@ pub fn srt_to_text(srt_content: &str, inject_timestamps: bool) -> String {
             }
             continue;
         }
-        if s.chars().all(|c| c.is_ascii_digit())
+        if s.chars().all(|c| py_decimal(c).is_some())
             && !s.is_empty()
             && i + 1 < raw.len()
             && raw[i + 1].trim().contains("-->")
@@ -270,30 +280,32 @@ pub fn srt_to_text(srt_content: &str, inject_timestamps: bool) -> String {
     lines.join(" ")
 }
 
-/// 时间轴头解析（Python `_SRT_TS_RE.match` 对位）。
+/// 时间轴头解析（Python `_SRT_TS_RE.match` 对位，`\d` 含 Unicode 十进制数字）。
 fn parse_srt_ts(s: &str) -> Option<i64> {
-    // (\d{2}):(\d{2}):(\d{2}),\d{3} -->
-    let b = s.as_bytes();
-    if b.len() < 12
-        || !(b[0].is_ascii_digit()
-            && b[1].is_ascii_digit()
-            && b[2] == b':'
-            && b[3].is_ascii_digit()
-            && b[4].is_ascii_digit()
-            && b[5] == b':'
-            && b[6].is_ascii_digit()
-            && b[7].is_ascii_digit()
-            && b[8] == b','
-            && b[9].is_ascii_digit()
-            && b[10].is_ascii_digit()
-            && b[11].is_ascii_digit())
-        || !s[12..].starts_with(" --> ")
-    {
+    fn two(it: &mut std::str::Chars) -> Option<i64> {
+        let a = py_decimal(it.next()?)?;
+        let b = py_decimal(it.next()?)?;
+        Some((a * 10 + b) as i64)
+    }
+    let mut it = s.chars();
+    let h = two(&mut it)?;
+    if it.next()? != ':' {
         return None;
     }
-    let h: i64 = s[0..2].parse().ok()?;
-    let mn: i64 = s[3..5].parse().ok()?;
-    let sec: i64 = s[6..8].parse().ok()?;
+    let mn = two(&mut it)?;
+    if it.next()? != ':' {
+        return None;
+    }
+    let sec = two(&mut it)?;
+    if it.next()? != ',' {
+        return None;
+    }
+    for _ in 0..3 {
+        py_decimal(it.next()?)?;
+    }
+    if !it.as_str().starts_with(" --> ") {
+        return None;
+    }
     Some(h * 3600 + mn * 60 + sec)
 }
 
@@ -369,8 +381,7 @@ fn build_transcribe_meta_map(paths: &[String], wcfg: &Value) -> HashMap<String, 
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string();
-        let block =
-            crate::services::rename_aux::format_transcribe_block(&text, &lang, max_chars);
+        let block = crate::services::rename_aux::format_transcribe_block(&text, &lang, max_chars);
         if !block.is_empty() {
             result.insert(vp.clone(), block);
         }
@@ -410,7 +421,7 @@ struct RunnerState {
 /// 后台线程运行 BatchPipeline（Python runner.py 对位）。
 pub struct PipelineRunner {
     state: Mutex<RunnerState>,
-    stop: Arc<AtomicCancel>,
+    stop: Mutex<Arc<AtomicCancel>>,
     start_lock: Mutex<()>,
     /// 退出清理轮询用：finally 的 flush_batch 成功后置位。
     history_flushed: Arc<AtomicBool>,
@@ -426,7 +437,7 @@ impl PipelineRunner {
     pub fn new() -> Self {
         Self {
             state: Mutex::new(RunnerState { thread: None }),
-            stop: Arc::new(AtomicCancel::new()),
+            stop: Mutex::new(Arc::new(AtomicCancel::new())),
             start_lock: Mutex::new(()),
             history_flushed: Arc::new(AtomicBool::new(false)),
         }
@@ -442,7 +453,7 @@ impl PipelineRunner {
 
     /// 请求中止进行中的任务（Python `stop()`）。
     pub fn stop(&self) {
-        self.stop.cancel();
+        self.stop.lock().unwrap().cancel();
     }
 
     /// 退出清理轮询用：history 已落盘信号。
@@ -451,7 +462,12 @@ impl PipelineRunner {
     }
 
     /// 启动处理；已在运行时返回错误。
-    pub fn run(&self, paths: Vec<String>, callbacks: RunCallbacks, llama: Option<LlamaIntegration>) -> Value {
+    pub fn run(
+        &self,
+        paths: Vec<String>,
+        callbacks: RunCallbacks,
+        llama: Option<LlamaIntegration>,
+    ) -> Value {
         let _start = self.start_lock.lock().unwrap();
         if self.is_running() {
             return json!({"ok": false, "error": "已有自动重命名任务在运行"});
@@ -474,13 +490,18 @@ impl PipelineRunner {
         };
 
         let progress = Arc::new(Mutex::new((0i64, paths.len() as i64)));
-        self.stop.reset();
+        // 每批新建停止标志：旧批次线程持旧 Arc，不受 reset 影响
+        let stop = {
+            let mut guard = self.stop.lock().unwrap();
+            *guard = Arc::new(AtomicCancel::new());
+            Arc::clone(&guard)
+        };
         self.history_flushed
             .store(false, std::sync::atomic::Ordering::SeqCst);
 
         // _emit_file_done 所需上下文
         let frame_time_tags = engine_cfg.frame_time_tags;
-        let stop = Arc::clone(&self.stop);
+        let thread_stop = Arc::clone(&stop);
         let cbs = callbacks.clone();
         let progress_emit = Arc::clone(&progress);
 
@@ -510,7 +531,6 @@ impl PipelineRunner {
             },
         );
 
-        let thread_stop = Arc::clone(&self.stop);
         let thread_cbs = callbacks.clone();
         let thread_history_flushed = Arc::clone(&self.history_flushed);
 
@@ -581,7 +601,11 @@ fn emit_file_done(
     }
     // status=ok/skipped 才写 history
     if status == "ok" || status == "skipped" {
-        // Python 抛 OSError 中断管线；Rust 降级为 stderr 告警（单条丢失不终止整批）
+        if frame_time_tags == 2 {
+            // 先标记再写 history：缩略图回退路径需从 history 读取 thumb_time
+            entry["thumb_refresh"] = json!(true);
+        }
+        // history 写入失败仅告警，不阻断进度与推送
         if let Err(e) = append_history_entry(&entry) {
             log_bridge::stderr_line(&format!("[runner] history 写入失败: {e}"));
         }
@@ -602,7 +626,6 @@ fn emit_file_done(
             if !refreshed {
                 let _ = discovery::generate_thumbnail(effective_new, &vid);
             }
-            entry["thumb_refresh"] = json!(true);
         }
     }
     // 停止检查点：stop 后每完成一个文件即落盘一次（keep_mode）
@@ -967,6 +990,8 @@ fn run_pipeline(
                 }
                 if let Err(e) = warm_tr.warmup_dense(Some(warm_stop.as_ref())) {
                     log::info!("[RAG] 向量索引预热失败，增强档降级为单轮: {}", e.0);
+                } else if !warm_tr.has_dense() {
+                    log::info!("[RAG] 向量索引构建失败，增强档降级为单轮");
                 }
                 let _ = warm_tx.send(());
             })
@@ -1262,10 +1287,8 @@ pub fn export_nfo(vid: &str) -> Value {
         Ok(_) => {
             // Python shutil.copy2 保留 mtime（std::fs::copy 不复制）
             if let Ok(mtime) = std::fs::metadata(&cache).and_then(|m| m.modified()) {
-                let _ = filetime::set_file_mtime(
-                    &target,
-                    filetime::FileTime::from_system_time(mtime),
-                );
+                let _ =
+                    filetime::set_file_mtime(&target, filetime::FileTime::from_system_time(mtime));
             }
             json!({
                 "ok": true,
@@ -1431,8 +1454,7 @@ mod tests {
         );
         let cfg2 = build_engine_config(&json!({"nfo_auto_export": true}), None).unwrap();
         assert_eq!(cfg2.nfo_target_dir, None);
-        let cfg3 =
-            build_engine_config(&json!({"naming": {"naming_mode": "DATE"}}), None).unwrap();
+        let cfg3 = build_engine_config(&json!({"naming": {"naming_mode": "DATE"}}), None).unwrap();
         assert_eq!(cfg3.naming_mode, NamingMode::None);
     }
 
@@ -1441,17 +1463,20 @@ mod tests {
         let _g = crate::services::test_util::test_lock();
         crate::services::workspace_paths::set_workspace_root_for_tests(temp_ws("bec_ws2"));
         crate::services::workspace_store::reset_for_tests();
-        let cfg = build_engine_config(&json!({
-            "ai": {"model": "m", "base_url": "http://x/v1", "api_key": "k",
-                   "max_tokens": 100, "temperature": 0.5, "top_p": 0.9,
-                   "retry_times": 1, "ai_timeout": 60, "ai_workers": 2,
-                   "enforce_json_mode": false, "rag_top_k": 10},
-            "video": {"sampling_points": 3, "frames_per_point": 2,
-                      "frame_max_side": 320, "frame_time_tags": 0},
-            "naming": {"naming_mode": "both"},
-            "experimental": {"rag_vec_enabled": true, "rag_vec_device": "cuda",
-                             "rag_vec_threshold": 0.3, "rag_vec_top_n": 5}
-        }), None)
+        let cfg = build_engine_config(
+            &json!({
+                "ai": {"model": "m", "base_url": "http://x/v1", "api_key": "k",
+                       "max_tokens": 100, "temperature": 0.5, "top_p": 0.9,
+                       "retry_times": 1, "ai_timeout": 60, "ai_workers": 2,
+                       "enforce_json_mode": false, "rag_top_k": 10},
+                "video": {"sampling_points": 3, "frames_per_point": 2,
+                          "frame_max_side": 320, "frame_time_tags": 0},
+                "naming": {"naming_mode": "both"},
+                "experimental": {"rag_vec_enabled": true, "rag_vec_device": "cuda",
+                                 "rag_vec_threshold": 0.3, "rag_vec_top_n": 5}
+            }),
+            None,
+        )
         .unwrap();
         assert_eq!(cfg.model, "m");
         assert_eq!(cfg.max_tokens, 100);
@@ -1483,9 +1508,12 @@ mod tests {
             json!({"enabled": true, "integrate": true, "port": 8080, "parallel": 2}).to_string(),
         )
         .unwrap();
-        let cfg = build_engine_config(&json!({
-            "ai": {"model": "remote", "base_url": "http://remote/v1", "api_key": "rk"}
-        }), None)
+        let cfg = build_engine_config(
+            &json!({
+                "ai": {"model": "remote", "base_url": "http://remote/v1", "api_key": "rk"}
+            }),
+            None,
+        )
         .unwrap();
         assert_eq!(cfg.model, "model");
         assert_eq!(cfg.api_key, "not-needed");
@@ -1562,7 +1590,11 @@ mod tests {
         .unwrap();
         let ts_file = crate::services::workspace_paths::transcribe_transcripts_file();
         std::fs::create_dir_all(ts_file.parent().unwrap()).unwrap();
-        std::fs::write(&ts_file, json!({vid.clone(): {"language": "ja"}}).to_string()).unwrap();
+        std::fs::write(
+            &ts_file,
+            json!({vid.clone(): {"language": "ja"}}).to_string(),
+        )
+        .unwrap();
         let got = build_transcribe_meta_map(&["x.mp4".to_string()], &exp);
         assert_eq!(got.len(), 1);
         let txt = got.get("x.mp4").unwrap();
@@ -1572,7 +1604,10 @@ mod tests {
         let exp200 = json!({"enabled": true, "max_chars": 200});
         std::fs::write(
             srt_dir.join(format!("{vid}.srt")),
-            format!("1\r\n00:00:00,000 --> 00:00:02,000\r\n{}\r\n", "字".repeat(1200)),
+            format!(
+                "1\r\n00:00:00,000 --> 00:00:02,000\r\n{}\r\n",
+                "字".repeat(1200)
+            ),
         )
         .unwrap();
         let got = build_transcribe_meta_map(&["x.mp4".to_string()], &exp200);

@@ -1,8 +1,7 @@
 //! discovery — 多源视频发现、已处理过滤与缩略图/探针
 //!（Python `gui_app/discovery.py` 对位）。
 //! JSON 形态键序与 Python dict 一致；路径归一 normcase(normpath)；子进程经
-//! [`runner`] seam 注入；并发原语自实现；os.walk 语义手写对位（详见各函数注释）。
-
+//! [`runner`] seam 注入；并发原语自实现；os.walk 语义手写对位。
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
@@ -14,13 +13,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde_json::{json, Map, Value};
 
 use hammy_engine::collector::{is_mpeg_ts, is_video_file, py_norm_input};
+use hammy_engine::dedup::DUPLICATES_DIR;
 use hammy_engine::env::{VIDEO_EXTS_AMBIGUOUS, VIDEO_EXTS_CERTAIN};
 use hammy_engine::format_fix::CONVERT_EXTS;
-use hammy_engine::dedup::DUPLICATES_DIR;
 use hammy_engine::subprocess::{AtomicCancel, SubprocessRunner};
 use hammy_engine::utils::{
-    force_rmtree, is_junction, normcase_normpath, path_exists, path_stat, safe_float, safe_int,
-    to_long_path,
+    force_rmtree, is_junction, normcase_normpath, path_exists, path_stat, py_decimal, safe_float,
+    safe_int, to_long_path,
 };
 
 use crate::services::constants::{
@@ -334,10 +333,7 @@ fn _build_history_path_index() -> (HashSet<String>, HashSet<String>, HashMap<Str
     let mut by_path: HashMap<String, Value> = HashMap::new();
     // 借用迭代（免 entries 全量深拷贝；仅 by_path 落表时克隆命中条目）
     let empty = Vec::new();
-    let entries = h
-        .get("entries")
-        .and_then(Value::as_array)
-        .unwrap_or(&empty);
+    let entries = h.get("entries").and_then(Value::as_array).unwrap_or(&empty);
     for e in entries {
         let status = e.get("status").and_then(Value::as_str).unwrap_or("");
         // Python `if p:`：缺失/null/空串均跳过（非字符串条目 Python 会 TypeError，
@@ -511,11 +507,11 @@ pub fn set_probe_runner_for_tests(r: Option<Arc<dyn SubprocessRunner>>) {
 }
 
 /// 引擎原语 → Python `subprocess.run` 语义映射：Err = spawn 失败上抛，
-/// Ok(None) = 超时/取消中断尝试链，Ok(Some(out)) = 正常结束。
-fn run_capture(cmd: &[String], timeout: f64) -> Result<Option<Vec<u8>>, String> {
+/// Ok((None, _)) = 超时/取消中断尝试链，Ok((code, Some(out))) = 正常结束。
+fn run_capture(cmd: &[String], timeout: f64) -> Result<(Option<i32>, Option<Vec<u8>>), String> {
     let cancel = AtomicCancel::new(); // 恒不取消：仅超时语义
-    let (_code, stdout, _stderr) = runner().run(cmd, timeout, &cancel)?;
-    Ok(stdout)
+    let (code, stdout, _stderr) = runner().run(cmd, timeout, &cancel)?;
+    Ok((code, stdout))
 }
 
 // ═══ 探针缓存 ══════════════════════════════════════════════════
@@ -678,8 +674,9 @@ fn _ffprobe_video(path: &str) -> Value {
         path.to_string(),
     ];
     match run_capture(&cmd, PROBE_TIMEOUT) {
-        Ok(Some(stdout)) => _parse_ffprobe_stdout(&stdout),
-        _ => json!({}), // Ok(None)=超时（TimeoutExpired）、Err=spawn 失败（FileNotFoundError）
+        // Python: result.returncode != 0 → {}（坏文件不落缓存）
+        Ok((Some(0), Some(stdout))) => _parse_ffprobe_stdout(&stdout),
+        _ => json!({}), // 超时/spawn 失败/非零退出码
     }
 }
 
@@ -692,6 +689,10 @@ fn _parse_ffprobe_stdout(stdout: &[u8]) -> Value {
     };
     // Python：data 非 dict → data.get AttributeError → {}
     if !data.is_object() {
+        return json!({});
+    }
+    // 空对象视为无效（Python 会生成全零元数据并缓存，但命中条件恒假）
+    if data.as_object().is_some_and(|o| o.is_empty()) {
         return json!({});
     }
     // fmt = data.get("format", {})：缺失 → {}；非 dict（含显式 null）→ Python
@@ -784,13 +785,11 @@ fn _parse_ffprobe_stdout(stdout: &[u8]) -> Value {
 /// （hammy-app 未依赖 regex crate；Python `\d` 的 Unicode 数字分支不出现）。
 fn thumb_time_fullmatch(s: &str) -> bool {
     let parts: Vec<&str> = s.split(':').collect();
-    parts.len() == 3
-        && (1..=3).contains(&parts[0].len())
-        && parts[0].bytes().all(|b| b.is_ascii_digit())
-        && parts[1].len() == 2
-        && parts[1].bytes().all(|b| b.is_ascii_digit())
-        && parts[2].len() == 2
-        && parts[2].bytes().all(|b| b.is_ascii_digit())
+    let digits = |p: &str, min: usize, max: usize| {
+        let n = p.chars().count();
+        (min..=max).contains(&n) && p.chars().all(|c| py_decimal(c).is_some())
+    };
+    parts.len() == 3 && digits(parts[0], 1, 3) && digits(parts[1], 2, 2) && digits(parts[2], 2, 2)
 }
 
 /// Python 对位 `_history_thumb_seconds`：history 中 AI 给出的 thumb_time
@@ -807,10 +806,14 @@ fn _history_thumb_seconds(vid: &str) -> Option<f64> {
         return None;
     }
     let mut parts = t.split(':');
-    // fullmatch 已保证三段为纯 ASCII 数字，parse 必成功
-    let h: i64 = parts.next()?.parse().unwrap_or(0);
-    let m: i64 = parts.next()?.parse().unwrap_or(0);
-    let s: i64 = parts.next()?.parse().unwrap_or(0);
+    // fullmatch 已保证三段为十进制数字
+    let num = |p: &str| -> i64 {
+        p.chars()
+            .fold(0i64, |acc, c| acc * 10 + py_decimal(c).unwrap_or(0) as i64)
+    };
+    let h = num(parts.next()?);
+    let m = num(parts.next()?);
+    let s = num(parts.next()?);
     Some((h * 3600 + m * 60 + s) as f64)
 }
 
@@ -825,7 +828,12 @@ pub fn invalidate_thumbnail(vid: &str) {
 /// argv 与 Python 逐参数一致。
 ///
 /// 返回 None 表示 Python 异常路径（超时 / spawn 失败），由调用方中断尝试链。
-fn _run_frame_extract(path: &str, ss: f64, quality: i64, vf: Option<&str>) -> Option<Vec<u8>> {
+fn _run_frame_extract(
+    path: &str,
+    ss: f64,
+    quality: i64,
+    vf: Option<&str>,
+) -> Option<(Option<i32>, Vec<u8>)> {
     let mut cmd = vec![
         ffmpeg_exe(),
         "-y".to_string(),
@@ -852,7 +860,9 @@ fn _run_frame_extract(path: &str, ss: f64, quality: i64, vf: Option<&str>) -> Op
     ]);
     // subprocess.run(cmd, capture_output=True, timeout=THUMB_TIMEOUT, **SUBPROCESS_KWARGS)
     // 对位（引擎原语已封装 CREATE_NO_WINDOW + 注册表/Job Object + 超时强杀）
-    run_capture(&cmd, THUMB_TIMEOUT).ok().flatten()
+    run_capture(&cmd, THUMB_TIMEOUT)
+        .ok()
+        .and_then(|(code, out)| out.map(|o| (code, o)))
 }
 
 /// Python 对位 `_thumb_seek_attempts`：取帧点位——history 的 thumb_time 优先，
@@ -886,9 +896,8 @@ pub fn generate_poster(path: &str, vid: &str) -> Option<Vec<u8>> {
     let _permit = FFMPEG_SEMAPHORE.acquire();
     for ss in &attempts {
         match _run_frame_extract(path, *ss, 2, None) {
-            // returncode==0 + JPEG 魔数（引擎原语不透出 returncode，以 JPEG 头门禁对位）
-            Some(out) if out.starts_with(&[0xff, 0xd8]) => return Some(out),
-            Some(_) => {}        // 非法输出 → 尝试下一个点位（循环继续）
+            Some((Some(0), out)) if out.starts_with(&[0xff, 0xd8]) => return Some(out),
+            Some(_) => {}        // 非零退出/非法输出 → 尝试下一个点位（循环继续）
             None => return None, // 异常路径：整链中断（Python except 对位）
         }
     }
@@ -957,13 +966,13 @@ pub fn generate_thumbnail_with_max_side(path: &str, vid: &str, max_side: u32) ->
     let attempts = _thumb_seek_attempts(path, vid);
     let vf = format!("scale={max_side}:-1");
     let _permit = FFMPEG_SEMAPHORE.acquire();
-    let mut last: Option<Vec<u8>> = None;
+    let mut last: Option<(Option<i32>, Vec<u8>)> = None;
     let mut aborted = false;
     for ss in &attempts {
         match _run_frame_extract(path, *ss, 5, Some(&vf)) {
-            Some(out) => {
-                let ok = out.starts_with(&[0xff, 0xd8]);
-                last = Some(out);
+            Some((code, out)) => {
+                let ok = code == Some(0) && out.starts_with(&[0xff, 0xd8]);
+                last = Some((code, out));
                 if ok {
                     break;
                 }
@@ -975,7 +984,7 @@ pub fn generate_thumbnail_with_max_side(path: &str, vid: &str, max_side: u32) ->
         }
     }
     if !aborted {
-        if let Some(out) = last {
+        if let Some((Some(0), out)) = last {
             if out.starts_with(&[0xff, 0xd8]) {
                 // 原子写入磁盘缓存（tmp + os.replace，避免并发写出截断 JPEG）
                 let tmp = cache.with_extension("jpg.tmp"); // with_suffix(".jpg.tmp") 对位
@@ -1082,10 +1091,13 @@ const _PS_PACK_START: [u8; 4] = [0x00, 0x00, 0x01, 0xba];
 const _TS_EXTS: [&str; 3] = [".ts", ".mts", ".m2ts"];
 
 fn _ext_lower(path: &str) -> String {
-    Path::new(path)
-        .extension()
-        .map(|e| format!(".{}", e.to_string_lossy().to_lowercase()))
-        .unwrap_or_default()
+    // Python os.path.splitext：前导点不算扩展名分隔（"..mp4" 无扩展名）
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    let rest = name.trim_start_matches('.');
+    match rest.rfind('.') {
+        Some(i) => rest[i..].to_lowercase(),
+        None => String::new(),
+    }
 }
 
 /// 文件头嗅探弱索引封装（MPEG-TS / MPEG-PS / FLV）。
@@ -1453,6 +1465,20 @@ mod tests {
         m.probe_replies = Arc::new(Mutex::new(replies));
         set_probe_runner_for_tests(Some(Arc::new(m.clone())));
         m
+    }
+
+    /// 固定非零退出码的 runner（ffprobe 坏文件）。
+    struct NonZeroRunner;
+
+    impl SubprocessRunner for NonZeroRunner {
+        fn run(
+            &self,
+            _cmd: &[String],
+            _timeout: f64,
+            _cancel: &dyn hammy_engine::subprocess::CancelFlag,
+        ) -> Result<(Option<i32>, Option<Vec<u8>>, Option<Vec<u8>>), String> {
+            Ok((Some(1), Some(probe_json("1.5", "0", "3")), Some(Vec::new())))
+        }
     }
 
     /// 安装探测 + 抽帧两类回复的 mock。
@@ -2005,6 +2031,33 @@ mod tests {
         let e = setup("probe_timeout");
         let vstr = touch(&e.tree.join("v.mp4"), b"x");
         let _m = install_probe_mock(vec![Ok(None)]); // Python TimeoutExpired 对位
+        pin_root(&e);
+        let info = probe_video(&vstr);
+        assert_eq!(info, json!({}));
+        pin_root(&e);
+        flush_probe_cache(true).unwrap();
+        assert!(!probe_cache_file().exists());
+    }
+
+    #[test]
+    fn probe_video_nonzero_exit_not_cached() {
+        let e = setup("probe_nonzero");
+        let vstr = touch(&e.tree.join("v.mp4"), b"x");
+        set_probe_runner_for_tests(Some(Arc::new(NonZeroRunner)));
+        pin_root(&e);
+        let info = probe_video(&vstr);
+        set_probe_runner_for_tests(None);
+        assert_eq!(info, json!({}));
+        pin_root(&e);
+        flush_probe_cache(true).unwrap();
+        assert!(!probe_cache_file().exists());
+    }
+
+    #[test]
+    fn probe_video_empty_json_not_cached() {
+        let e = setup("probe_emptyjson");
+        let vstr = touch(&e.tree.join("v.mp4"), b"x");
+        let _m = install_probe_mock(vec![Ok(Some(b"{}".to_vec()))]);
         pin_root(&e);
         let info = probe_video(&vstr);
         assert_eq!(info, json!({}));

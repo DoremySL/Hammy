@@ -2,6 +2,7 @@
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -262,7 +263,8 @@ fn dispatch(
                     it["size_str"] = json!(fmt_size(size));
                     let ok = e.get("ok").and_then(Value::as_bool).unwrap_or(false);
                     let ext = e.get("ext").and_then(Value::as_str).unwrap_or("");
-                    it["convert"] = json!(ok && hammy_engine::format_fix::CONVERT_EXTS.contains(&ext));
+                    it["convert"] =
+                        json!(ok && hammy_engine::format_fix::CONVERT_EXTS.contains(&ext));
                     items.push(it);
                 }
             }
@@ -403,11 +405,18 @@ fn dispatch(
         // ── 语音转录（experimental.py transcribe 段对位，transcribe.cpp） ──
         "get_transcribe_status" => Ok(services::transcribe::get_transcribe_status()),
         "set_transcribe_config" => {
-            let values = args.first().cloned().unwrap_or(json!({}));
+            let values = args
+                .first()
+                .filter(|v| v.is_object())
+                .cloned()
+                .ok_or_else(|| "参数 values 必须是对象".to_string())?;
             Ok(services::transcribe::set_transcribe_config(&values))
         }
         "set_transcribe_enabled" => {
-            let enabled = args.first().and_then(Value::as_bool).unwrap_or(false);
+            let enabled = args
+                .first()
+                .and_then(Value::as_bool)
+                .ok_or_else(|| "参数 enabled 必须是布尔值".to_string())?;
             Ok(services::transcribe::set_transcribe_enabled(enabled))
         }
         "get_transcribe_mirrors" => Ok(services::transcribe::get_transcribe_mirrors()),
@@ -436,9 +445,7 @@ fn dispatch(
             let vid = arg_str(args, 0, "video_id")?;
             Ok(services::transcribe::get_transcribe_transcript(&vid))
         }
-        "clear_transcribe_transcripts" => {
-            Ok(services::transcribe::clear_transcribe_transcripts())
-        }
+        "clear_transcribe_transcripts" => Ok(services::transcribe::clear_transcribe_transcripts()),
         "get_transcribe_transcribed_ids" => {
             Ok(services::transcribe::get_transcribe_transcribed_ids())
         }
@@ -1123,11 +1130,16 @@ fn set_window_dark_titlebar(_win: &tauri::WebviewWindow, _dark: bool) -> Result<
 
 /// JS 推送队列上限（Python `constants.py PUSH_QUEUE_MAX`）。
 const PUSH_QUEUE_MAX: usize = 200;
+/// 连续推送失败达到该阈值后暂停（Python `js_push.py` 同值）。
+const PUSH_FAIL_PAUSE_THRESHOLD: usize = 50;
+const PUSH_FAIL_PAUSE: Duration = Duration::from_secs(5);
 
 struct UiPushState {
     /// 前端已注册 `ui` 监听（bridge.js invoke `ui_ready`）。
     ready: bool,
     queue: VecDeque<Value>,
+    failures: usize,
+    paused_until: Option<Instant>,
 }
 
 static UI_PUSH: OnceLock<Mutex<UiPushState>> = OnceLock::new();
@@ -1137,48 +1149,101 @@ fn ui_push_state() -> &'static Mutex<UiPushState> {
         Mutex::new(UiPushState {
             ready: false,
             queue: VecDeque::new(),
+            failures: 0,
+            paused_until: None,
         })
     })
 }
 
-fn emit_ui(app: &AppHandle, payload: &Value, method: &str) {
+fn emit_ui(app: &AppHandle, payload: &Value, method: &str) -> bool {
     if let Err(e) = app.emit("ui", payload.clone()) {
         // Python js_push flush 失败写 stderr（不进 GUI 日志）的对位
         log_bridge::stderr_line(&format!("[js_push] push_ui {method} 失败: {e}"));
+        return false;
+    }
+    true
+}
+
+/// 入队并按上限裁剪（丢弃最旧）。
+fn queue_push(st: &mut UiPushState, payload: Value) {
+    st.queue.push_back(payload);
+    while st.queue.len() > PUSH_QUEUE_MAX {
+        st.queue.pop_front();
+    }
+}
+
+/// 发送并按连续失败计数决定是否暂停；暂停期内消息保留在队列。
+fn deliver_ui(st: &mut UiPushState, app: &AppHandle, payload: Value) {
+    let method = payload
+        .get("method")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    if emit_ui(app, &payload, &method) {
+        st.failures = 0;
+        return;
+    }
+    st.failures += 1;
+    if st.failures >= PUSH_FAIL_PAUSE_THRESHOLD {
+        log_bridge::stderr_line(&format!(
+            "[js_push] 连续失败 {} 条，WebView 可能已断开，暂停推送 {}s",
+            st.failures,
+            PUSH_FAIL_PAUSE.as_secs()
+        ));
+        st.failures = 0;
+        let until = Instant::now() + PUSH_FAIL_PAUSE;
+        st.paused_until = Some(until);
+        // 暂停到期后主动补发，避免批处理末尾消息滞留
+        let app = app.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(PUSH_FAIL_PAUSE);
+            let mut st = ui_push_state().lock().unwrap_or_else(|e| e.into_inner());
+            if st.paused_until == Some(until) {
+                st.paused_until = None;
+                flush_ui_queue(&mut st, &app);
+            }
+        });
+    }
+}
+
+/// 补发队列；命中暂停阈值时中止，剩余消息留在队列。
+fn flush_ui_queue(st: &mut UiPushState, app: &AppHandle) {
+    while let Some(payload) = st.queue.pop_front() {
+        deliver_ui(st, app, payload);
+        if st.paused_until.is_some() {
+            break;
+        }
     }
 }
 
 /// 事件桥：Rust → 前端 `window.__ui.<method>`（Python js_push 对位；`ui_ready` 前入队补发）。
 pub fn push_ui(app: &AppHandle, method: &str, args: &[Value]) {
     let payload = json!({"method": method, "args": args});
-    let mut st = ui_push_state()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let mut st = ui_push_state().lock().unwrap_or_else(|e| e.into_inner());
     if !st.ready {
-        st.queue.push_back(payload);
-        while st.queue.len() > PUSH_QUEUE_MAX {
-            st.queue.pop_front();
-        }
+        queue_push(&mut st, payload);
         return;
     }
-    emit_ui(app, &payload, method);
+    if let Some(until) = st.paused_until {
+        if Instant::now() < until {
+            queue_push(&mut st, payload);
+            return;
+        }
+        st.paused_until = None;
+        flush_ui_queue(&mut st, app);
+        if st.paused_until.is_some() {
+            queue_push(&mut st, payload);
+            return;
+        }
+    }
+    deliver_ui(&mut st, app, payload);
 }
 
 /// 前端 `ui` 监听就绪：补发积压队列。
 pub fn mark_ui_ready(app: &AppHandle) {
-    let mut st = ui_push_state()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let mut st = ui_push_state().lock().unwrap_or_else(|e| e.into_inner());
     st.ready = true;
-    let queued: Vec<Value> = st.queue.drain(..).collect();
-    for payload in queued {
-        let method = payload
-            .get("method")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
-        emit_ui(app, &payload, &method);
-    }
+    flush_ui_queue(&mut st, app);
 }
 
 #[cfg(test)]

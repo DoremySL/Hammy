@@ -1219,7 +1219,8 @@ class ExperimentalMixin:
         port = st.get("port") or llama_cfg.get("port") or 8080
         url = f"http://{host}:{port}/"
         try:
-            webbrowser.open(url)
+            if not webbrowser.open(url):
+                return {"ok": False, "error": "打开浏览器失败"}
             return {"ok": True, "url": url}
         except Exception as e:
             return {"ok": False, "error": f"打开浏览器失败: {e}"}

@@ -246,6 +246,9 @@ class PipelineRunner:
             return {}
         from .workspace_paths import TAGGER_TAGS_FILE
         tags_store = read_json(TAGGER_TAGS_FILE, {})
+        if not isinstance(tags_store, dict):
+            sys.stderr.write("[runner] tagger 标签数据格式无效，本次跳过标签注入\n")
+            return {}
         if not tags_store:
             return {}
         from .tagger import load_term_library_map, tagger_injection
@@ -272,6 +275,9 @@ class PipelineRunner:
         max_chars = max(100, safe_get(wcfg, "max_chars", 2000))
         inject_ts = wcfg.get("inject_timestamps", False)
         store = read_json(TRANSCRIBE_TRANSCRIPTS_FILE, {})
+        if not isinstance(store, dict):
+            sys.stderr.write("[runner] 转写数据格式无效，本次忽略语言标记\n")
+            store = {}
         result: Dict[str, str] = {}
         for vp in paths:
             vid = stable_id(vp)
@@ -280,7 +286,8 @@ class PipelineRunner:
                 continue
             try:
                 srt_content = srt_file.read_text(encoding="utf-8").strip()
-            except OSError:
+            except (OSError, UnicodeDecodeError) as e:
+                sys.stderr.write(f"[runner] 读取转写 {srt_file.name} 失败，已跳过: {e}\n")
                 continue
             if not srt_content:
                 continue
@@ -343,7 +350,10 @@ class PipelineRunner:
                 entry["thumb_time"] = thumb_time
             # 写 history（status=ok/skipped 才算"done"）
             if status in ("ok", "skipped"):
-                append_history_entry(entry)
+                try:
+                    append_history_entry(entry)
+                except Exception as e:
+                    sys.stderr.write(f"[runner] history 写入失败: {e}\n")
                 if engine_cfg.frame_time_tags == 2:
                     # 先于前端推送重生成缩略图：优先 thumb_time 匹配的本次缓存帧
                     discovery.invalidate_thumbnail(vid)
@@ -484,6 +494,8 @@ class PipelineRunner:
                     prefill.setdefault(vp, {})["extra_meta"] = block
                 if tagger_active:
                     tags_store = read_json(TAGGER_TAGS_FILE, {})
+                    if not isinstance(tags_store, dict):
+                        tags_store = {}
                     tagged_skip = {vp for vp in paths if tags_store.get(stable_id(vp))}
                 else:
                     tagged_skip = set()
@@ -661,7 +673,7 @@ def _format_resolution(info: Dict[str, Any]) -> str:
 def export_nfo(vid: str) -> Dict[str, Any]:
     """缓存 NFO 复制到视频目录 <新名>.nfo，返回 {ok, message, target_path}。"""
     import shutil
-    from batch_rename.utils import path_exists, to_long_path
+    from batch_rename.utils import os_error_text, path_exists, to_long_path
     entry = get_history_by_id(vid)
     if not entry:
         return {"ok": False, "message": "未找到已处理记录"}
@@ -678,7 +690,7 @@ def export_nfo(vid: str) -> Dict[str, Any]:
     try:
         shutil.copy2(to_long_path(str(cache)), to_long_path(str(target)))
     except OSError as e:
-        return {"ok": False, "message": f"复制失败: {e}"}
+        return {"ok": False, "message": f"复制失败: {os_error_text(e)}"}
     return {"ok": True, "message": f"已导出到: {target.name}", "target_path": str(target)}
 
 

@@ -120,15 +120,7 @@ fn bench_similarity_align() {
     let t = Instant::now();
     let mut r = None;
     for _ in 0..10 {
-        r = align(
-            &[fa.clone()],
-            &[fb.clone()],
-            0.3,
-            300.0,
-            300.3,
-            false,
-            mode,
-        );
+        r = align(&[fa.clone()], &[fb.clone()], 0.3, 300.0, 300.3, false, mode);
     }
     let ms = t.elapsed().as_secs_f64() * 1000.0;
     assert!(r.is_some(), "300 帧半相似对必须可行对齐");
@@ -150,9 +142,11 @@ fn bench_preprocess() {
         for y in top..bottom {
             for x in 0..w as usize {
                 let j = (y * w as usize + x) * 3;
-                px[j] = 200;
+                // 横向渐变：避免整帧纯色被 flat 检查剔除
+                let d = (x % 60) as u8;
+                px[j] = 200 - d;
                 px[j + 1] = 180;
-                px[j + 2] = 160;
+                px[j + 2] = 160 + d;
             }
         }
         let mut buf = std::io::Cursor::new(Vec::new());
@@ -181,7 +175,9 @@ fn bench_preprocess() {
 #[test]
 #[ignore]
 fn bench_naming_subtitle_match() {
-    let videos: Vec<String> = (0..200).map(|i| format!("视频库/视频_编号{i}.mp4")).collect();
+    let videos: Vec<String> = (0..200)
+        .map(|i| format!("视频库/视频_编号{i}.mp4"))
+        .collect();
     let mut seed = 0x1234ABCDu64;
     let mut subs: Vec<String> = Vec::new();
     for i in 0..400u64 {
@@ -193,7 +189,10 @@ fn bench_naming_subtitle_match() {
     let out = match_subtitle_files(&videos, &subs);
     let ms = t.elapsed().as_secs_f64() * 1000.0;
     assert!(!out.is_empty());
-    println!("bench_naming_subtitle_match: {ms:.1} ms（{} 组）", out.len());
+    println!(
+        "bench_naming_subtitle_match: {ms:.1} ms（{} 组）",
+        out.len()
+    );
 }
 
 #[test]

@@ -14,8 +14,8 @@ use crate::config::Config;
 use crate::naming::path_stem;
 use crate::similarity::CancelFlag;
 use crate::term_recall::{TagItem, TermRecall};
-use crate::utils::py_trim;
 use crate::types::Frame;
+use crate::utils::py_trim;
 
 // ═══ 常量 ═══════════════════════════════════════════════════════
 
@@ -187,12 +187,87 @@ impl AiError {
 //
 // Python `json.loads(strict=False)` 三重容错对位：①括号配对扫描取首个 JSON 对象 ②尾随逗号修复重试 ③require_key 大小写不敏感；strict=False 由 escape_controls_in_strings 两段式复刻。
 
-/// Python 对位 `json.loads(s, strict=False)`：字符串字面量内裸控制字符转义后重解析（两段式接受域并集 == strict=False）。
+/// Python 对位 `json.loads(s, strict=False)`：字符串内裸控制字符转义后重解析；
+/// NaN/Infinity → null、孤立代理 → U+FFFD（serde_json 无法表达的 Python 扩展）。
 fn parse_loose_json(s: &str) -> Option<Value> {
     if let Ok(v) = serde_json::from_str(s) {
         return Some(v);
     }
-    serde_json::from_str(&escape_controls_in_strings(s)).ok()
+    let sanitized = sanitize_json_extensions(s);
+    if let Ok(v) = serde_json::from_str(&sanitized) {
+        return Some(v);
+    }
+    serde_json::from_str(&escape_controls_in_strings(&sanitized)).ok()
+}
+
+/// 容忍 Python json 的 NaN/Infinity 字面量与孤立代理转义。
+fn sanitize_json_extensions(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 8);
+    let mut in_string = false;
+    let mut i = 0usize;
+    while i < s.len() {
+        let c = s[i..].chars().next().unwrap();
+        if in_string {
+            if c == '"' {
+                in_string = false;
+                out.push(c);
+                i += 1;
+            } else if c == '\\' {
+                if let Some(hex) = s.get(i + 2..i + 6).filter(|_| s[i..].starts_with("\\u"))
+                    && let Ok(v) = u32::from_str_radix(hex, 16)
+                {
+                    if (0xD800..=0xDBFF).contains(&v) {
+                        let pair = s
+                            .get(i + 6..i + 12)
+                            .filter(|p| p.starts_with("\\u"))
+                            .and_then(|p| u32::from_str_radix(&p[2..], 16).ok())
+                            .filter(|lo| (0xDC00..=0xDFFF).contains(lo));
+                        if pair.is_some() {
+                            out.push_str(&s[i..i + 12]);
+                            i += 12;
+                        } else {
+                            out.push_str("\\uFFFD");
+                            i += 6;
+                        }
+                    } else if (0xDC00..=0xDFFF).contains(&v) {
+                        out.push_str("\\uFFFD");
+                        i += 6;
+                    } else {
+                        out.push_str(&s[i..i + 6]);
+                        i += 6;
+                    }
+                    continue;
+                }
+                out.push(c);
+                i += 1;
+                if i < s.len() {
+                    let n = s[i..].chars().next().unwrap();
+                    out.push(n);
+                    i += n.len_utf8();
+                }
+            } else {
+                out.push(c);
+                i += c.len_utf8();
+            }
+        } else if c == '"' {
+            in_string = true;
+            out.push(c);
+            i += 1;
+        } else if s[i..].starts_with("NaN") {
+            out.push_str("null");
+            i += 3;
+        } else if s[i..].starts_with("Infinity") {
+            out.push_str("null");
+            i += 8;
+        } else if s[i..].starts_with("-Infinity") {
+            out.push_str("null");
+            i += 9;
+        } else {
+            out.push(c);
+            i += c.len_utf8();
+        }
+    }
+    out
 }
 
 /// 字符串字面量内的裸控制字符 → JSON 转义（strict=False 复刻第二段）；字符串外不动（两侧同样解析失败）。
@@ -490,7 +565,10 @@ fn build_messages(
             }
         }
         parts.push(format!("\n{}", meta_info.trim_start_matches('\n')));
-        parts.push(format!("[任务提示预设 {} 字]", config.prompt.chars().count()));
+        parts.push(format!(
+            "[任务提示预设 {} 字]",
+            config.prompt.chars().count()
+        ));
         if !recall_section.is_empty() {
             parts.push(recall_section.to_string());
         }
@@ -710,7 +788,7 @@ impl AiClient {
     /// Python 对位 `bindings.OpenAI(api_key=..., base_url=...)`（runner.py:393，其余参数走 SDK 默认）。
     pub fn new(base_url: impl Into<String>, api_key: impl Into<String>) -> Result<Self, AiError> {
         let http = reqwest::blocking::Client::builder()
-.user_agent(concat!("Hammy/", env!("CARGO_PKG_VERSION")))
+            .user_agent(concat!("Hammy/", env!("CARGO_PKG_VERSION")))
             .build()
             .map_err(|e| AiError::Other(format!("创建 AI 客户端失败: {e}")))?;
         Ok(Self {
@@ -809,14 +887,14 @@ impl ChatTransport for AiClient {
     }
 }
 
-/// Python 对位 SDK 异常归类：连接失败 → APIConnectionError；超时 → APITimeoutError；其余 → Other。
+/// Python 对位 SDK 异常归类：超时 → APITimeoutError；其余传输错误 → APIConnectionError。
 fn reqwest_err_to_ai(e: reqwest::Error) -> AiError {
     if e.is_timeout() {
         AiError::Timeout(e.to_string())
-    } else if e.is_connect() {
-        AiError::Connection(e.to_string())
-    } else {
+    } else if e.is_builder() {
         AiError::Other(e.to_string())
+    } else {
+        AiError::Connection(e.to_string())
     }
 }
 
@@ -838,7 +916,9 @@ fn sdk_parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<f64> {
     if let Ok(secs) = s.parse::<f64>() {
         return Some(secs);
     }
-    let dt = chrono::DateTime::parse_from_rfc2822(s).ok()?;
+    let dt = chrono::DateTime::parse_from_rfc2822(s)
+        .or_else(|_| chrono::DateTime::parse_from_str(s, "%a, %d %b %Y %H:%M:%S GMT"))
+        .ok()?;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs_f64())
@@ -1378,8 +1458,8 @@ pub fn worker_slot_ids(n_workers: i64, slots: i64) -> Vec<Option<i64>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::term_recall::{DenseError, DenseMatch, DenseProvider, TagItem};
     use crate::similarity::AtomicCancel;
+    use crate::term_recall::{DenseError, DenseMatch, DenseProvider, TagItem};
     use serde_json::json;
     use std::cell::RefCell;
     use std::collections::VecDeque;
@@ -1940,9 +2020,18 @@ mod tests {
         let last_parts = Arc::clone(&dense.last_parts);
         let fc = Arc::new(FakeClient::new(vec![ok(r1()), ok(r2())]));
         let client: Arc<dyn ChatTransport> = fc.clone();
-        call(client, "C:/视频/【海边】测试.mp4", None, Some(&enh(Some(Box::new(dense)))));
+        call(
+            client,
+            "C:/视频/【海边】测试.mp4",
+            None,
+            Some(&enh(Some(Box::new(dense)))),
+        );
         // 第二轮向量查询包含 plot / tags / filename / aux
-        let last = last_parts.lock().unwrap().clone().expect("last_parts 已记录");
+        let last = last_parts
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("last_parts 已记录");
         assert_eq!(last.len(), 4);
         assert!(last.get("filename").unwrap().contains("海边"));
     }
@@ -2440,12 +2529,24 @@ mod tests {
         assert!(!ok("x"));
     }
 
-    /// strict=False 对位边界：字符串内裸控制字符可解析；尾随逗号两侧都拒绝；NaN 字面量差异锁定。
+    /// strict=False 对位边界：字符串内裸控制字符可解析；尾随逗号两侧都拒绝；NaN/孤立代理容忍。
     #[test]
     fn parse_loose_semantics() {
         assert!(parse_loose_json("{\"a\": \"x\ny\"}").is_some());
         assert!(parse_loose_json("{\"a\": 1,}").is_none());
-        assert!(parse_loose_json("{\"a\": NaN}").is_none()); // Python 接受 NaN，本实现拒绝
+        assert_eq!(parse_loose_json("{\"a\": NaN}").unwrap()["a"], Value::Null);
+        assert_eq!(
+            parse_loose_json("{\"a\": Infinity}").unwrap()["a"],
+            Value::Null
+        );
+        assert_eq!(
+            parse_loose_json("{\"a\": \"\\ud800\"}").unwrap()["a"],
+            "\u{fffd}"
+        );
+        assert_eq!(
+            parse_loose_json("{\"a\": \"\\ud83d\\ude00\"}").unwrap()["a"],
+            "😀"
+        );
         assert!(parse_loose_json("{\"a\": 1}").is_some());
     }
 

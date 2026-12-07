@@ -225,9 +225,7 @@ fn scan_inner(
             .map(|n| n.get())
             .unwrap_or(4)
             .min(8),
-        |p| {
-            gfp.get_fp(p, metas[p].duration, &[PHASE1_WINDOW])
-        },
+        |p| gfp.get_fp(p, metas[p].duration, &[PHASE1_WINDOW]),
     )?
     .into_iter()
     .zip(cand.iter())
@@ -282,9 +280,7 @@ fn scan_inner(
                 .map(|n| n.get())
                 .unwrap_or(4)
                 .min(8),
-            |p| {
-                gfp.get_fp(p, metas[p].duration, mode_cfg.windows)
-            },
+            |p| gfp.get_fp(p, metas[p].duration, mode_cfg.windows),
         )?
         .into_iter()
         .zip(sorted_surv.iter())

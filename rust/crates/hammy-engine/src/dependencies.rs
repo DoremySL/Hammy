@@ -66,11 +66,9 @@ pub fn find_tool(name: &str, app_root: &Path) -> String {
         .join("Microsoft")
         .join("WinGet")
         .join("Packages");
-    if winget_packages.exists() {
-        let pkgs = match std::fs::read_dir(&winget_packages) {
-            Ok(p) => p,
-            Err(_) => return String::new(),
-        };
+    if winget_packages.exists()
+        && let Ok(pkgs) = std::fs::read_dir(&winget_packages)
+    {
         for pkg in pkgs.flatten() {
             if !pkg
                 .file_name()

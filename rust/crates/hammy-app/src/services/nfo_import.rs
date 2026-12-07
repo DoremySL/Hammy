@@ -19,6 +19,8 @@ use crate::services::workspace_store::{append_history_entry, load_history};
 pub const MARKER_TAG: &str = "hammy";
 pub const MARKER_VERSION: &str = "1";
 const _SKIP_DIRS: [&str; 2] = ["_failed", "_duplicates"];
+/// XML 嵌套深度上限（超限按解析失败）
+const MAX_XML_DEPTH: usize = 64;
 
 // ═══ 极简 XML 元素树（覆盖 NFO 固定结构） ═════════════════════
 
@@ -157,7 +159,17 @@ impl<'a> XmlParser<'a> {
         if self.pos == start {
             return None;
         }
-        Some(self.s[start..self.pos].to_string())
+        let name = &self.s[start..self.pos];
+        // expat 名称校验：首字符不能是数字/标点
+        let mut chars = name.chars();
+        let first = chars.next()?;
+        if !(first.is_alphabetic() || first == '_' || first == ':') {
+            return None;
+        }
+        if !chars.all(|c| c.is_alphanumeric() || matches!(c, '.' | '-' | '_' | ':')) {
+            return None;
+        }
+        Some(name.to_string())
     }
 
     fn parse_attrs(&mut self) -> Option<Vec<(String, String)>> {
@@ -203,7 +215,10 @@ impl<'a> XmlParser<'a> {
         }
     }
 
-    fn parse_element(&mut self) -> Option<XmlElem> {
+    fn parse_element(&mut self, depth: usize) -> Option<XmlElem> {
+        if depth > MAX_XML_DEPTH {
+            return None; // 超深嵌套按解析失败，防栈溢出
+        }
         if self.pos >= self.b.len() || self.b[self.pos] != b'<' {
             return None;
         }
@@ -261,13 +276,13 @@ impl<'a> XmlParser<'a> {
                 self.pos += 9;
                 let end = self.s[self.pos..].find("]]>")? + self.pos;
                 if children.is_empty() {
-                    text.push_str(&self.s[self.pos..end]);
+                    text.push_str(&normalize_cr(&self.s[self.pos..end]));
                 }
                 self.pos = end + 3;
             } else if self.starts_with("<?") {
                 self.skip_pi()?;
             } else {
-                children.push(self.parse_element()?);
+                children.push(self.parse_element(depth + 1)?);
             }
         }
         Some(XmlElem {
@@ -332,7 +347,7 @@ fn parse_xml_root(s: &str) -> Option<XmlElem> {
     if p.pos >= p.b.len() {
         return None;
     }
-    let root = p.parse_element()?;
+    let root = p.parse_element(0)?;
     // 尾部仅允许空白/注释/PI（元素 → "junk after document element"）
     loop {
         p.skip_ws();
@@ -506,9 +521,7 @@ fn declared_encoding(data: &[u8]) -> Option<String> {
     let key = b"encoding"; // 键名大小写敏感（对位 expat）
     let mut i = 0usize;
     loop {
-        let Some(pos) = prolog[i..].windows(key.len()).position(|w| w == key) else {
-            return None;
-        };
+        let pos = prolog[i..].windows(key.len()).position(|w| w == key)?;
         let mut j = i + pos + key.len();
         while j < prolog.len() && prolog[j].is_ascii_whitespace() {
             j += 1;
@@ -530,61 +543,131 @@ fn declared_encoding(data: &[u8]) -> Option<String> {
     }
 }
 
-/// NFO 字节按 XML 声明编码解码；无法解码返回 None（skipped_bad）。
-/// 多字节 CJK 声明（gbk/big5 等）为有意增强：Python pyexpat 对此抛 ValueError 中止整批导入。
+/// XML 声明编码别名 → 规范名（Python codecs 常用别名子集）。
+fn canonical_encoding(name: &str) -> String {
+    match name.replace('_', "-").as_str() {
+        "utf8" | "utf-8-sig" | "utf8-sig" => "utf-8",
+        "ascii" | "us-ascii" | "646" => "ascii",
+        "latin1" | "iso8859-1" | "iso-8859-1" | "iso-ir-100" | "cp819" | "ibm819" | "l1" => {
+            "iso-8859-1"
+        }
+        "cp437" | "ibm437" | "437" => "cp437",
+        "cp874" | "iso-8859-11" | "iso8859-11" | "tis-620" | "tis620" => "windows-874",
+        "cp1250" => "windows-1250",
+        "cp1251" => "windows-1251",
+        "cp1252" => "windows-1252",
+        "cp1253" => "windows-1253",
+        "cp1254" => "windows-1254",
+        "cp1255" => "windows-1255",
+        "cp1256" => "windows-1256",
+        "cp1257" => "windows-1257",
+        "cp1258" => "windows-1258",
+        "koi8" | "koi8r" | "koi8-r" => "koi8-r",
+        "koi8u" | "koi8-u" => "koi8-u",
+        "cp866" | "866" | "csibm866" => "ibm866",
+        "latin2" | "l2" | "iso8859-2" => "iso-8859-2",
+        "latin3" | "l3" | "iso8859-3" => "iso-8859-3",
+        "latin4" | "l4" | "iso8859-4" => "iso-8859-4",
+        "iso8859-5" => "iso-8859-5",
+        "iso8859-6" => "iso-8859-6",
+        "iso8859-7" => "iso-8859-7",
+        "iso8859-8" => "iso-8859-8",
+        "latin5" | "l5" | "iso8859-9" => "iso-8859-9",
+        "latin6" | "l6" | "iso8859-10" => "iso-8859-10",
+        "latin7" | "l7" | "iso8859-13" => "iso-8859-13",
+        "latin8" | "l8" | "iso8859-14" => "iso-8859-14",
+        "latin9" | "l9" | "iso8859-15" => "iso-8859-15",
+        "latin10" | "l10" | "iso8859-16" => "iso-8859-16",
+        "gb2312" | "2312" | "cp936" | "ms936" | "windows-936" | "x-gbk" => "gbk",
+        "54936" => "gb18030",
+        "big5-hkscs" | "cp950" | "x-x-big5" => "big5",
+        "sjis" | "windows-31j" | "cp932" | "ms932" | "x-sjis" => "shift-jis",
+        "eucjp" | "x-euc-jp" => "euc-jp",
+        "windows-949" | "cp949" | "ksc5601" | "ks-c-5601" => "euc-kr",
+        "mac" | "mac-roman" | "macintosh" => "macintosh",
+        "iso2022jp" => "iso-2022-jp",
+        other => other,
+    }
+    .to_string()
+}
+
+/// CP437 高半区（0x80-0xFF）；encoding_rs 未收录 DOS 代码页。
+const CP437_HIGH: [char; 128] = [
+    'Ç', 'ü', 'é', 'â', 'ä', 'à', 'å', 'ç', 'ê', 'ë', 'è', 'ï', 'î', 'ì', 'Ä', 'Å', 'É', 'æ', 'Æ',
+    'ô', 'ö', 'ò', 'û', 'ù', 'ÿ', 'Ö', 'Ü', '¢', '£', '¥', '₧', 'ƒ', 'á', 'í', 'ó', 'ú', 'ñ', 'Ñ',
+    'ª', 'º', '¿', '⌐', '¬', '½', '¼', '¡', '«', '»', '░', '▒', '▓', '│', '┤', '╡', '╢', '╖', '╕',
+    '╣', '║', '╗', '╝', '╜', '╛', '┐', '└', '┴', '┬', '├', '─', '┼', '╞', '╟', '╚', '╔', '╩', '╦',
+    '╠', '═', '╬', '╧', '╨', '╤', '╥', '╙', '╘', '╒', '╓', '╫', '╪', '┘', '┌', '█', '▄', '▌', '▐',
+    '▀', 'α', 'ß', 'Γ', 'π', 'Σ', 'σ', 'µ', 'τ', 'Φ', 'Θ', 'Ω', 'δ', '∞', 'φ', 'ε', '∩', '≡', '±',
+    '≥', '≤', '⌠', '⌡', '÷', '≈', '°', '∙', '·', '√', 'ⁿ', '²', '■', '\u{a0}',
+];
+
+fn decode_cp437(data: &[u8]) -> String {
+    data.iter()
+        .map(|&b| {
+            if b < 0x80 {
+                b as char
+            } else {
+                CP437_HIGH[(b - 0x80) as usize]
+            }
+        })
+        .collect()
+}
+
+/// 声明编码字节 → UTF-8 文本；无法解码返回 None（skipped_bad）。
 fn decode_nfo_text(data: &[u8]) -> Option<String> {
     let data = data
         .strip_prefix([0xEF, 0xBB, 0xBF].as_slice())
         .unwrap_or(data);
-    match declared_encoding(data).as_deref() {
-        None | Some("utf-8") | Some("utf8") => std::str::from_utf8(data).ok().map(Into::into),
-        Some("us-ascii") | Some("ascii") => {
+    let declared = declared_encoding(data).unwrap_or_default();
+    match canonical_encoding(&declared).as_str() {
+        "" | "utf-8" => std::str::from_utf8(data).ok().map(Into::into),
+        "ascii" => {
             if data.iter().all(|&b| b < 0x80) {
                 Some(String::from_utf8_lossy(data).into_owned())
             } else {
                 None
             }
         }
-        Some(name) => {
-            // ISO-8859-1：字节恒等映射（WHATWG 无此编码，encoding_rs 亦未收录）
-            if matches!(name, "iso-8859-1" | "latin-1" | "iso8859-1" | "cp819") {
-                return Some(data.iter().map(|&b| b as char).collect());
-            }
+        "iso-8859-1" => Some(data.iter().map(|&b| b as char).collect()),
+        "cp437" => Some(decode_cp437(data)),
+        name => {
             let enc = match name {
-                "windows-1252" | "cp1252" => encoding_rs::WINDOWS_1252,
-                "windows-1250" | "cp1250" => encoding_rs::WINDOWS_1250,
-                "windows-1251" | "cp1251" => encoding_rs::WINDOWS_1251,
-                "windows-1253" | "cp1253" => encoding_rs::WINDOWS_1253,
-                "windows-1254" | "cp1254" => encoding_rs::WINDOWS_1254,
-                "windows-1255" | "cp1255" => encoding_rs::WINDOWS_1255,
-                "windows-1256" | "cp1256" => encoding_rs::WINDOWS_1256,
-                "windows-1257" | "cp1257" => encoding_rs::WINDOWS_1257,
-                "windows-1258" | "cp1258" => encoding_rs::WINDOWS_1258,
+                "windows-1252" => encoding_rs::WINDOWS_1252,
+                "windows-1250" => encoding_rs::WINDOWS_1250,
+                "windows-1251" => encoding_rs::WINDOWS_1251,
+                "windows-1253" => encoding_rs::WINDOWS_1253,
+                "windows-1254" => encoding_rs::WINDOWS_1254,
+                "windows-1255" => encoding_rs::WINDOWS_1255,
+                "windows-1256" => encoding_rs::WINDOWS_1256,
+                "windows-1257" => encoding_rs::WINDOWS_1257,
+                "windows-1258" => encoding_rs::WINDOWS_1258,
+                "windows-874" => encoding_rs::WINDOWS_874,
                 "koi8-r" => encoding_rs::KOI8_R,
-                "iso-8859-2" | "latin-2" => encoding_rs::ISO_8859_2,
-                "iso-8859-3" | "latin-3" => encoding_rs::ISO_8859_3,
-                "iso-8859-4" | "latin-4" => encoding_rs::ISO_8859_4,
+                "koi8-u" => encoding_rs::KOI8_U,
+                "iso-8859-2" => encoding_rs::ISO_8859_2,
+                "iso-8859-3" => encoding_rs::ISO_8859_3,
+                "iso-8859-4" => encoding_rs::ISO_8859_4,
                 "iso-8859-5" => encoding_rs::ISO_8859_5,
                 "iso-8859-6" => encoding_rs::ISO_8859_6,
                 "iso-8859-7" => encoding_rs::ISO_8859_7,
                 "iso-8859-8" => encoding_rs::ISO_8859_8,
                 // encoding_rs 未收录 ISO-8859-9：WHATWG 同义归 windows-1254
-                "iso-8859-9" | "latin-5" => encoding_rs::WINDOWS_1254,
-                "iso-8859-10" | "latin-6" => encoding_rs::ISO_8859_10,
-                "iso-8859-13" | "latin-7" => encoding_rs::ISO_8859_13,
-                "iso-8859-14" | "latin-8" => encoding_rs::ISO_8859_14,
-                "iso-8859-15" | "latin-9" => encoding_rs::ISO_8859_15,
-                "iso-8859-16" | "latin-10" => encoding_rs::ISO_8859_16,
-                "ibm866" | "cp866" => encoding_rs::IBM866,
-                // 多字节 CJK
-                "gbk" | "gb2312" | "cp936" | "windows-936" => encoding_rs::GBK,
+                "iso-8859-9" => encoding_rs::WINDOWS_1254,
+                "iso-8859-10" => encoding_rs::ISO_8859_10,
+                "iso-8859-13" => encoding_rs::ISO_8859_13,
+                "iso-8859-14" => encoding_rs::ISO_8859_14,
+                "iso-8859-15" => encoding_rs::ISO_8859_15,
+                "iso-8859-16" => encoding_rs::ISO_8859_16,
+                "ibm866" => encoding_rs::IBM866,
+                "gbk" => encoding_rs::GBK,
                 "gb18030" => encoding_rs::GB18030,
-                "big5" | "big5-hkscs" | "cp950" => encoding_rs::BIG5,
-                "shift_jis" | "shift-jis" | "sjis" | "windows-31j" | "cp932" => {
-                    encoding_rs::SHIFT_JIS
-                }
+                "big5" => encoding_rs::BIG5,
+                "shift-jis" => encoding_rs::SHIFT_JIS,
                 "euc-jp" => encoding_rs::EUC_JP,
-                "euc-kr" | "windows-949" | "cp949" => encoding_rs::EUC_KR,
+                "euc-kr" => encoding_rs::EUC_KR,
+                "macintosh" => encoding_rs::MACINTOSH,
+                "iso-2022-jp" => encoding_rs::ISO_2022_JP,
                 _ => return None,
             };
             let (text, had_errors) = enc.decode_without_bom_handling(data);
@@ -979,34 +1062,57 @@ mod tests {
         let big5: &[u8] = b"<?xml version=\"1.0\" encoding=\"big5\"?><movie><title>\xa4\xa4\xa4\xe5</title></movie>";
         assert!(decode_nfo_text(big5).unwrap().contains("中文"));
 
-        let latin1: &[u8] = b"<?xml version=\"1.0\" encoding=\"iso-8859-1\"?><movie><title>caf\xe9</title></movie>";
+        let latin1: &[u8] =
+            b"<?xml version=\"1.0\" encoding=\"iso-8859-1\"?><movie><title>caf\xe9</title></movie>";
         assert_eq!(
             decode_nfo_text(latin1).unwrap(),
             "<?xml version=\"1.0\" encoding=\"iso-8859-1\"?><movie><title>café</title></movie>"
         );
+
+        // 别名归一：latin1 / utf-8-sig / cp874
+        let latin1_alias: &[u8] =
+            b"<?xml version=\"1.0\" encoding=\"latin1\"?><movie><title>caf\xe9</title></movie>";
+        assert!(decode_nfo_text(latin1_alias).unwrap().contains("café"));
+
+        let utf8_sig: &[u8] = b"<?xml version=\"1.0\" encoding=\"utf-8-sig\"?><movie><title>\xe4\xb8\xad</title></movie>";
+        assert!(decode_nfo_text(utf8_sig).unwrap().contains('中'));
+
+        let cp874: &[u8] =
+            b"<?xml version=\"1.0\" encoding=\"cp874\"?><movie><title>\xa1</title></movie>";
+        assert!(decode_nfo_text(cp874).unwrap().contains('ก'));
+
+        // CP437 高半区单字节映射
+        let cp437: &[u8] =
+            b"<?xml version=\"1.0\" encoding=\"cp437\"?><movie><title>\x80\x81</title></movie>";
+        assert!(decode_nfo_text(cp437).unwrap().contains("Çü"));
 
         // 无声明 + GBK 字节 → None
         let bare: &[u8] = b"<movie><title>\xd6\xd0\xce\xc4</title></movie>";
         assert!(decode_nfo_text(bare).is_none(), "无声明非 UTF-8 应失败");
 
         // 声明 utf-8 但字节是 GBK → None（不回退）
-        let bad_utf8: &[u8] = b"<?xml version=\"1.0\" encoding=\"utf-8\"?><movie><title>\xd6\xd0</title></movie>";
+        let bad_utf8: &[u8] =
+            b"<?xml version=\"1.0\" encoding=\"utf-8\"?><movie><title>\xd6\xd0</title></movie>";
         assert!(decode_nfo_text(bad_utf8).is_none());
 
         // 声明 us-ascii 但含高位字节 → None
-        let bad_ascii: &[u8] = b"<?xml version=\"1.0\" encoding=\"us-ascii\"?><movie><title>caf\xe9</title></movie>";
+        let bad_ascii: &[u8] =
+            b"<?xml version=\"1.0\" encoding=\"us-ascii\"?><movie><title>caf\xe9</title></movie>";
         assert!(decode_nfo_text(bad_ascii).is_none());
 
         // 键名大小写敏感：大写 ENCODING 视为未声明
-        let upper: &[u8] = b"<?xml version=\"1.0\" ENCODING=\"gbk\"?><movie><title>\xd6\xd0</title></movie>";
+        let upper: &[u8] =
+            b"<?xml version=\"1.0\" ENCODING=\"gbk\"?><movie><title>\xd6\xd0</title></movie>";
         assert!(decode_nfo_text(upper).is_none());
 
         // 编码名大小写不敏感
-        let upper_val: &[u8] = b"<?xml version=\"1.0\" encoding=\"GBK\"?><movie><title>\xd6\xd0</title></movie>";
+        let upper_val: &[u8] =
+            b"<?xml version=\"1.0\" encoding=\"GBK\"?><movie><title>\xd6\xd0</title></movie>";
         assert!(decode_nfo_text(upper_val).unwrap().contains("中"));
 
         // 单引号声明
-        let single: &[u8] = b"<?xml version='1.0' encoding='gbk'?><movie><title>\xd6\xd0</title></movie>";
+        let single: &[u8] =
+            b"<?xml version='1.0' encoding='gbk'?><movie><title>\xd6\xd0</title></movie>";
         assert!(decode_nfo_text(single).unwrap().contains("中"));
 
         let trailing: &[u8] = b"<?xml version=\"1.0\" encoding=\"gbk\" standalone=\"yes\"?><movie><title>\xd6\xd0</title></movie>";
@@ -1016,15 +1122,18 @@ mod tests {
         let bom: &[u8] = b"\xef\xbb\xbf<?xml version=\"1.0\" encoding=\"gbk\"?><movie><title>\xd6\xd0</title></movie>";
         assert!(decode_nfo_text(bom).unwrap().contains("中"));
 
-        let bom_utf8: &[u8] = b"\xef\xbb\xbf<?xml version=\"1.0\"?><movie><title>\xe4\xb8\xad</title></movie>";
+        let bom_utf8: &[u8] =
+            b"\xef\xbb\xbf<?xml version=\"1.0\"?><movie><title>\xe4\xb8\xad</title></movie>";
         assert!(decode_nfo_text(bom_utf8).unwrap().contains('中'));
 
         // 未知编码名 → None
-        let bogus: &[u8] = b"<?xml version=\"1.0\" encoding=\"notacodec\"?><movie><title>x</title></movie>";
+        let bogus: &[u8] =
+            b"<?xml version=\"1.0\" encoding=\"notacodec\"?><movie><title>x</title></movie>";
         assert!(decode_nfo_text(bogus).is_none());
 
         // GBK 声明但截断双字节 → None
-        let trunc: &[u8] = b"<?xml version=\"1.0\" encoding=\"gbk\"?><movie><title>\xd6</title></movie>";
+        let trunc: &[u8] =
+            b"<?xml version=\"1.0\" encoding=\"gbk\"?><movie><title>\xd6</title></movie>";
         assert!(decode_nfo_text(trunc).is_none());
     }
 
@@ -1041,7 +1150,7 @@ mod tests {
             <originaltitle>\xd4\xad\xc3\xfb.mp4</originaltitle>\
             </movie>";
         let nfo = dir.join("video.nfo");
-        fs::write(&nfo, &xml).unwrap();
+        fs::write(&nfo, xml).unwrap();
         let (marker, root) = _parse_marker(&nfo.to_string_lossy()).expect("GBK NFO 应可解析");
         assert_eq!(marker.status, "ok");
         assert_eq!(marker.thumb_time, "00:00:10");
@@ -1181,6 +1290,28 @@ mod tests {
     fn xml_bom_stripped() {
         let root = parse_xml_root("\u{feff}<movie><title>t</title></movie>").unwrap();
         assert_eq!(root.findtext("title"), Some("t"));
+    }
+
+    /// CDATA 内换行同样归一（expat 语义）；非法元素名按解析失败。
+    #[test]
+    fn xml_cdata_and_name_strictness() {
+        let root = parse_xml_root("<movie><title><![CDATA[a\r\nb]]></title></movie>").unwrap();
+        assert_eq!(root.findtext("title"), Some("a\nb"));
+        assert!(parse_xml_root("<1movie/>").is_none());
+    }
+
+    /// 超深嵌套按解析失败处理，不栈溢出。
+    #[test]
+    fn xml_depth_limit() {
+        let mut s = String::new();
+        for _ in 0..200 {
+            s.push_str("<a>");
+        }
+        s.push('x');
+        for _ in 0..200 {
+            s.push_str("</a>");
+        }
+        assert!(parse_xml_root(&s).is_none());
     }
 
     /// 同名属性重复 → expat 报 ParseError（对位为解析失败）。

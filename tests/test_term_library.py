@@ -82,6 +82,35 @@ class TestDisabledGroupsRoundtrip(unittest.TestCase):
         self.assertEqual(loaded["items"][0]["keyword"], "a")
 
 
+class TestLoadTermLibraryMap(unittest.TestCase):
+    """load_term_library_map：重复英文名经界面日志告警，条目取首见。"""
+
+    def _load(self, items):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        f = Path(tmp.name) / "term_library.json"
+        f.write_text(json.dumps({"items": items}, ensure_ascii=False), encoding="utf-8")
+        tagger._lib_cache = {"mtime": None, "map": None}
+        self.addCleanup(setattr, tagger, "_lib_cache", {"mtime": None, "map": None})
+        with mock.patch("gui_app.workspace_paths.TERM_LIBRARY_FILE", f):
+            return tagger.load_term_library_map()
+
+    def test_duplicate_warns_in_ui(self):
+        items = [
+            {"related": "hero", "keyword": "英雄", "group": tagger.GROUP_CHAR_IP},
+            {"related": "hero", "keyword": "主角", "group": tagger.GROUP_CHAR_IP},
+        ]
+        with mock.patch.object(tagger.js_pusher, "push") as push:
+            lib = self._load(items)
+        self.assertEqual(lib["hero"]["zh"], "英雄")
+        push.assert_called_once()
+        method, msg, level = push.call_args[0]
+        self.assertEqual(method, "appendLog")
+        self.assertIn("重复英文名", msg)
+        self.assertIn("hero", msg)
+        self.assertEqual(level, "info")
+
+
 class TestSaveLoadRoundtrip(unittest.TestCase):
     """save → 磁盘 → load 往返：mode 权威，非法值在写入前钳为 off。"""
 

@@ -39,7 +39,8 @@ class ModelDownloadMixin:
         if not models_downloader._safe_relpath(repo_id):
             return {"ok": False, "error": "仓库名不合法"}
         try:
-            webbrowser.open(url)
+            if not webbrowser.open(url):
+                return {"ok": False, "error": "打开浏览器失败"}
             return {"ok": True, "url": url}
         except Exception as e:
             return {"ok": False, "error": f"打开浏览器失败: {e}"}
