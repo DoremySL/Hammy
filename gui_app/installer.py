@@ -1,7 +1,8 @@
-"""扩展模块共享安装设施：UV + 镜像 + GPU 检测 + 子进程工具。"""
+"""扩展模块共享安装设施：UV 获取（wheel 源测速）+ GPU 检测 + 子进程工具。"""
 from __future__ import annotations
 
 import collections
+import hashlib
 import json
 import os
 import queue
@@ -12,10 +13,15 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.parse
+import urllib.request
+import zipfile
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, NamedTuple, Optional, Tuple
 
-from .env import APP_ROOT, PYTHON_EXE, make_logger
+from .config_store import load_config
+from .env import APP_ROOT, make_logger
+from .js_push import js_pusher
 from batch_rename.env import SUBPROCESS_KWARGS
 
 from batch_rename.subprocess_registry import register_subprocess, unregister_subprocess
@@ -24,45 +30,35 @@ from batch_rename.subprocess_registry import register_subprocess, unregister_sub
 UV_RUNTIME_DIR = APP_ROOT / "UV-Tool"      # UV 二进制 + 包缓存
 UV_CACHE_DIR = UV_RUNTIME_DIR / "cache"    # UV 下载缓存
 
-# ── 通用 PyPI 镜像 ──
-PYPI_MIRRORS = {
-    "aliyun": {"name": "阿里云", "url": "https://mirrors.aliyun.com/pypi/simple"},
-    "nju": {"name": "南京大学", "url": "https://mirrors.nju.edu.cn/pypi/web/simple"},
-    "sjtu": {"name": "上海交通大学", "url": "https://mirror.sjtu.edu.cn/pypi/web/simple"},
-    "official": {"name": "PyPI 官方", "url": "https://pypi.org/simple"},
-}
-DEFAULT_PYPI_MIRROR = "aliyun"
+# ── wheel 下载源 ──
+class _WheelSource(NamedTuple):
+    name: str
+    page_base: str     # 索引页根
+    index_url: str     # 供 uv pip 的索引地址
 
-# ── NVIDIA 包索引（CUDA 依赖专用，国内速度快）──
-NVIDIA_PYPI_URL = "https://pypi.nvidia.cn"
+
+_PYPI_SOURCES = [
+    _WheelSource("aliyun", "https://mirrors.aliyun.com/pypi/simple",
+                 "https://mirrors.aliyun.com/pypi/simple"),
+    _WheelSource("nju", "https://mirrors.nju.edu.cn/pypi/web/simple",
+                 "https://mirrors.nju.edu.cn/pypi/web/simple"),
+    _WheelSource("sjtu", "https://mirror.sjtu.edu.cn/pypi/web/simple",
+                 "https://mirror.sjtu.edu.cn/pypi/web/simple"),
+    _WheelSource("tuna", "https://pypi.tuna.tsinghua.edu.cn/simple",
+                 "https://pypi.tuna.tsinghua.edu.cn/simple"),
+    _WheelSource("official", "https://pypi.org/simple", "https://pypi.org/simple"),
+]
+
+_NVIDIA_SOURCES = [
+    _WheelSource("nvidia-cn", "https://pypi.nvidia.cn", "https://pypi.nvidia.cn"),
+    _WheelSource("nvidia-com", "https://pypi.nvidia.com", "https://pypi.nvidia.com"),
+]
 
 # ── GPU 档位表 ──
 _CUDA_TIERS = {
     "cu132": {"name": "CUDA 13.2", "cuda": "13.2", "desc": "驱动 580 及以上"},
     "cu126": {"name": "CUDA 12.6", "cuda": "12.6", "desc": "驱动 560 ~ 579"},
 }
-
-
-# ── TensorRT 站点（Hammy-tagger）──
-TRT_SITES = {
-    "aliyun": {"name": "阿里云",
-               "pypi": PYPI_MIRRORS["aliyun"]["url"], "nvidia": NVIDIA_PYPI_URL},
-    "nju": {"name": "南京大学",
-            "pypi": PYPI_MIRRORS["nju"]["url"], "nvidia": NVIDIA_PYPI_URL},
-    "sjtu": {"name": "上海交通大学",
-             "pypi": PYPI_MIRRORS["sjtu"]["url"], "nvidia": NVIDIA_PYPI_URL},
-    "official": {"name": "NVIDIA 官方",
-                 "pypi": "https://pypi.org/simple", "nvidia": "https://pypi.nvidia.com"},
-}
-DEFAULT_TRT_SITE = "aliyun"
-
-
-def resolve_trt_site(site: str = "") -> Dict[str, Any]:
-    """把站点解析为 PyPI 索引与 NVIDIA 索引地址。"""
-    site_key = site if site in TRT_SITES else DEFAULT_TRT_SITE
-    st = TRT_SITES[site_key]
-    return {"site": site_key, "site_name": st["name"],
-            "pypi_url": st["pypi"], "nvidia_url": st["nvidia"]}
 
 # ── 超时 ──
 UV_TIMEOUT_SEC = 120.0
@@ -75,6 +71,17 @@ RC_CANCEL = -2
 
 # 输出日志到回调（前端推送）或 stderr
 log = make_logger("installer")
+
+
+def _debug_log() -> Callable[[str], None]:
+    """debug_log 开启时日志同时推送前端。"""
+    if not load_config().get("debug_log"):
+        return log
+
+    def _push(msg: str) -> None:
+        log(msg)
+        js_pusher.push("appendLog", msg, "debug")
+    return _push
 
 
 # ── CUDA 版本挑选 ──
@@ -196,22 +203,6 @@ def trt_gpu_issue(gpu: Dict[str, Any]) -> Optional[str]:
     if cuda_max and ver_tuple(cuda_max) < (13, 0):
         return f"驱动支持的 CUDA 版本过低（{cuda_max}），TensorRT 需要 CUDA 13 及以上驱动，请先升级显卡驱动"
     return None
-
-
-def mirror_host(url: str) -> str:
-    """镜像显示用网址（scheme+host，去长路径）。"""
-    m = re.match(r"(https?://[^/]+)", (url or "").strip())
-    return m.group(1) if m else (url or "")
-
-
-def get_mirror_groups(groups: List[str]) -> Dict[str, Any]:
-    """返回指定镜像分组（供前端渲染选择弹窗）。"""
-    result: Dict[str, Any] = {}
-    if "pypi" in groups:
-        result["pypi"] = [{"id": k, "name": v["name"], "url": v["url"],
-                           "desc": mirror_host(v["url"])} for k, v in PYPI_MIRRORS.items()]
-        result["default_pypi"] = DEFAULT_PYPI_MIRROR
-    return result
 
 
 # ── 子进程工具 ──
@@ -465,7 +456,7 @@ def run_venv_script(
         _unlink_quiet(params_path)
 
 
-def _unlink_quiet(path: str) -> None:
+def _unlink_quiet(path: str | Path) -> None:
     try:
         os.unlink(path)
     except OSError:
@@ -520,40 +511,305 @@ def find_uv() -> Optional[str]:
     return _uv_which_result
 
 
-def ensure_uv(pypi_url: str, log_fn: Optional[Callable[[str], None]] = None,
-              stop_event: Optional[threading.Event] = None) -> Optional[str]:
-    """确保 UV 可用，不存在则安装到 UV-Tool 目录。"""
+# ── wheel 源测速 race ──
+
+_HTTP_UA = "video-rename-gui"
+_HTTP_TIMEOUT_SEC = 30.0      # 单次连接/读超时
+_INDEX_TIMEOUT_SEC = 5.0      # 索引页单次连接/读超时
+_INDEX_SOFT_SEC = 5.0         # 之后有一个候选就不再等
+_INDEX_MAX_SEC = 60.0         # 索引页等待上限
+_RACE_WINDOW_SEC = 3.0        # 测速观测窗
+_RACE_PROBE_BYTES = 1 << 20   # 每源探测量
+_NVIDIA_PROBE_PKG = "nvidia-cudnn-cu13"  # NVIDIA 源测速用包
+
+# (源, wheel 直链, sha256)
+_Candidate = Tuple[_WheelSource, str, str]
+
+_A_TAG_RE = re.compile(r'<a\s([^>]*)>([^<]+)</a>')
+_HREF_RE = re.compile(r'href="([^"]+)"')
+
+
+def _wheel_version(name: str) -> Tuple[int, ...]:
+    """wheel 文件名版本段 → 数值元组。"""
+    seg = name.split("-")
+    ver = seg[1] if len(seg) > 2 else ""
+    parts = []
+    for p in ver.split("."):
+        m = re.match(r"(\d+)", p)
+        parts.append(int(m.group(1)) if m else 0)
+    return tuple(parts)
+
+
+def _is_pre_release(name: str) -> bool:
+    """wheel 版本段含 a/b/rc/dev 时视为预发布，不参与最新版选择。"""
+    seg = name.split("-")
+    ver = seg[1] if len(seg) > 2 else ""
+    return any(m in ver for m in ("a", "b", "rc", "dev"))
+
+
+def _pick_win_wheel_from_page(html: str, page_url: str) -> Optional[Tuple[str, str]]:
+    """索引页中最新 win_amd64 wheel 的 (直链, sha256)。"""
+    best: Optional[Tuple[Tuple[int, ...], str, str]] = None
+    for attrs, name in _A_TAG_RE.findall(html):
+        href = _HREF_RE.search(attrs)
+        name = name.strip()
+        if (href is None or "data-yanked" in attrs
+                or not (name.endswith(".whl") and "win_amd64" in name) or _is_pre_release(name)):
+            continue
+        ver = _wheel_version(name)
+        if best is not None and ver <= best[0]:
+            continue
+        link, _, frag = urllib.parse.urljoin(page_url, href.group(1)).partition("#")
+        best = (ver, link, frag.removeprefix("sha256="))
+    return best[1:] if best else None
+
+
+def _fetch_wheel_url(src: _WheelSource, package: str,
+                     closed: threading.Event) -> Optional[Tuple[str, str]]:
+    """单源取最新 win_amd64 wheel 直链；源不可用或已被放弃返回 None。"""
+    page = f"{src.page_base}/{package}/"
+    try:
+        req = urllib.request.Request(page, headers={"User-Agent": _HTTP_UA})
+        with urllib.request.urlopen(req, timeout=_INDEX_TIMEOUT_SEC) as resp:
+            chunks = []
+            while not closed.is_set():
+                chunk = resp.read(64 * 1024)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+    except Exception:
+        return None
+    if closed.is_set():
+        return None
+    return _pick_win_wheel_from_page(b"".join(chunks).decode("utf-8", "replace"), page)
+
+
+def _fetch_wheel_urls(sources: List[_WheelSource], package: str,
+                      stop_event: Optional[threading.Event],
+                      log_fn: Optional[Callable[[str], None]]) -> List[_Candidate]:
+    """并行拉取各源索引页；凑够 2 个、过 5 秒已有 1 个或 60 秒到期即收。"""
+    cands: List[_Candidate] = []
+    cands_lock = threading.Lock()
+    closed = threading.Event()
+    start = time.monotonic()
+
+    def _job(src: _WheelSource) -> None:
+        got = _fetch_wheel_url(src, package, closed)
+        if not got or closed.is_set():
+            return
+        with cands_lock:
+            if not closed.is_set():
+                cands.append((src, *got))
+
+    threads = [threading.Thread(target=_job, args=(s,), daemon=True) for s in sources]
+    for t in threads:
+        t.start()
+    hinted = False
+    while any(t.is_alive() for t in threads):
+        if stop_event is not None and stop_event.is_set():
+            break
+        elapsed = time.monotonic() - start
+        if len(cands) >= 2 or elapsed >= _INDEX_MAX_SEC or (cands and elapsed >= _INDEX_SOFT_SEC):
+            break
+        if not hinted and elapsed >= _INDEX_SOFT_SEC:
+            hinted = True
+            log("网络较慢，仍在等待可用下载源…", log_fn)
+        time.sleep(0.05)
+    closed.set()
+    return cands
+
+
+def _race_speed(st: Dict[str, Any], start: float, end: float) -> float:
+    """单源速度（字节/秒）：测完按自身耗时，未测完按窗口结束计时。"""
+    return st["n"] / ((st["done_at"] or end) - start)
+
+
+def _rank_race(race: Dict[str, Dict[str, Any]], start: float, end: float) -> List[str]:
+    """纯函数：按速度降序排名（平局保持候选序）；失败/无数据的源不参与。"""
+    names = [n for n, st in race.items() if not st["err"] and st["n"] > 0]
+    return sorted(names, key=lambda n: -_race_speed(race[n], start, end))
+
+
+def _race_probe(cands: List[_Candidate], stop_event: Optional[threading.Event],
+                dbg: Callable[[str], None]) -> List[_Candidate]:
+    """并发探测各候选 wheel 前 1 MB 的速度，返回按速度降序的候选。"""
+    state: Dict[str, Dict[str, Any]] = {s.name: {"n": 0, "err": "", "done_at": None}
+                                        for s, _, _ in cands}
+    lock = threading.Lock()
+    abort = threading.Event()  # 全体退出（取消或收尾）
+
+    def _set(name: str, **kw: Any) -> None:
+        with lock:
+            state[name].update(kw)
+
+    def _aborted() -> bool:
+        return (stop_event is not None and stop_event.is_set()) or abort.is_set()
+
+    def _worker(src: _WheelSource, url: str) -> None:
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": _HTTP_UA})
+            with urllib.request.urlopen(req, timeout=_HTTP_TIMEOUT_SEC) as resp:
+                buf = bytearray()
+                n = 0
+                while True:
+                    if _aborted():
+                        return
+                    chunk = resp.read(64 * 1024)
+                    if not chunk:
+                        _set(src.name, err="响应提前结束")
+                        return
+                    buf += chunk
+                    n += len(chunk)
+                    if len(buf) >= 4 and bytes(buf[:4]) != b"PK\x03\x04":
+                        _set(src.name, err="响应非 wheel（zip 魔数不符）")
+                        return
+                    _set(src.name, n=n)
+                    if n >= _RACE_PROBE_BYTES:
+                        _set(src.name, done_at=time.monotonic())
+                        return
+        except Exception as e:
+            if not _aborted():
+                _set(src.name, err=str(e) or "连接失败")
+
+    start = time.monotonic()
+    threads = [threading.Thread(target=_worker, args=(s, u), daemon=True, name=f"race-{s.name}")
+               for s, u, _ in cands]
+    for t in threads:
+        t.start()
+    deadline = start + _RACE_WINDOW_SEC
+    while time.monotonic() < deadline:
+        if _aborted():
+            abort.set()
+            return []
+        with lock:
+            if all(st["done_at"] is not None or st["err"] for st in state.values()):
+                break
+        time.sleep(0.05)
+    abort.set()  # 未测完的弃管，让出带宽
+    end = time.monotonic()
+    with lock:
+        snap = {k: dict(v) for k, v in state.items()}
+    ranked_names = _rank_race(snap, start, end)
+    parts = [f"{name} {_race_speed(snap[name], start, end) / (1 << 20):.1f}MB/s"
+             for name in ranked_names]
+    parts += [f"{name} 失败({st['err']})" for name, st in snap.items() if st["err"]]
+    dbg("测速: " + ", ".join(parts))
+    by_name = {s.name: (s, url, sha) for s, url, sha in cands}
+    return [by_name[name] for name in ranked_names]
+
+
+def _download_wheel_to(url: str, sha256: str, dest: Path, src_name: str,
+                       stop_event: Optional[threading.Event],
+                       log_fn: Optional[Callable[[str], None]]) -> Optional[str]:
+    """下载 wheel 到 dest 并校验 sha256；成功返回 None，失败返回错误信息（每 5s 报进度）。"""
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": _HTTP_UA})
+        with urllib.request.urlopen(req, timeout=_HTTP_TIMEOUT_SEC) as resp:
+            total = int(resp.headers.get("Content-Length") or 0)
+            digest = hashlib.sha256()
+            last_log = time.monotonic()
+            n = 0
+            with open(dest, "wb") as fh:
+                while True:
+                    if stop_event is not None and stop_event.is_set():
+                        return "已取消"
+                    chunk = resp.read(64 * 1024)
+                    if not chunk:
+                        break
+                    digest.update(chunk)
+                    fh.write(chunk)
+                    n += len(chunk)
+                    if time.monotonic() - last_log >= 5:
+                        last_log = time.monotonic()
+                        log(f"  下载中 {n >> 20}/{total >> 20} MB（{src_name}）", log_fn)
+            if digest.hexdigest() != sha256:
+                return f"sha256 不匹配（实收 {n} 字节）"
+            return None
+    except Exception as e:
+        return str(e) or "连接失败"
+
+
+def _race_wheel(sources: List[_WheelSource], package: str,
+                stop_event: Optional[threading.Event],
+                log_fn: Optional[Callable[[str], None]],
+                finish_to: Optional[Path] = None) -> Optional[str]:
+    """各源并发测速选最快；finish_to 给定时用胜者源下载完整 wheel。返回胜出索引 URL。"""
+    dbg = _debug_log()
+    for attempt in range(2):
+        if stop_event is not None and stop_event.is_set():
+            return None
+        cands = _fetch_wheel_urls(sources, package, stop_event, log_fn)
+        if not cands:
+            if stop_event is None or not stop_event.is_set():
+                log(f"所有源均未提供 {package} wheel 直链", log_fn)
+            return None
+        ranked = _race_probe(cands, stop_event, dbg)
+        if stop_event is not None and stop_event.is_set():
+            return None
+        if not ranked:
+            if attempt == 0:
+                log("换源重试…", log_fn)
+            continue
+        for src, url, sha256 in ranked:
+            dbg(f"选用 {src.name}")
+            if finish_to is None:
+                return src.index_url
+            err = _download_wheel_to(url, sha256, finish_to, src.name, stop_event, log_fn)
+            if err is None:
+                return src.index_url
+            if stop_event is not None and stop_event.is_set():
+                return None
+            log(f"下载失败: {err}", log_fn)
+        if attempt == 0:
+            log("换源重试…", log_fn)
+    return None
+
+
+def ensure_uv_and_mirror(log_fn: Optional[Callable[[str], None]] = None,
+                         stop_event: Optional[threading.Event] = None,
+                         ) -> Tuple[Optional[str], Optional[str]]:
+    """测速选最快 wheel 源；uv 未装时用胜者源下载安装。返回 (uv 路径, 胜出索引 URL)。"""
     uv = find_uv()
     if uv:
-        return uv
+        return uv, _race_wheel(_PYPI_SOURCES, "uv", stop_event, log_fn)
     log("UV 未找到，正在下载…", log_fn)
-    ext = ".exe" if sys.platform == "win32" else ""
-    UV_RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
-    tmp_target = UV_RUNTIME_DIR / "_uv_tmp"
-    rc, out = run_subprocess_streaming(
-        [PYTHON_EXE, "-m", "pip", "install", "uv", "-i", pypi_url,
-         "--target", str(tmp_target), "--no-cache-dir", "--quiet"],
-        UV_TIMEOUT_SEC, log_fn, stop_event,
-    )
-    if stop_event is not None and stop_event.is_set():
-        shutil.rmtree(tmp_target, ignore_errors=True)
+    dest = UV_RUNTIME_DIR / "uv.exe"
+    tmp = UV_RUNTIME_DIR / "_uv_tmp.whl"
+    try:
+        try:
+            UV_RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
+            index = _race_wheel(_PYPI_SOURCES, "uv", stop_event, log_fn, finish_to=tmp)
+            if index is None:
+                return None, None
+            exe = _unpack_uv_exe(tmp)
+            if exe is None:
+                log("UV 安装后未找到可执行文件", log_fn)
+                return None, None
+            dest.write_bytes(exe)
+            log("UV 安装完成", log_fn)
+            return str(dest), index
+        finally:
+            _unlink_quiet(tmp)
+    except OSError as e:
+        log(f"UV 安装失败: {e}", log_fn)
+        return None, None
+
+
+def pick_nvidia_mirror(log_fn: Optional[Callable[[str], None]] = None,
+                       stop_event: Optional[threading.Event] = None) -> Optional[str]:
+    """测速选最快 NVIDIA 源（CUDA 库安装用）。"""
+    return _race_wheel(_NVIDIA_SOURCES, _NVIDIA_PROBE_PKG, stop_event, log_fn)
+
+
+def _unpack_uv_exe(whl: Path) -> Optional[bytes]:
+    """wheel(zip) 中提取 uv 可执行文件。"""
+    try:
+        with zipfile.ZipFile(whl) as zf:
+            for n in zf.namelist():
+                if n.rsplit("/", 1)[-1].lower() == "uv.exe":
+                    return zf.read(n) or None
+    except Exception:
         return None
-    if rc != 0:
-        log(f"pip 安装 UV 失败: {out[:200]}", log_fn)
-        shutil.rmtree(tmp_target, ignore_errors=True)
-        return None
-    src = tmp_target / "Scripts" / f"uv{ext}"
-    if not src.exists():
-        src = tmp_target / "bin" / f"uv{ext}"
-    if not src.exists():
-        src = tmp_target / f"uv{ext}"
-    if src.exists():
-        dest = UV_RUNTIME_DIR / f"uv{ext}"
-        shutil.copy2(src, dest)
-        shutil.rmtree(tmp_target, ignore_errors=True)
-        return str(dest)
-    shutil.rmtree(tmp_target, ignore_errors=True)
-    log("UV 安装后未找到可执行文件", log_fn)
     return None
 
 

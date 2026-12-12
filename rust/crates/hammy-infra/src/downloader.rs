@@ -24,6 +24,8 @@ pub const HF_ENDPOINT_DEFAULT: &str = "https://hf-mirror.com";
 pub const MS_ENDPOINT_DEFAULT: &str = "https://modelscope.cn";
 /// Python 对位 `DEFAULT_TIMEOUT`。
 pub const DEFAULT_TIMEOUT: u64 = 30;
+/// Python 对位 `FAIL_FAST_CONNECT_TIMEOUT`。
+pub const FAIL_FAST_CONNECT_TIMEOUT: u64 = 10;
 /// Python 对位 `DEFAULT_RETRIES`。
 pub const DEFAULT_RETRIES: u32 = 3;
 
@@ -574,7 +576,11 @@ impl ProgressEvent {
                 speed,
             },
             ProgressEvent::FileDone {
-                file, size, idx, count, ..
+                file,
+                size,
+                idx,
+                count,
+                ..
             } => ProgressEvent::FileDone {
                 file,
                 size,
@@ -583,7 +589,11 @@ impl ProgressEvent {
                 batch,
             },
             ProgressEvent::FileSkip {
-                file, size, idx, count, ..
+                file,
+                size,
+                idx,
+                count,
+                ..
             } => ProgressEvent::FileSkip {
                 file,
                 size,
@@ -1558,6 +1568,8 @@ impl Downloader {
     // ── 下载层 ──
 
     /// 单次下载尝试。Python 对位 `_download_once`（Range 续传/从头/416，完成后校验大小）。
+    ///
+    /// connect_timeout > 0 时整个建连阶段（含跳转与响应头）限时。
     #[allow(clippy::too_many_arguments)]
     fn download_once(
         &self,
@@ -1570,6 +1582,7 @@ impl Downloader {
         expected_size: u64,
         timeout: u64,
         slow_kick: bool,
+        connect_timeout: u64,
     ) -> Result<(), DownloadError> {
         let resumed = file_size_or(dest_path, 0);
         let mut headers = base_headers();
@@ -1590,12 +1603,24 @@ impl Downloader {
         std::thread::spawn(move || {
             let _ = rtx.send(http.urlopen_total(&req2, timeout, total));
         });
+        let deadline =
+            (connect_timeout > 0).then(|| Instant::now() + Duration::from_secs(connect_timeout));
         let send_result = loop {
             match rrx.recv_timeout(Duration::from_millis(200)) {
                 Ok(r) => break r,
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     if cancelled_now(cancel) {
                         return Err(DownloadError::Cancelled);
+                    }
+                    if deadline.is_some_and(|d| Instant::now() >= d) {
+                        match rrx.try_recv() {
+                            Ok(r) => break r,
+                            Err(_) => {
+                                return Err(DownloadError::Net(format!(
+                                    "建连超时（{connect_timeout}s）"
+                                )));
+                            }
+                        }
                     }
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
@@ -1660,12 +1685,15 @@ impl Downloader {
         }
         .map_err(|e| DownloadError::Net(format!("打开文件失败: {e}")))?;
         let read_result: Result<(), DownloadError> = (|| {
-            // 速度窗口：均速低于 MIN_SPEED 且允许踢出时中断重试
-            let mut speed_t0 = std::time::Instant::now();
+            // 速度窗口：首块数据到达后才起算（Python 对位）
+            let mut speed_t0: Option<Instant> = None;
             let mut speed_n0 = downloaded;
             loop {
                 let chunk = resp.read_chunk(DOWNLOAD_CHUNK).map_err(io_to_net)?;
                 if chunk.is_empty() {
+                    if downloaded < total {
+                        return Err(DownloadError::SegmentIncomplete("连接提前关闭".to_string()));
+                    }
                     break;
                 }
                 fp.write_all(&chunk).map_err(io_to_net)?;
@@ -1673,17 +1701,24 @@ impl Downloader {
                 if cancelled_now(cancel) {
                     return Err(DownloadError::Cancelled);
                 }
-                let dt = speed_t0.elapsed().as_secs_f64();
-                if dt >= SPEED_WINDOW {
-                    let speed = (downloaded - speed_n0) as f64 / dt;
-                    if speed < MIN_SPEED && slow_kick {
-                        return Err(DownloadError::SegmentIncomplete(format!(
-                            "速度过低 {}/s",
-                            eng_utils::fmt_size(speed)
-                        )));
+                let now = Instant::now();
+                match speed_t0 {
+                    None => speed_t0 = Some(now),
+                    Some(t0) => {
+                        let dt = now.duration_since(t0).as_secs_f64();
+                        if dt >= SPEED_WINDOW {
+                            let speed = (downloaded - speed_n0) as f64 / dt;
+                            if speed < MIN_SPEED && slow_kick && (total == 0 || downloaded < total)
+                            {
+                                return Err(DownloadError::SegmentIncomplete(format!(
+                                    "速度过低 {}/s",
+                                    eng_utils::fmt_size(speed)
+                                )));
+                            }
+                            speed_t0 = Some(now);
+                            speed_n0 = downloaded;
+                        }
                     }
-                    speed_t0 = std::time::Instant::now();
-                    speed_n0 = downloaded;
                 }
                 if let Some(cb) = progress_cb {
                     if total > 0 {
@@ -1750,6 +1785,8 @@ impl Downloader {
     }
 
     /// 下载单个文件。Python 对位 `_download_file`（已完整跳过/续传/失败重试/取消清理半成品）。
+    ///
+    /// fail_fast：只试一次且低速即失败，交给调用方换源重试。
     #[allow(clippy::too_many_arguments)]
     fn download_file(
         &self,
@@ -1761,6 +1798,7 @@ impl Downloader {
         cancel: Option<&dyn CancelFlag>,
         expected_size: u64,
         timeout: u64,
+        fail_fast: bool,
     ) -> Result<(), DownloadError> {
         make_parent_dirs(dest_path)?;
         // 清掉上次中断残留的 .part*（Python 对位 _delete_sibling_parts）
@@ -1790,8 +1828,9 @@ impl Downloader {
             log(&format!("  本地文件大小异常，重新下载: {filename}"));
         }
 
+        let attempts = if fail_fast { 1 } else { DEFAULT_RETRIES };
         let mut last_err: Option<DownloadError> = None;
-        for attempt in 1..=DEFAULT_RETRIES {
+        for attempt in 1..=attempts {
             if cancelled_now(cancel) {
                 return Err(DownloadError::Cancelled);
             }
@@ -1805,7 +1844,12 @@ impl Downloader {
                 expected_size,
                 timeout,
                 // slow_kick：末轮不因低速踢出（Python attempt<RETRIES）
-                attempt < DEFAULT_RETRIES,
+                fail_fast || attempt < DEFAULT_RETRIES,
+                if fail_fast {
+                    FAIL_FAST_CONNECT_TIMEOUT
+                } else {
+                    0
+                },
             ) {
                 Ok(()) => return Ok(()),
                 Err(DownloadError::Cancelled) => {
@@ -1826,20 +1870,20 @@ impl Downloader {
                     last_err = Some(e);
                 }
             }
-            if attempt < DEFAULT_RETRIES {
+            if attempt < attempts {
                 if cancelled_now(cancel) {
                     return Err(DownloadError::Cancelled);
                 }
                 let err = last_err.as_ref().expect("重试前必有错误");
                 log(&format!(
                     "  下载中断（{err}），{attempt}s 后重试（{attempt}/{}）…",
-                    DEFAULT_RETRIES - 1
+                    attempts - 1
                 ));
                 self.sleep(cancel, f64::from(attempt))?;
             }
         }
         Err(DownloadError::Http(format!(
-            "下载失败({DEFAULT_RETRIES}次尝试后): {filename}\n原因: {}",
+            "下载失败({attempts}次尝试后): {filename}\n原因: {}",
             last_err.map(|e| e.to_string()).unwrap_or_default()
         )))
     }
@@ -2032,6 +2076,7 @@ impl Downloader {
                 cancel,
                 expected_size,
                 timeout,
+                false,
             ),
         };
         delete_parts(&part_paths);
@@ -2177,8 +2222,8 @@ impl Downloader {
                     if resp.status == 200 {
                         return Err(DownloadError::ChunkedFallback);
                     }
-                    // 速度窗口：段内均速过低时中断该段重试
-                    let mut speed_t0 = std::time::Instant::now();
+                    // 速度窗口：首块数据到达后才起算（Python 对位）
+                    let mut speed_t0: Option<Instant> = None;
                     let mut speed_n0 = written;
                     while written < seg_bytes {
                         if abort.load(AtomicOrdering::Relaxed) {
@@ -2197,17 +2242,26 @@ impl Downloader {
                         }
                         wfd.write_all(&chunk).map_err(io_to_net)?;
                         written += chunk.len() as u64;
-                        let dt = speed_t0.elapsed().as_secs_f64();
-                        if dt >= SPEED_WINDOW {
-                            let speed = (written - speed_n0) as f64 / dt;
-                            if speed < MIN_SPEED && attempt < DEFAULT_RETRIES {
-                                return Err(DownloadError::SegmentIncomplete(format!(
-                                    "速度过低 {}/s",
-                                    eng_utils::fmt_size(speed)
-                                )));
+                        let now = Instant::now();
+                        match speed_t0 {
+                            None => speed_t0 = Some(now),
+                            Some(t0) => {
+                                let dt = now.duration_since(t0).as_secs_f64();
+                                if dt >= SPEED_WINDOW {
+                                    let speed = (written - speed_n0) as f64 / dt;
+                                    if speed < MIN_SPEED
+                                        && attempt < DEFAULT_RETRIES
+                                        && written < seg_bytes
+                                    {
+                                        return Err(DownloadError::SegmentIncomplete(format!(
+                                            "速度过低 {}/s",
+                                            eng_utils::fmt_size(speed)
+                                        )));
+                                    }
+                                    speed_t0 = Some(now);
+                                    speed_n0 = written;
+                                }
                             }
-                            speed_t0 = std::time::Instant::now();
-                            speed_n0 = written;
                         }
                         let (report, done) = progress.add(chunk.len() as u64);
                         if report && let Some(cb) = progress_cb {
@@ -2286,6 +2340,8 @@ impl Downloader {
 
     /// 逐条目下载。Python 对位 `_download_entries`：非并发逐个（大文件分片多连接）；
     /// 并发错峰 1s 单流 + 总字节进度聚合。
+    ///
+    /// fail_fast：每个文件只试一次、失败即计入 failed，由调用方换源重试。
     #[allow(clippy::too_many_arguments)]
     fn download_entries(
         &self,
@@ -2296,6 +2352,7 @@ impl Downloader {
         cancel: Option<&dyn CancelFlag>,
         cleanup_on_cancel: bool,
         concurrent: bool,
+        fail_fast: bool,
     ) -> DownloadResult {
         let lim = self.chunk_limits;
         let mut partial_files: Vec<PathBuf> = Vec::new();
@@ -2328,18 +2385,25 @@ impl Downloader {
                                 ProgressEvent::Progress { done, .. } => *done,
                                 ProgressEvent::FileDone { size, .. }
                                 | ProgressEvent::FileSkip { size, .. } => {
-                                    if *size > 0 { *size } else { exp }
+                                    if *size > 0 {
+                                        *size
+                                    } else {
+                                        exp
+                                    }
                                 }
                                 ProgressEvent::FileStart { .. } => 0,
                             };
                         let speed = match ev {
                             ProgressEvent::Progress { done, .. } => {
-                                let mut st =
-                                    speed_state.lock().unwrap_or_else(|e| e.into_inner());
+                                let mut st = speed_state.lock().unwrap_or_else(|e| e.into_inner());
                                 let now = Instant::now();
-                                let v = st.0.map(|t0| {
-                                    (*done as f64 - st.1 as f64)
-                                        / now.duration_since(t0).as_secs_f64()
+                                let v = st.0.and_then(|t0| {
+                                    let dt = now.duration_since(t0).as_secs_f64();
+                                    if dt > 0.0 {
+                                        Some((*done as f64 - st.1 as f64) / dt)
+                                    } else {
+                                        None
+                                    }
                                 });
                                 st.0 = Some(now);
                                 st.1 = *done;
@@ -2347,10 +2411,11 @@ impl Downloader {
                             }
                             _ => None,
                         };
-                        cb(&ev
-                            .clone()
-                            .wrapped(&display, idx, count)
-                            .with_batch(done, batch_total, speed));
+                        cb(&ev.clone().wrapped(&display, idx, count).with_batch(
+                            done,
+                            batch_total,
+                            speed,
+                        ));
                     })
                 };
                 if let Some(cb) = progress_cb {
@@ -2385,6 +2450,7 @@ impl Downloader {
                                 cancel,
                                 ent.size,
                                 DEFAULT_TIMEOUT,
+                                false,
                             )
                         }
                         r => r,
@@ -2399,6 +2465,7 @@ impl Downloader {
                         cancel,
                         ent.size,
                         DEFAULT_TIMEOUT,
+                        fail_fast,
                     )
                 };
                 match result {
@@ -2510,6 +2577,7 @@ impl Downloader {
                                     cancel,
                                     ent.size,
                                     DEFAULT_TIMEOUT,
+                                    fail_fast,
                                 )
                             })();
                             let _ = tx.send((i, r));
@@ -2674,6 +2742,7 @@ impl Downloader {
             cancel,
             cleanup_on_cancel,
             false,
+            false,
         );
         if !pre_failed.is_empty() {
             let mut failed = pre_failed;
@@ -2686,6 +2755,8 @@ impl Downloader {
 
     /// 直连 URL 并发下载。Python 对位 `download_urls_parallel`
     ///（items = [{"url","filename","size","label"?}]）。
+    ///
+    /// fail_fast：每个文件只试一次且低速即失败，由调用方换源重试。
     pub fn download_urls_parallel(
         &self,
         items: &[Value],
@@ -2693,6 +2764,7 @@ impl Downloader {
         log_fn: Option<LogFn>,
         progress_cb: Option<ProgressFn>,
         cancel: Option<&dyn CancelFlag>,
+        fail_fast: bool,
     ) -> Result<DownloadResult, DownloadError> {
         let log: LogFn = log_fn.unwrap_or_else(|| Arc::new(|_| {}));
         fs::create_dir_all(eng_utils::to_long_path(dest_root))
@@ -2751,6 +2823,7 @@ impl Downloader {
             cancel,
             false,
             true,
+            fail_fast,
         );
         if !pre_failed.is_empty() {
             let mut failed = pre_failed;
@@ -3566,6 +3639,7 @@ mod tests {
             cancel,
             expected_size,
             DEFAULT_TIMEOUT,
+            false,
         );
         (r, http)
     }
@@ -3788,6 +3862,44 @@ mod tests {
     }
 
     #[test]
+    fn test_download_file_early_eof_keeps_partial_and_resumes() {
+        let td = tempfile::tempdir().unwrap();
+        let dest = td.path().join("model.gguf");
+        let logs = Arc::new(Mutex::new(Vec::new()));
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let n = Mutex::new(0u32);
+        let (r, http) = run_download_file(
+            Box::new(move |req| {
+                let mut c = n.lock().unwrap();
+                *c += 1;
+                if *c == 1 {
+                    // 声明 200 字节但只发 100 后正常关闭
+                    Ok(resp(200, &[b'x'; 100], Some(200)))
+                } else {
+                    assert!(
+                        req.headers
+                            .iter()
+                            .any(|(k, v)| k == "Range" && v == "bytes=100-")
+                    );
+                    Ok(resp(206, &[b'y'; 100], Some(100)))
+                }
+            }),
+            &dest,
+            &logs,
+            &events,
+            None,
+            200,
+            0,
+        );
+        r.unwrap();
+        let mut expect = vec![b'x'; 100];
+        expect.extend(vec![b'y'; 100]);
+        assert_eq!(std::fs::read(&dest).unwrap(), expect);
+        assert_eq!(http.calls.lock().unwrap().len(), 2);
+        assert!(log_contains(&logs, "连接提前关闭"));
+    }
+
+    #[test]
     fn test_download_file_cancel_midway_deletes_partial() {
         let td = tempfile::tempdir().unwrap();
         let dest = td.path().join("model.gguf");
@@ -3852,6 +3964,35 @@ mod tests {
             .filter(|s| s.contains("重试"))
             .count();
         assert_eq!(retries, 2);
+    }
+
+    #[test]
+    fn test_download_once_connect_timeout_fails_early() {
+        let td = tempfile::tempdir().unwrap();
+        let dest = td.path().join("model.gguf");
+        let logs = Arc::new(Mutex::new(Vec::new()));
+        let (dl, _http) = test_dl(Box::new(|_req| {
+            std::thread::sleep(Duration::from_secs(3));
+            Ok(resp(200, &[b'x'; 1], Some(1)))
+        }));
+        let t0 = Instant::now();
+        let r = dl.download_once(
+            "http://x/model.gguf",
+            &dest,
+            "model.gguf",
+            &log_fn(&logs),
+            None,
+            None,
+            1,
+            DEFAULT_TIMEOUT,
+            false,
+            1,
+        );
+        assert!(
+            matches!(&r, Err(DownloadError::Net(m)) if m.contains("建连超时（1s）")),
+            "{r:?}"
+        );
+        assert!(t0.elapsed() < Duration::from_secs(2));
     }
 
     // ═══ TestChunkedDownload（合并 / 段内续传 / 中断重试 / 回退 / 降级 / 取消） ═══
@@ -4529,10 +4670,11 @@ mod tests {
         root: &Path,
         logs: &Arc<Mutex<Vec<String>>>,
         cancel: Option<&dyn CancelFlag>,
+        fail_fast: bool,
     ) -> (DownloadResult, Arc<MockHttp>) {
         let (dl, http) = test_dl(seq_handler(resp_files));
         let r = dl
-            .download_urls_parallel(&items, root, Some(log_fn(logs)), None, cancel)
+            .download_urls_parallel(&items, root, Some(log_fn(logs)), None, cancel, fail_fast)
             .unwrap();
         (r, http)
     }
@@ -4551,6 +4693,7 @@ mod tests {
             td.path(),
             &logs,
             None,
+            false,
         );
         assert!(r.ok);
         assert_eq!(r.downloaded, 1);
@@ -4581,6 +4724,7 @@ mod tests {
             td.path(),
             &logs,
             None,
+            false,
         );
         assert!(r.ok);
         let mut expect = vec![b'A'; 5];
@@ -4603,6 +4747,7 @@ mod tests {
             td.path(),
             &logs,
             Some(&*cancel),
+            false,
         );
         assert!(r.cancelled);
         assert!(!td.path().join("pkg.zip").exists());
@@ -4622,7 +4767,7 @@ mod tests {
             "url": "http://x/a.bin", "filename": "a.bin", "size": 1_000_000_000i64
         })];
         let r = dl
-            .download_urls_parallel(&items, td.path(), None, None, None)
+            .download_urls_parallel(&items, td.path(), None, None, None, false)
             .unwrap();
         assert!(!r.ok);
         assert!(r.error.as_deref().unwrap().contains("磁盘空间不足"));
@@ -4641,9 +4786,55 @@ mod tests {
             td.path(),
             &logs,
             None,
+            false,
         );
         assert!(!r.ok);
         assert_eq!(r.failed[0].error, "文件名不合法");
+    }
+
+    #[test]
+    fn test_download_urls_fail_fast_single_attempt() {
+        let td = tempfile::tempdir().unwrap();
+        let logs = Arc::new(Mutex::new(Vec::new()));
+        let items = vec![serde_json::json!({
+            "url": "http://x/pkg.zip", "filename": "pkg.zip", "size": 10
+        })];
+        // fail_fast：只试一次，失败交给调用方换源
+        let (r, http) = run_urls(
+            items.clone(),
+            vec![Err(net_err("reset"))],
+            td.path(),
+            &logs,
+            None,
+            true,
+        );
+        assert!(!r.ok);
+        assert_eq!(http.calls.lock().unwrap().len(), 1);
+        assert!(
+            r.failed[0]
+                .error
+                .starts_with("下载失败(1次尝试后): pkg.zip"),
+            "{}",
+            r.failed[0].error
+        );
+        // 默认：沿用原有 3 次重试
+        let (r, http) = run_urls(
+            items,
+            vec![Err(net_err("reset"))],
+            td.path(),
+            &logs,
+            None,
+            false,
+        );
+        assert!(!r.ok);
+        assert_eq!(http.calls.lock().unwrap().len(), 3);
+        assert!(
+            r.failed[0]
+                .error
+                .starts_with("下载失败(3次尝试后): pkg.zip"),
+            "{}",
+            r.failed[0].error
+        );
     }
 
     // ═══ TestConcurrencyGuard（begin/end_download 占坑） ══════════════

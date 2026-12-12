@@ -152,7 +152,7 @@ function renderExperimentalPage(uvStatus, llamaStatus, pStatus, wStatus, rvStatu
       ${_renderTranscribeSection(wStatus)}
       ${_renderRagVecSection(rvStatus)}
       ${_renderUvCard(uvStatus)}
-      ${anyModuleInstalled ? '' : '<div class="exp-intro">安装占用大量硬盘空间，运行时消耗较高的硬件资源，仅推荐显存≥6GB的N卡用户尝试；安装并启用后点击对应卡片展开功能设置</div>'}
+      ${anyModuleInstalled ? '' : '<div class="exp-intro">安装占用大量硬盘空间，运行时消耗较高的硬件资源，请按各模块的安装推荐选择；安装并启用后点击对应卡片展开功能设置</div>'}
     </div>
   `;
 
@@ -229,7 +229,7 @@ function _bindManageButtons(uvStatus, llamaStatus, pStatus, wStatus, rvStatus) {
   const pInstallBtn = $('#btn-tagger-install');
   if (pInstallBtn && !pStatus.ready) pInstallBtn.addEventListener('click', async () => {
     const sel = await showTaggerInstallDialog();
-    if (sel) startTaggerInstall(sel.site || 'aliyun');
+    if (sel) startTaggerInstall(sel.backend);
   });
 
   const pRemoveBtn = $('#btn-tagger-remove');
@@ -254,14 +254,13 @@ function _bindManageButtons(uvStatus, llamaStatus, pStatus, wStatus, rvStatus) {
       { value: 'moss', name: 'MOSS-Diarize', desc: '质量 | 支持主流语言' },
     ];
     const sel = await showMirrorSelectDialog({
-      api: 'get_transcribe_mirrors',
       modelSections: [
         { title: '辅助重命名模型', name: 'inject-model', models: injectOpts },
       ],
     });
     if (sel) {
       const model = sel.sel['inject-model'] || 'sensevoice';
-      startTranscribeInstall(sel.pypi || 'aliyun', model);
+      startTranscribeInstall(model);
     }
   });
 
@@ -280,14 +279,8 @@ function _bindManageButtons(uvStatus, llamaStatus, pStatus, wStatus, rvStatus) {
 
   const rvInstallBtn = $('#btn-ragvec-install');
   if (rvInstallBtn && rvStatus && !rvStatus.ready) rvInstallBtn.addEventListener('click', async () => {
-    let mirrors;
-    try { mirrors = await apiCall('get_rag_vec_mirrors'); }
-    catch (e) { toast('获取镜像列表失败', 'err'); return; }
-    const sel = await showMirrorSelectDialog({
-      payload: mirrors,
-      devices: mirrors.devices || [], bannerSub: '',
-    });
-    if (sel) startRagVecInstall(sel.device || 'gpu', sel.pypi || 'aliyun');
+    const sel = await showMirrorSelectDialog({ api: 'get_rag_vec_mirrors' });
+    if (sel) startRagVecInstall(sel.device || 'gpu');
   });
 
   const rvRemoveBtn = $('#btn-ragvec-remove');
@@ -322,7 +315,7 @@ function _bindManageButtons(uvStatus, llamaStatus, pStatus, wStatus, rvStatus) {
 }
 
 /* ════════════════════════════════════════════════════════════
-   镜像选择弹窗
+   模块安装选择弹窗
    ════════════════════════════════════════════════════════════ */
 function gpuBannerHtml(gpu, okSub = '', noGpuSub = '') {
   const okHtml = okSub ? ` — ${esc(okSub)}` : '';
@@ -380,17 +373,15 @@ function bindMirrorRadios(scope, onChange) {
 }
 
 async function showMirrorSelectDialog(opts) {
-  let mirrors;
-  try { mirrors = opts.payload || await apiCall(opts.api); }
-  catch (e) { toast('获取镜像列表失败', 'err'); return null; }
+  let mirrors = {};
+  if (opts.api) {
+    try { mirrors = await apiCall(opts.api); }
+    catch (e) { toast('获取安装信息失败', 'err'); return null; }
+  }
 
   const gpu = mirrors.gpu || null;
-  const devices = Array.isArray(opts.devices) ? opts.devices : [];
-
-  let gpuBanner = '';
-  if (gpu) {
-    gpuBanner = gpuBannerHtml(gpu, opts.bannerSub || '');
-  }
+  const devices = Array.isArray(mirrors.devices) ? mirrors.devices : [];
+  const gpuBanner = gpu ? gpuBannerHtml(gpu) : '';
 
   const sections = [];
   if (devices.length) {
@@ -406,19 +397,12 @@ async function showMirrorSelectDialog(opts) {
                                    desc: m.desc || '', recommended: !!m.recommended })),
     }));
   });
-  if (Array.isArray(mirrors.pypi) && mirrors.pypi.length) {
-    sections.push(mirrorSection({
-      title: '通用 PyPI 镜像', hint: '常规依赖包索引', name: 'pypi-mirror',
-      items: mirrors.pypi.map(m => ({ value: m.id, name: m.name, desc: m.desc || m.url || '',
-                                       checked: m.id === mirrors.default_pypi })),
-    }));
-  }
 
   const dlg = openMirrorDialog(`
     <div class="mirror-body">${gpuBanner}${sections.join('')}</div>
     <div class="confirm-foot">
       <button class="btn" id="mirrorCancel">取消</button>
-      <button class="btn primary" id="mirrorOk">${esc(opts.confirmText || '开始安装')}</button>
+      <button class="btn primary" id="mirrorOk">开始安装</button>
     </div>`);
   bindMirrorRadios(dlg.box);
 
@@ -427,49 +411,53 @@ async function showMirrorSelectDialog(opts) {
     $('#mirrorCancel').addEventListener('click', () => { resolve(null); dlg.close(); });
     $('#mirrorOk').addEventListener('click', () => {
       const device = dlg.box.querySelector('input[name="device"]:checked');
-      const pypi = dlg.box.querySelector('input[name="pypi-mirror"]:checked');
       const sel = {};
       (opts.modelSections || []).forEach(ms => {
         const el = dlg.box.querySelector(`input[name="${ms.name}"]:checked`);
         sel[ms.name] = el ? el.value : null;
       });
-      resolve({ device: device ? device.value : null,
-                pypi: pypi ? pypi.value : 'aliyun',
-                sel });
+      resolve({ device: device ? device.value : null, sel });
       dlg.close();
     });
   });
 }
 
 /* ════════════════════════════════════════════════════════════
-   Hammy 安装弹窗（GPU 必需 + 模型版本 + 站点）
+   Hammy 安装弹窗（后端推荐 + 模型下载）
    ════════════════════════════════════════════════════════════ */
 async function showTaggerInstallDialog() {
   let mirrors;
   try { mirrors = await apiCall('get_tagger_mirrors'); }
-  catch (e) { toast('获取镜像列表失败', 'err'); return null; }
+  catch (e) { toast('获取安装信息失败', 'err'); return null; }
 
   const gpu = mirrors.gpu || null;
-  const issue = mirrors.gpu_issue || '';
-  const sites = Array.isArray(mirrors.sites) ? mirrors.sites : [];
-  const defaultSite = mirrors.default_site || 'aliyun';
+  const recommended = mirrors.recommended_backend === 'webgpu' ? 'webgpu' : 'trt';
+  const trtAvailable = recommended === 'trt';
 
-  const gpuBanner = issue
-    ? `<div class="mirror-gpu-banner">
-        <div><strong>无法安装：${esc(issue)}</strong><span class="mirror-gpu-sub">TensorRT 推理无 CPU 回退，需要 NVIDIA GPU（GTX 16xx 及以上）且驱动支持 CUDA 13</span></div>
-      </div>`
-    : gpuBannerHtml(gpu, '安装时按显卡自动构建对应精度的 TensorRT 引擎');
+  const gpuBanner = trtAvailable
+    ? gpuBannerHtml(gpu, '推荐 TensorRT')
+    : gpuBannerHtml(gpu, mirrors.gpu_issue || '', '推荐 WebGPU 兼容模式');
 
-  const siteSection = mirrorSection({
-    title: '下载站点', name: 'tagger-site',
-    items: sites.map(s => ({ value: s.id, name: s.name, desc: s.desc || '', checked: s.id === defaultSite })),
+  const backendItems = [];
+  if (trtAvailable) {
+    backendItems.push({ value: 'trt', name: 'TensorRT',
+                        desc: 'NVIDIA 专用，速度最快', recommended: true });
+  }
+  backendItems.push({ value: 'webgpu', name: 'WebGPU 兼容模式',
+                      desc: 'AMD / Intel / NVIDIA 通用', recommended: !trtAvailable });
+  backendItems.push({ value: 'ort', name: 'CPU（ONNX Runtime）',
+                      desc: '无需显卡，速度极慢不推荐', recommended: false });
+
+  const backendSection = mirrorSection({
+    title: '运行后端', hint: '安装时选定，切换需重装', name: 'tagger-backend',
+    items: backendItems,
   });
 
   const dlg = openMirrorDialog(`
-    <div class="mirror-body">${gpuBanner}${siteSection}</div>
+    <div class="mirror-body">${gpuBanner}${backendSection}</div>
     <div class="confirm-foot">
       <button class="btn" id="mirrorCancel">取消</button>
-      <button class="btn primary" id="mirrorOk" ${issue ? 'disabled' : ''}>开始安装</button>
+      <button class="btn primary" id="mirrorOk">开始安装</button>
     </div>`);
   bindMirrorRadios(dlg.box);
 
@@ -477,8 +465,8 @@ async function showTaggerInstallDialog() {
     dlg.box.addEventListener('close', () => resolve(null), { once: true });
     $('#mirrorCancel').addEventListener('click', () => { resolve(null); dlg.close(); });
     $('#mirrorOk').addEventListener('click', () => {
-      const site = dlg.box.querySelector('input[name="tagger-site"]:checked');
-      resolve({ site: site ? site.value : 'aliyun' });
+      const sel = dlg.box.querySelector('input[name="tagger-backend"]:checked');
+      resolve({ backend: sel ? sel.value : recommended });
       dlg.close();
     });
   });
@@ -594,12 +582,14 @@ function _bindLlamaEvents(llamaStatus) {
   });
 }
 
+const TAGGER_BACKEND_NAMES = { trt: 'TensorRT', webgpu: 'WebGPU', ort: 'CPU' };
+
 function _renderTaggerSection(pStatus) {
   const tcfg = (pStatus && pStatus.config) || {};
   const enabled = !!state.taggerEnabled;
   const ready = !!(pStatus && pStatus.ready);
   const specBadge = ready && pStatus.precision
-    ? String(pStatus.precision).toUpperCase() : '';
+    ? `${TAGGER_BACKEND_NAMES[pStatus.backend] || 'TensorRT'} ${String(pStatus.precision).toUpperCase()}` : '';
   return `
     <div class="exp-card ${!enabled ? 'is-disabled' : ''}">
       <div class="exp-card-head">
@@ -713,9 +703,9 @@ async function runInstallTask(run, onOk) {
   }
 }
 
-async function startTaggerInstall(site) {
+async function startTaggerInstall(backend) {
   await runInstallTask(
-    () => apiCall('install_tagger', site),
+    () => apiCall('install_tagger', backend),
     async () => {
       await apiCall('set_tagger_enabled', true);
       state.taggerEnabled = true;
@@ -890,9 +880,9 @@ function _bindTranscribeEvents() {
   });
 }
 
-async function startTranscribeInstall(pypiMirror, model) {
+async function startTranscribeInstall(model) {
   await runInstallTask(
-    () => apiCall('install_transcribe', pypiMirror || 'aliyun', model || 'whisper-turbo'),
+    () => apiCall('install_transcribe', model || 'whisper-turbo'),
     async () => {
       await apiCall('set_transcribe_enabled', true);
       state.transcribeEnabled = true;
@@ -1485,14 +1475,14 @@ async function showLlamaCudaDialog() {
   }
   box.addEventListener('close', () => { cleaned = true; }, { once: true });
 
-  let method = 'direct';
+  let method = 'auto';
   let releases = null;
   let channel = 'stable';
   let fetchErr = '';
 
   function checkedMethod() {
     const r = box.querySelector('input[name="llama-method"]:checked');
-    return r ? r.value : 'direct';
+    return r ? r.value : 'auto';
   }
   function proxyValue() {
     const inp = box.querySelector('#llama-proxy-input');
@@ -1506,8 +1496,8 @@ async function showLlamaCudaDialog() {
         <div class="mirror-section">
           <div class="mirror-opts">
             <label class="mirror-opt selected">
-              <input type="radio" name="llama-method" value="direct" checked/>
-              <span class="mirror-opt-name">GitHub 直连<small class="mirror-opt-url">官方 Release，国内访问不稳定</small></span>
+              <input type="radio" name="llama-method" value="auto" checked/>
+              <span class="mirror-opt-name">优先 GitHub 直连<small class="mirror-opt-url">下载失败后自动切换加速源</small></span>
             </label>
             <label class="mirror-opt">
               <input type="radio" name="llama-method" value="proxy"/>
@@ -2728,9 +2718,9 @@ function _bindRagVecEvents() {
   });
 }
 
-async function startRagVecInstall(device, site) {
+async function startRagVecInstall(device) {
   await runInstallTask(
-    () => apiCall('install_rag_vec', device || 'gpu', site || 'aliyun'),
+    () => apiCall('install_rag_vec', device || 'gpu'),
     async () => {
       await apiCall('save_config', { experimental: { rag_vec_enabled: true } });
       state.ragVecEnabled = true;

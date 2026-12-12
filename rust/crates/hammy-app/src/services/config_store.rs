@@ -151,13 +151,14 @@ where
 
 // ═══ 试验模块配置（独立文件 _workspace/<模块>/config.json） ════
 
-/// tagger 模块配置默认值（文件缺失/损坏时的兜底；precision 为内部状态键）。
+/// tagger 模块配置默认值（文件缺失/损坏时的兜底；backend/precision 为内部状态键）。
 fn _tagger_defaults() -> Value {
     json!({
         "enabled": false,
         "integration": false,
         "threshold": 0.75,
         "general_count": 15,
+        "backend": "trt",
         "precision": "",
     })
 }

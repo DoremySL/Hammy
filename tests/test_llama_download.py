@@ -72,8 +72,8 @@ class TestDownloadUrlsParallelStall(unittest.TestCase):
         self.assertFalse(self.dest.exists())
 
 
-class TestInstallPartialKeep(unittest.TestCase):
-    """install：下载失败/取消时清理半成品压缩包，下次安装从头下载。"""
+class _InstallEnv:
+    """install 测试环境：临时 LLAMA_DIR + 伪造 release / 构建 / 配置写入。"""
 
     def _fake_build(self):
         return {"type": "cuda", "ver": "13", "key": "cuda-13",
@@ -95,6 +95,22 @@ class TestInstallPartialKeep(unittest.TestCase):
         p1.start(); p2.start(); p3.start()
         self.addCleanup(p1.stop); self.addCleanup(p2.stop); self.addCleanup(p3.stop)
         return llama_dir
+
+    def _capture_llama_config(self):
+        """patch update_llama_config：捕获 mutator 应用后的配置。"""
+        writes = []
+
+        def _fake_update(mutator):
+            cfg = {"enabled": False, "integrate": False}
+            mutator(cfg)
+            writes.append(dict(cfg))
+
+        return mock.patch("gui_app.config_store.update_llama_config",
+                          side_effect=_fake_update), writes
+
+
+class TestInstallPartialKeep(unittest.TestCase, _InstallEnv):
+    """install：下载失败/取消时清理半成品压缩包，下次安装从头下载。"""
 
     @staticmethod
     def _fake_dl_result(items, dest_root, status="fail", cancel_event=None):
@@ -125,7 +141,7 @@ class TestInstallPartialKeep(unittest.TestCase):
         pre_zip = llama_dir / "_pre_cuda-13.zip"
 
         def _boom(items, dest_root, log_fn=None, progress_cb=None,
-                  cancel_event=None, cleanup_on_cancel=False):
+                  cancel_event=None, cleanup_on_cancel=False, **_):
             return self._fake_dl_result(items, dest_root, status="fail")
 
         with mock.patch("gui_app.models_downloader.download_urls_parallel", side_effect=_boom):
@@ -139,7 +155,7 @@ class TestInstallPartialKeep(unittest.TestCase):
         logs = []
 
         def _boom(items, dest_root, log_fn=None, progress_cb=None,
-                  cancel_event=None, cleanup_on_cancel=False):
+                  cancel_event=None, cleanup_on_cancel=False, **_):
             log_fn("engine log")
             return self._fake_dl_result(items, dest_root, status="fail")
 
@@ -160,7 +176,7 @@ class TestInstallPartialKeep(unittest.TestCase):
         seen = {}
 
         def _cancel_dl(items, dest_root, log_fn=None, progress_cb=None,
-                       cancel_event=None, cleanup_on_cancel=False):
+                       cancel_event=None, cleanup_on_cancel=False, **_):
             seen["cancel_event"] = cancel_event
             return self._fake_dl_result(items, dest_root, status="cancel",
                                         cancel_event=cancel_event)
@@ -208,7 +224,7 @@ class TestInstallPartialKeep(unittest.TestCase):
         pre_zip = llama_dir / "_pre_cuda-13.zip"
 
         def _write_zip(items, dest_root, log_fn=None, progress_cb=None,
-                       cancel_event=None, cleanup_on_cancel=False):
+                       cancel_event=None, cleanup_on_cancel=False, **_):
             return self._fake_dl_result(items, dest_root, status="readme_zip")
 
         with mock.patch("gui_app.models_downloader.download_urls_parallel", side_effect=_write_zip):
@@ -216,25 +232,13 @@ class TestInstallPartialKeep(unittest.TestCase):
         self.assertFalse(r["ok"])  # 解压后无 llama-server.exe → 布局异常
         self.assertFalse(pre_zip.exists())  # 下载已完成 → 清理 zip
 
-    def _capture_llama_config(self):
-        """patch update_llama_config：捕获 mutator 应用后的配置。"""
-        writes = []
-
-        def _fake_update(mutator):
-            cfg = {"enabled": False, "integrate": False}
-            mutator(cfg)
-            writes.append(dict(cfg))
-
-        return mock.patch("gui_app.config_store.update_llama_config",
-                          side_effect=_fake_update), writes
-
     def test_install_success_auto_enables(self):
         """自动下载安装成功后自动开启总开关与本地推理集成。"""
         llama_dir = self._patch_env()
         p, writes = self._capture_llama_config()
 
         def _write_zip(items, dest_root, log_fn=None, progress_cb=None,
-                       cancel_event=None, cleanup_on_cancel=False):
+                       cancel_event=None, cleanup_on_cancel=False, **_):
             return self._fake_dl_result(items, dest_root, status="zip")
 
         with p, mock.patch("gui_app.models_downloader.download_urls_parallel",
@@ -432,7 +436,7 @@ class TestParallelDownloadBehavior(unittest.TestCase):
         events, logs = [], []
 
         def fake_df(url, dest, filename, log_fn, progress_cb=None, cancel_event=None,
-                    expected_size=0, timeout=30):
+                    expected_size=0, timeout=30, **_):
             for done in (expected_size // 2, expected_size):
                 if progress_cb:
                     progress_cb({"type": "progress", "file": filename,
@@ -462,7 +466,7 @@ class TestParallelDownloadBehavior(unittest.TestCase):
         a_done = threading.Event()
 
         def fake_df(url, dest, filename, log_fn, progress_cb=None, cancel_event=None,
-                    expected_size=0, timeout=30):
+                    expected_size=0, timeout=30, **_):
             if filename == "预编译":
                 Path(dest).write_bytes(b"x" * expected_size)
                 a_done.set()
@@ -493,7 +497,7 @@ class TestParallelDownloadBehavior(unittest.TestCase):
         sleeps, calls = [], []
 
         def fake_df(url, dest, filename, log_fn, progress_cb=None, cancel_event=None,
-                    expected_size=0, timeout=30):
+                    expected_size=0, timeout=30, **_):
             calls.append(filename)
             Path(dest).write_bytes(b"x")
 
@@ -516,7 +520,7 @@ class TestParallelDownloadBehavior(unittest.TestCase):
             return None
 
         def fake_df(url, dest, filename, log_fn, progress_cb=None, cancel_event=None,
-                    expected_size=0, timeout=30):
+                    expected_size=0, timeout=30, **_):
             calls.append("single")
             Path(dest).write_bytes(b"x" * expected_size)
 
@@ -528,6 +532,102 @@ class TestParallelDownloadBehavior(unittest.TestCase):
                 str(self.root))
         self.assertTrue(r["ok"])
         self.assertEqual(calls, ["single"])
+
+
+class TestInstallAutoSources(unittest.TestCase, _InstallEnv):
+    """自动模式：GitHub 直连失败两次后按序换内置加速源、只补失败的包；手动加速站只试一轮。"""
+
+    ACC = tuple(f"https://acc{i}" for i in range(1, 6))
+
+    def setUp(self):
+        p = mock.patch.object(llama_cpp, "_AUTO_PROXIES", self.ACC)
+        p.start()
+        self.addCleanup(p.stop)
+        self.calls = []
+
+    def _install(self, proxy: str = "", failed_urls=frozenset()):
+        """failed_urls：下载失败的目标 URL；其余写成含 llama-server.exe 的 zip。"""
+        self._patch_env()
+        logs = []
+        p, _writes = self._capture_llama_config()
+
+        def _dl(items, dest_root, log_fn=None, progress_cb=None, cancel_event=None,
+                cleanup_on_cancel=False, fail_fast=False, **_):
+            self.calls.append(([it["url"] for it in items], fail_fast))
+            failed = [it for it in items if it["url"] in failed_urls]
+            for it in items:
+                dest = Path(dest_root) / it["filename"]
+                if it["url"] in failed_urls:
+                    dest.write_bytes(b"partial")
+                else:
+                    with zipfile.ZipFile(dest, "w") as z:
+                        z.writestr("llama-server.exe", "MZ")
+            return {"ok": not failed, "cancelled": False,
+                    "downloaded": len(items) - len(failed),
+                    "failed": [{"file": it["label"], "error": "reset"} for it in failed],
+                    "dir": dest_root}
+
+        with p, mock.patch("gui_app.models_downloader.download_urls_parallel", side_effect=_dl):
+            r = llama_cpp.install("cuda-13", log_fn=logs.append, proxy=proxy)
+        return r, logs
+
+    def test_direct_success_single_pass(self):
+        r, _ = self._install()
+        self.assertTrue(r["ok"])
+        self.assertEqual(self.calls, [(["http://x/pre.zip", "http://x/cudart.zip"], True)])
+
+    def test_direct_fails_twice_then_first_accelerator(self):
+        r, logs = self._install(failed_urls={"http://x/pre.zip", "http://x/cudart.zip"})
+        self.assertTrue(r["ok"])
+        batches = [batch for batch, _ in self.calls]
+        self.assertEqual(batches, [["http://x/pre.zip", "http://x/cudart.zip"]] * 2
+                         + [[f"https://acc1/http://x/{n}.zip" for n in ("pre", "cudart")]])
+        self.assertTrue(all(fail_fast for _, fail_fast in self.calls))
+        self.assertTrue(any("GitHub 直连失败，重试一次" in s for s in logs), logs)
+        self.assertTrue(any("改用加速源 https://acc1" in s for s in logs), logs)
+
+    def test_only_failed_archive_is_retried(self):
+        r, _ = self._install(failed_urls={"http://x/cudart.zip", "https://acc1/http://x/cudart.zip"})
+        self.assertTrue(r["ok"])
+        self.assertEqual([batch for batch, _ in self.calls], [
+            ["http://x/pre.zip", "http://x/cudart.zip"],
+            ["http://x/cudart.zip"],
+            ["https://acc1/http://x/cudart.zip"],
+            ["https://acc2/http://x/cudart.zip"],
+        ])
+
+    def test_all_sources_fail_in_order(self):
+        direct = ["http://x/pre.zip", "http://x/cudart.zip"]
+        failed = set(direct) | {f"{acc}/{u}" for acc in self.ACC for u in direct}
+        r, logs = self._install(failed_urls=failed)
+        self.assertFalse(r["ok"])
+        self.assertIn("下载失败", r["error"])
+        tried = [batch[0].rpartition("http://x/")[0].rstrip("/") for batch, _ in self.calls]
+        self.assertEqual(tried, ["", "", *self.ACC])
+        self.assertTrue(any("内置加速源均下载失败" in s for s in logs), logs)
+
+    def test_non_source_error_stops_switching(self):
+        """磁盘空间不足等与下载源无关的错误：不换源重试。"""
+        self._patch_env()
+        p, _writes = self._capture_llama_config()
+        calls = []
+
+        def _dl(*_, **__):
+            calls.append(1)
+            return {"ok": False, "error": "磁盘空间不足：约需 1 GB，剩余 1 MB",
+                    "downloaded": 0, "failed": [], "cancelled": False, "dir": ""}
+
+        with p, mock.patch("gui_app.models_downloader.download_urls_parallel", side_effect=_dl):
+            r = llama_cpp.install("cuda-13", log_fn=lambda _s: None)
+        self.assertEqual(len(calls), 1)
+        self.assertIn("磁盘空间不足", r["error"])
+
+    def test_manual_proxy_single_pass_without_fail_fast(self):
+        r, logs = self._install(proxy="https://p", failed_urls={
+            "https://p/http://x/pre.zip", "https://p/http://x/cudart.zip"})
+        self.assertFalse(r["ok"])
+        self.assertEqual(self.calls, [([f"https://p/http://x/{n}.zip" for n in ("pre", "cudart")], False)])
+        self.assertTrue(any("当前加速代理站 https://p" in s for s in logs), logs)
 
 
 if __name__ == "__main__":

@@ -1,16 +1,18 @@
 //! uv 环境编排 + 安装子进程原语（Python gui_app/installer.py 的 uv 部分与子进程工具对位；
-//! uv 改从 PyPI 镜像拉 wheel 解包，不走 pip）。
+//! uv 改从多 PyPI 源并发测速选最快拉 wheel 解包，不走 pip）。
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use log::debug;
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 
 use hammy_engine::env::CREATE_NO_WINDOW;
 use hammy_engine::similarity::CancelFlag;
@@ -61,7 +63,6 @@ pub struct UvEnv {
     pub cache_dir: PathBuf,
     /// which("uv") 结果缓存（Python 对位 _uv_which_cached）
     which_cache: Mutex<Option<Option<PathBuf>>>,
-    http_timeout: Duration,
 }
 
 impl UvEnv {
@@ -72,7 +73,6 @@ impl UvEnv {
             cache_dir: runtime_dir.join("cache"),
             runtime_dir,
             which_cache: Mutex::new(None),
-            http_timeout: Duration::from_secs(60),
         }
     }
 
@@ -93,332 +93,594 @@ impl UvEnv {
         }
         cache.clone().flatten()
     }
+}
 
-    fn uv_from_wheel_json(&self, json: &str) -> Option<String> {
-        // PyPI JSON API：urls[].filename/url，取 win_amd64 wheel
-        let v: serde_json::Value = serde_json::from_str(json).ok()?;
-        let urls = v.get("urls")?.as_array()?;
-        urls.iter()
-            .filter_map(|u| {
-                let name = u.get("filename")?.as_str()?;
-                if name.ends_with(".whl") && name.contains("win_amd64") {
-                    u.get("url")?.as_str().map(str::to_string)
-                } else {
-                    None
-                }
-            })
-            .next()
-    }
+// ═══ wheel 源测速 race（Python installer.py「wheel 源测速」对位） ══════
 
-    /// wheel 内 uv.exe 的候选路径（官方 `uv/uv.exe`，兼容 pip 布局）。
-    fn exe_candidates<'a>() -> &'a [&'a str] {
-        &["uv/uv.exe", "uv.exe", "Scripts/uv.exe", "bin/uv.exe"]
-    }
+const HTTP_UA: &str = "video-rename-gui";
+/// 单次连接/读超时（秒）
+const HTTP_TIMEOUT_SEC: u64 = 30;
+/// 索引页单次连接/读超时（秒）
+const INDEX_TIMEOUT_SEC: u64 = 5;
+/// 之后有一个候选就不再等（秒）
+const INDEX_SOFT_SEC: f64 = 5.0;
+/// 索引页等待上限（秒）
+const INDEX_MAX_SEC: f64 = 60.0;
+/// 测速观测窗（秒）
+const RACE_WINDOW_SEC: u64 = 3;
+/// 每源探测量
+const RACE_PROBE_BYTES: u64 = 1 << 20;
+/// NVIDIA 源测速用包
+const NVIDIA_PROBE_PKG: &str = "nvidia-cudnn-cu13";
 
-    /// PEP 503 simple 索引页解析：取 win_amd64 wheel 的最新版本下载 URL
-    ///（镜像回退路径：国内镜像普遍不提供 PyPI JSON API，simple 索引为 pip 同款数据源）。
-    fn uv_from_simple_index(&self, html: &str, page_url: &str) -> Option<String> {
-        use std::sync::OnceLock;
-        static RE: OnceLock<regex::Regex> = OnceLock::new();
-        let re = RE.get_or_init(|| {
-            regex::Regex::new(r#"<a\s[^>]*href="([^"]+)"[^>]*>([^<]+)</a>"#).unwrap()
-        });
-        let base = reqwest::Url::parse(page_url).ok()?;
-        let mut best: Option<((u64, u64, u64), String)> = None;
-        for cap in re.captures_iter(html) {
-            let name = cap[2].trim().to_string();
-            if !(name.ends_with(".whl") && name.contains("win_amd64")) {
-                continue;
-            }
-            let ver = Self::wheel_version(&name);
-            if best.as_ref().is_some_and(|(v, _)| ver <= *v) {
-                continue;
-            }
-            best = Some((ver, cap[1].to_string()));
-        }
-        let (_, href) = best?;
-        let url = base.join(href.trim()).ok()?.to_string();
-        Some(url.split('#').next().unwrap_or(&url).to_string())
-    }
+/// wheel 下载源（Python `_WheelSource` 对位）。
+#[derive(Clone, Copy)]
+struct WheelSource {
+    name: &'static str,
+    /// 索引页根
+    page_base: &'static str,
+    /// 供 uv pip 的索引地址
+    index_url: &'static str,
+}
 
-    /// `uv-<ver>-py3-none-win_amd64.whl` → (major, minor, patch)。
-    fn wheel_version(name: &str) -> (u64, u64, u64) {
-        let rest = name.strip_prefix("uv-").unwrap_or(name);
-        let ver = rest.split("-py3").next().unwrap_or(rest);
-        let mut it = ver.split('.').map(|p| p.parse::<u64>().unwrap_or(0));
+const PYPI_SOURCES: &[WheelSource] = &[
+    WheelSource {
+        name: "aliyun",
+        page_base: "https://mirrors.aliyun.com/pypi/simple",
+        index_url: "https://mirrors.aliyun.com/pypi/simple",
+    },
+    WheelSource {
+        name: "nju",
+        page_base: "https://mirrors.nju.edu.cn/pypi/web/simple",
+        index_url: "https://mirrors.nju.edu.cn/pypi/web/simple",
+    },
+    WheelSource {
+        name: "sjtu",
+        page_base: "https://mirror.sjtu.edu.cn/pypi/web/simple",
+        index_url: "https://mirror.sjtu.edu.cn/pypi/web/simple",
+    },
+    WheelSource {
+        name: "tuna",
+        page_base: "https://pypi.tuna.tsinghua.edu.cn/simple",
+        index_url: "https://pypi.tuna.tsinghua.edu.cn/simple",
+    },
+    WheelSource {
+        name: "official",
+        page_base: "https://pypi.org/simple",
+        index_url: "https://pypi.org/simple",
+    },
+];
+
+const NVIDIA_SOURCES: &[WheelSource] = &[
+    WheelSource {
+        name: "nvidia-cn",
+        page_base: "https://pypi.nvidia.cn",
+        index_url: "https://pypi.nvidia.cn",
+    },
+    WheelSource {
+        name: "nvidia-com",
+        page_base: "https://pypi.nvidia.com",
+        index_url: "https://pypi.nvidia.com",
+    },
+];
+
+/// (源, wheel 直链, sha256)
+#[derive(Clone)]
+struct Candidate {
+    src: WheelSource,
+    url: String,
+    sha256: String,
+}
+
+/// wheel 文件名版本段 → 数值序列（版本排序）。
+fn wheel_version(name: &str) -> Vec<u64> {
+    let seg: Vec<&str> = name.split('-').collect();
+    let ver = if seg.len() > 2 { seg[1] } else { "" };
+    ver.split('.')
+        .map(|p| {
+            let digits: String = p.chars().take_while(|c| c.is_ascii_digit()).collect();
+            digits.parse::<u64>().unwrap_or(0)
+        })
+        .collect()
+}
+
+/// wheel 版本段含 a/b/rc/dev 时视为预发布，不参与最新版选择。
+fn is_pre_release(name: &str) -> bool {
+    let seg: Vec<&str> = name.split('-').collect();
+    let ver = if seg.len() > 2 { seg[1] } else { "" };
+    ["a", "b", "rc", "dev"].iter().any(|m| ver.contains(m))
+}
+
+/// 索引页中最新 win_amd64 wheel 的 (直链, sha256)。
+fn pick_win_wheel_from_page(html: &str, page_url: &str) -> Option<(String, String)> {
+    use std::sync::OnceLock;
+    static RES: OnceLock<(regex::Regex, regex::Regex)> = OnceLock::new();
+    let (a_tag, href) = RES.get_or_init(|| {
         (
-            it.next().unwrap_or(0),
-            it.next().unwrap_or(0),
-            it.next().unwrap_or(0),
+            regex::Regex::new(r#"<a\s([^>]*)>([^<]+)</a>"#).unwrap(),
+            regex::Regex::new(r#"href="([^"]+)""#).unwrap(),
         )
-    }
-
-    /// PyPI JSON API 元数据 URL（/simple 索引 URL 剥段后拼 /pypi/uv/json）。
-    fn pypi_meta_url(pypi_url: &str) -> String {
-        let base = pypi_url
-            .trim_end_matches('/')
-            .strip_suffix("/simple")
-            .unwrap_or_else(|| pypi_url.trim_end_matches('/'));
-        format!("{base}/pypi/uv/json")
-    }
-
-    /// uv wheel 候选下载源（simple 索引页 URL；官方为 JSON API）：用户所选镜像
-    /// 优先，失败依次回退国内镜像，官方 PyPI 最后——官方 JSON 返回的
-    /// files.pythonhosted.org 直链国内直连极慢（实测 48KB/s），仅作兜底。
-    fn uv_wheel_sources(pypi_url: &str) -> Vec<String> {
-        let base = pypi_url
-            .trim_end_matches('/')
-            .strip_suffix("/simple")
-            .unwrap_or_else(|| pypi_url.trim_end_matches('/'));
-        let selected = format!("{base}/simple/uv/");
-        let fallbacks = [
-            "https://pypi.tuna.tsinghua.edu.cn/simple/uv/".to_string(),
-            "https://mirrors.aliyun.com/pypi/simple/uv/".to_string(),
-            "https://mirror.sjtu.edu.cn/pypi/web/simple/uv/".to_string(),
-        ];
-        let mut chain = Vec::with_capacity(5);
-        if !fallbacks.contains(&selected) {
-            chain.push(selected);
+    });
+    let base = reqwest::Url::parse(page_url).ok()?;
+    let mut best: Option<(Vec<u64>, String, String)> = None;
+    for cap in a_tag.captures_iter(html) {
+        let attrs = &cap[1];
+        let name = cap[2].trim();
+        let Some(link) = href.captures(attrs) else {
+            continue;
+        };
+        if attrs.contains("data-yanked")
+            || !(name.ends_with(".whl") && name.contains("win_amd64"))
+            || is_pre_release(name)
+        {
+            continue;
         }
-        chain.extend(fallbacks);
-        // 官方兜底（JSON API；files.pythonhosted.org 直链慢，仅前序全失败时使用）
-        chain.push(Self::pypi_meta_url("https://pypi.org/simple"));
-        chain
+        let ver = wheel_version(name);
+        if best.as_ref().is_some_and(|(v, ..)| ver <= *v) {
+            continue;
+        }
+        let Ok(full) = base.join(&link[1]) else {
+            continue;
+        };
+        let full = full.to_string();
+        let (link, frag) = full.split_once('#').unwrap_or((&full, ""));
+        best = Some((
+            ver,
+            link.to_string(),
+            frag.strip_prefix("sha256=").unwrap_or(frag).to_string(),
+        ));
+    }
+    best.map(|(_, url, sha)| (url, sha))
+}
+
+/// 单源取最新 win_amd64 wheel 直链；源不可用或已被放弃返回 None。
+fn fetch_wheel_url(
+    src: &WheelSource,
+    package: &str,
+    closed: &AtomicBool,
+    client: &reqwest::blocking::Client,
+) -> Option<(String, String)> {
+    let page = format!("{}/{}/", src.page_base, package);
+    let resp = client
+        .get(&page)
+        .timeout(Duration::from_secs(INDEX_TIMEOUT_SEC))
+        .send()
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let mut resp = resp;
+    let mut body: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 64 * 1024];
+    while !closed.load(Ordering::SeqCst) {
+        let got = resp.read(&mut chunk).ok()?;
+        if got == 0 {
+            break;
+        }
+        body.extend_from_slice(&chunk[..got]);
+    }
+    if closed.load(Ordering::SeqCst) {
+        return None;
+    }
+    pick_win_wheel_from_page(&String::from_utf8_lossy(&body), &page)
+}
+
+/// 并行拉取各源索引页；凑够 2 个、过 5 秒已有 1 个或 60 秒到期即收。
+fn fetch_wheel_urls(
+    sources: &[WheelSource],
+    package: &str,
+    client: &reqwest::blocking::Client,
+    stop: Option<&dyn CancelFlag>,
+    log_fn: Option<&dyn Fn(&str)>,
+) -> Vec<Candidate> {
+    let results: Arc<Mutex<Vec<Candidate>>> = Arc::default();
+    let closed = Arc::new(AtomicBool::new(false));
+    let alive = Arc::new(AtomicUsize::new(sources.len()));
+    for &src in sources {
+        let client = client.clone();
+        let results = Arc::clone(&results);
+        let closed = Arc::clone(&closed);
+        let alive = Arc::clone(&alive);
+        let package = package.to_string();
+        std::thread::spawn(move || {
+            if let Some((url, sha256)) = fetch_wheel_url(&src, &package, &closed, &client)
+                && !closed.load(Ordering::SeqCst)
+            {
+                let mut r = results.lock().unwrap_or_else(|e| e.into_inner());
+                if !closed.load(Ordering::SeqCst) {
+                    r.push(Candidate { src, url, sha256 });
+                }
+            }
+            alive.fetch_sub(1, Ordering::SeqCst);
+        });
+    }
+    let start = Instant::now();
+    let mut hinted = false;
+    while alive.load(Ordering::SeqCst) > 0 {
+        if stop.is_some_and(|s| s.is_cancelled()) {
+            break;
+        }
+        let elapsed = start.elapsed().as_secs_f64();
+        let found = results.lock().unwrap_or_else(|e| e.into_inner()).len();
+        if found >= 2 || elapsed >= INDEX_MAX_SEC || (found > 0 && elapsed >= INDEX_SOFT_SEC) {
+            break;
+        }
+        if !hinted && elapsed >= INDEX_SOFT_SEC {
+            hinted = true;
+            log_via(log_fn, "网络较慢，仍在等待可用下载源…");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    closed.store(true, Ordering::SeqCst);
+    std::mem::take(&mut *results.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+/// 测速状态（Python 对位 state dict 条目）。
+#[derive(Default, Clone)]
+struct RaceState {
+    n: u64,
+    err: Option<String>,
+    /// 测完 1 MB 的时刻（未测完按窗口结束计时）
+    done_at: Option<Duration>,
+}
+
+fn update_state(
+    state: &Mutex<HashMap<String, RaceState>>,
+    name: &str,
+    f: impl FnOnce(&mut RaceState),
+) {
+    let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
+    f(s.entry(name.to_string()).or_default());
+}
+
+/// 单源速度（字节/秒）：测完按自身耗时，未测完按窗口结束计时。
+fn race_speed(st: &RaceState, end: Duration) -> f64 {
+    st.n as f64 / st.done_at.unwrap_or(end).as_secs_f64().max(0.001)
+}
+
+/// 按速度降序排名（平局保持候选序）；失败/无数据的源不参与。
+fn rank_race(
+    cands: &[Candidate],
+    snap: &HashMap<String, RaceState>,
+    end: Duration,
+) -> Vec<Candidate> {
+    let mut ranked: Vec<Candidate> = cands
+        .iter()
+        .filter(|c| {
+            snap.get(c.src.name)
+                .is_some_and(|st| st.err.is_none() && st.n > 0)
+        })
+        .cloned()
+        .collect();
+    ranked.sort_by(|a, b| {
+        race_speed(&snap[b.src.name], end)
+            .partial_cmp(&race_speed(&snap[a.src.name], end))
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    ranked
+}
+
+/// 并发探测各候选 wheel 前 1 MB 的速度，返回按速度降序的候选。
+fn race_probe(
+    cands: &[Candidate],
+    stop: Option<&dyn CancelFlag>,
+    dbg_fn: Option<&dyn Fn(&str)>,
+    client: &reqwest::blocking::Client,
+) -> Vec<Candidate> {
+    let state: Arc<Mutex<HashMap<String, RaceState>>> = Arc::new(Mutex::new(
+        cands
+            .iter()
+            .map(|c| (c.src.name.to_string(), RaceState::default()))
+            .collect(),
+    ));
+    let abort = Arc::new(AtomicBool::new(false)); // 全体退出（取消或收尾）
+    let started = Instant::now();
+
+    for cand in cands {
+        let cand = cand.clone();
+        let client = client.clone();
+        let state = Arc::clone(&state);
+        let abort = Arc::clone(&abort);
+        std::thread::spawn(move || {
+            let outcome: Result<(), String> = (|| {
+                let resp = client
+                    .get(&cand.url)
+                    .timeout(Duration::from_secs(HTTP_TIMEOUT_SEC))
+                    .send()
+                    .map_err(|e| e.to_string())?;
+                if !resp.status().is_success() {
+                    return Err(format!("HTTP {}", resp.status().as_u16()));
+                }
+                let mut resp = resp;
+                let mut chunk = [0u8; 64 * 1024];
+                let mut n: u64 = 0;
+                loop {
+                    if abort.load(Ordering::SeqCst) {
+                        return Ok(());
+                    }
+                    let got = resp.read(&mut chunk).map_err(|e| e.to_string())?;
+                    if got == 0 {
+                        return Err("响应提前结束".to_string());
+                    }
+                    if n < 4 {
+                        let take = got.min((4 - n) as usize);
+                        if chunk[..take] != b"PK\x03\x04"[..take] {
+                            return Err("响应非 wheel（zip 魔数不符）".to_string());
+                        }
+                    }
+                    n += got as u64;
+                    update_state(&state, cand.src.name, |st| st.n = n);
+                    if n >= RACE_PROBE_BYTES {
+                        update_state(&state, cand.src.name, |st| {
+                            st.done_at = Some(started.elapsed());
+                        });
+                        return Ok(());
+                    }
+                }
+            })();
+            if let Err(e) = outcome
+                && !abort.load(Ordering::SeqCst)
+            {
+                update_state(&state, cand.src.name, |st| st.err = Some(e));
+            }
+        });
     }
 
-    /// 取单个源上的最新 win_amd64 wheel 直链；源不可用（404/解析失败）返回 None。
-    fn fetch_wheel_url(
+    // 观测窗：全部源定盘或窗口到期
+    let deadline = started + Duration::from_secs(RACE_WINDOW_SEC);
+    while Instant::now() < deadline {
+        if stop.is_some_and(|s| s.is_cancelled()) || abort.load(Ordering::SeqCst) {
+            abort.store(true, Ordering::SeqCst);
+            return Vec::new();
+        }
+        let settled = {
+            let s = state.lock().unwrap_or_else(|e| e.into_inner());
+            s.values()
+                .all(|st| st.done_at.is_some() || st.err.is_some())
+        };
+        if settled {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    abort.store(true, Ordering::SeqCst); // 未测完的弃管，让出带宽
+    let end = started.elapsed();
+    let snap: HashMap<String, RaceState> = state.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let ranked = rank_race(cands, &snap, end);
+    let mut parts: Vec<String> = ranked
+        .iter()
+        .map(|c| {
+            format!(
+                "{} {:.1}MB/s",
+                c.src.name,
+                race_speed(&snap[c.src.name], end) / (1 << 20) as f64
+            )
+        })
+        .collect();
+    parts.extend(cands.iter().filter_map(|c| {
+        snap[c.src.name]
+            .err
+            .as_ref()
+            .map(|e| format!("{} 失败({e})", c.src.name))
+    }));
+    dbg_log(dbg_fn, &format!("测速: {}", parts.join(", ")));
+    ranked
+}
+
+fn log_via(log_fn: Option<&dyn Fn(&str)>, msg: &str) {
+    if let Some(f) = log_fn {
+        f(msg);
+    }
+}
+
+/// 诊断日志（Python `_debug_log` 对位：stderr 常写，GUI debug 级推送由调用方注入）。
+fn dbg_log(dbg_fn: Option<&dyn Fn(&str)>, msg: &str) {
+    debug!("{msg}");
+    if let Some(f) = dbg_fn {
+        f(msg);
+    }
+}
+
+/// wheel(zip) 中提取 uv 可执行文件。
+fn unpack_uv_exe(whl: &Path) -> Option<Vec<u8>> {
+    let f = std::fs::File::open(to_long(whl)).ok()?;
+    let mut archive = zip::ZipArchive::new(f).ok()?;
+    let name = archive
+        .file_names()
+        .find(|n| {
+            n.rsplit('/')
+                .next()
+                .is_some_and(|b| b.eq_ignore_ascii_case("uv.exe"))
+        })?
+        .to_string();
+    let mut entry = archive.by_name(&name).ok()?;
+    let mut buf = Vec::new();
+    entry.read_to_end(&mut buf).ok()?;
+    if buf.is_empty() {
+        return None;
+    }
+    Some(buf)
+}
+
+/// wheel 整文件下载到临时文件并校验 sha256；每 5s 报进度。
+fn download_wheel_to(
+    client: &reqwest::blocking::Client,
+    cand: &Candidate,
+    tmp: &Path,
+    stop: Option<&dyn CancelFlag>,
+    log_fn: Option<&dyn Fn(&str)>,
+) -> Result<(), String> {
+    use std::io::Write;
+    debug!("UV wheel URL: {}", cand.url);
+    let resp = client
+        .get(&cand.url)
+        .timeout(Duration::from_secs(HTTP_TIMEOUT_SEC))
+        .send()
+        .map_err(|e| e.to_string())?;
+    if !resp.status().is_success() {
+        return Err(format!("HTTP {}", resp.status().as_u16()));
+    }
+    let total = resp.content_length().unwrap_or(0);
+    let mut file = std::fs::File::create(to_long(tmp)).map_err(|e| e.to_string())?;
+    let mut reader = resp;
+    let mut buf = [0u8; 64 * 1024];
+    let mut digest = Sha256::new();
+    let mut n: u64 = 0;
+    let mut last_log = Instant::now();
+    loop {
+        if stop.is_some_and(|s| s.is_cancelled()) {
+            return Err("已取消".to_string());
+        }
+        let got = reader.read(&mut buf).map_err(|e| e.to_string())?;
+        if got == 0 {
+            break;
+        }
+        digest.update(&buf[..got]);
+        file.write_all(&buf[..got]).map_err(|e| e.to_string())?;
+        n += got as u64;
+        if last_log.elapsed() >= Duration::from_secs(5) {
+            last_log = Instant::now();
+            log_via(
+                log_fn,
+                &format!(
+                    "  下载中 {}/{} MB（{}）",
+                    n >> 20,
+                    total >> 20,
+                    cand.src.name
+                ),
+            );
+        }
+    }
+    drop(file);
+    if format!("{:x}", digest.finalize()) != cand.sha256 {
+        return Err(format!("sha256 不匹配（实收 {n} 字节）"));
+    }
+    Ok(())
+}
+
+impl UvEnv {
+    /// 测速选最快 wheel 源；uv 未装时用胜者源下载安装。返回 (uv 路径, 胜出索引 URL)。
+    pub fn ensure_uv_and_mirror(
         &self,
-        client: &reqwest::blocking::Client,
-        source: &str,
+        log_fn: Option<&dyn Fn(&str)>,
+        dbg_fn: Option<&dyn Fn(&str)>,
+        stop: Option<&dyn CancelFlag>,
+    ) -> (Option<PathBuf>, Option<String>) {
+        if let Some(uv) = self.find_uv() {
+            let index = self.race_wheel(PYPI_SOURCES, "uv", log_fn, dbg_fn, stop, None);
+            return (Some(uv), index);
+        }
+        log_via(log_fn, "UV 未找到，正在下载…");
+        let tmp = self.runtime_dir.join("_uv_tmp.whl");
+        let result = self.install_uv_from_wheel(&tmp, log_fn, dbg_fn, stop);
+        let _ = std::fs::remove_file(to_long(&tmp));
+        result
+    }
+
+    /// 下载 uv wheel 到 tmp，解包后装入 UV-Tool/uv.exe。
+    fn install_uv_from_wheel(
+        &self,
+        tmp: &Path,
+        log_fn: Option<&dyn Fn(&str)>,
+        dbg_fn: Option<&dyn Fn(&str)>,
+        stop: Option<&dyn CancelFlag>,
+    ) -> (Option<PathBuf>, Option<String>) {
+        let dest = self.runtime_dir.join("uv.exe");
+        let fail = |e: std::io::Error| {
+            log_via(log_fn, &format!("UV 安装失败: {e}"));
+            (None, None)
+        };
+        if let Err(e) = std::fs::create_dir_all(to_long(&self.runtime_dir)) {
+            return fail(e);
+        }
+        let Some(index) = self.race_wheel(PYPI_SOURCES, "uv", log_fn, dbg_fn, stop, Some(tmp))
+        else {
+            return (None, None);
+        };
+        let Some(exe) = unpack_uv_exe(tmp) else {
+            log_via(log_fn, "UV 安装后未找到可执行文件");
+            return (None, None);
+        };
+        if let Err(e) = std::fs::write(to_long(&dest), exe) {
+            return fail(e);
+        }
+        log_via(log_fn, "UV 安装完成");
+        (Some(dest), Some(index))
+    }
+
+    /// 测速选最快 NVIDIA 源（CUDA 库安装用）。
+    pub fn pick_nvidia_mirror(
+        &self,
+        log_fn: Option<&dyn Fn(&str)>,
+        dbg_fn: Option<&dyn Fn(&str)>,
         stop: Option<&dyn CancelFlag>,
     ) -> Option<String> {
-        let resp = client.get(source).send().ok()?;
-        if !resp.status().is_success() {
-            return None;
-        }
-        let text = resp.text().ok()?;
-        if let Some(s) = stop
-            && s.is_cancelled()
-        {
-            return None;
-        }
-        if source.ends_with("/json") {
-            self.uv_from_wheel_json(&text)
-        } else {
-            self.uv_from_simple_index(&text, source)
-        }
+        self.race_wheel(NVIDIA_SOURCES, NVIDIA_PROBE_PKG, log_fn, dbg_fn, stop, None)
     }
 
-    /// 确保 UV 可用；不存在则从 PyPI 镜像拉 wheel 解包到 UV-Tool/（去 pip 化）。
-    pub fn ensure_uv(
+    /// 各源并发测速选最快；finish_to 给定时按排名顺序下载完整 wheel（失败换下一候选）。
+    /// 返回胜出索引 URL。
+    fn race_wheel(
         &self,
-        pypi_url: &str,
+        sources: &[WheelSource],
+        package: &str,
         log_fn: Option<&dyn Fn(&str)>,
+        dbg_fn: Option<&dyn Fn(&str)>,
         stop: Option<&dyn CancelFlag>,
-    ) -> Option<PathBuf> {
-        let log = |msg: &str| {
-            if let Some(f) = log_fn {
-                f(msg);
-            }
-        };
-        if let Some(uv) = self.find_uv() {
-            return Some(uv);
-        }
-        log("UV 未找到，正在下载…");
-        let _ = std::fs::create_dir_all(to_long(&self.runtime_dir));
-
-        // 1) 依候选链查 win_amd64 wheel（镜像不可用自动换下一个源）
-        // UA 必带：无 UA 会被部分镜像 403（UV 下载失败根因）
-        let client = match reqwest::blocking::Client::builder()
-            .timeout(self.http_timeout)
-            .user_agent(concat!("Hammy/", env!("CARGO_PKG_VERSION")))
+        finish_to: Option<&Path>,
+    ) -> Option<String> {
+        let client = reqwest::blocking::Client::builder()
+            .user_agent(HTTP_UA)
+            .connect_timeout(Duration::from_secs(HTTP_TIMEOUT_SEC))
             .build()
-        {
-            Ok(c) => c,
-            Err(e) => {
-                log(&format!("UV 下载失败: {e}"));
+            .ok()?;
+        // 索引页等待节奏由 fetch_wheel_urls 控制（慢网不判死）
+        let index_client = reqwest::blocking::Client::builder()
+            .user_agent(HTTP_UA)
+            .connect_timeout(Duration::from_secs(INDEX_TIMEOUT_SEC))
+            .build()
+            .ok()?;
+        for attempt in 0..2 {
+            if stop.is_some_and(|s| s.is_cancelled()) {
                 return None;
             }
-        };
-        let mut wheel_url: Option<String> = None;
-        for source in Self::uv_wheel_sources(pypi_url) {
-            if let Some(s) = stop
-                && s.is_cancelled()
-            {
-                return None;
-            }
-            match self.fetch_wheel_url(&client, &source, stop) {
-                Some(u) => {
-                    log(&format!("UV 下载源: {}", source));
-                    wheel_url = Some(u);
-                    break;
+            let cands = fetch_wheel_urls(sources, package, &index_client, stop, log_fn);
+            if cands.is_empty() {
+                if !stop.is_some_and(|s| s.is_cancelled()) {
+                    log_via(log_fn, &format!("所有源均未提供 {package} wheel 直链"));
                 }
-                None => continue,
-            }
-        }
-        let Some(wheel_url) = wheel_url else {
-            log("UV 下载失败: 所有源均未提供 win_amd64 wheel");
-            return None;
-        };
-
-        // 2) 下载 wheel（zip）到临时文件（完整性 + zip 魔数校验，失败整体重试）
-        let tmp_zip = self.runtime_dir.join("_uv_tmp.whl");
-        let mut last_err = String::new();
-        let mut done = false;
-        for attempt in 0..3 {
-            if let Some(s) = stop
-                && s.is_cancelled()
-            {
                 return None;
             }
-            if attempt > 0 {
-                log(&format!(
-                    "UV 下载未完成（{last_err}），正在重试 {}/2…",
-                    attempt
-                ));
-                std::thread::sleep(Duration::from_secs(1));
-            }
-            match self.download_wheel_to(&client, &wheel_url, &tmp_zip, stop) {
-                Ok(()) => {
-                    done = true;
-                    break;
-                }
-                Err(e) if e == "已取消" => return None,
-                Err(e) => last_err = e,
-            }
-        }
-        if !done {
-            let _ = std::fs::remove_file(to_long(&tmp_zip));
-            log(&format!("UV 下载失败: {last_err}"));
-            return None;
-        }
-
-        // 3) 解包 uv.exe（zip 内按候选路径匹配）
-        let Ok(f) = std::fs::File::open(to_long(&tmp_zip)) else {
-            let _ = std::fs::remove_file(to_long(&tmp_zip));
-            log("UV 安装后未找到可执行文件");
-            return None;
-        };
-        let mut archive = match zip::ZipArchive::new(f) {
-            Ok(a) => a,
-            Err(e) => {
-                let _ = std::fs::remove_file(to_long(&tmp_zip));
-                log(&format!("UV wheel 解包失败: {e}"));
+            let ranked = race_probe(&cands, stop, dbg_fn, &client);
+            if stop.is_some_and(|s| s.is_cancelled()) {
                 return None;
             }
-        };
-        let mut exe_bytes: Option<Vec<u8>> = None;
-        let extract = |archive: &mut zip::ZipArchive<std::fs::File>,
-                       name: &str,
-                       exe_bytes: &mut Option<Vec<u8>>| {
-            if let Ok(mut entry) = archive.by_name(name) {
-                let mut buf = Vec::new();
-                if entry.read_to_end(&mut buf).is_ok() && !buf.is_empty() {
-                    *exe_bytes = Some(buf);
+            if ranked.is_empty() {
+                if attempt == 0 {
+                    log_via(log_fn, "换源重试…");
                 }
+                continue;
             }
-        };
-        for cand in Self::exe_candidates() {
-            extract(&mut archive, cand, &mut exe_bytes);
-            if exe_bytes.is_some() {
-                break;
-            }
-        }
-        if exe_bytes.is_none() {
-            // 新版 wheel exe 在 `uv-<ver>.data/scripts/`：静态候选覆盖不了，按基名兜底扫描
-            let fallback = archive
-                .file_names()
-                .find(|n| {
-                    n.rsplit('/')
-                        .next()
-                        .is_some_and(|b| b.eq_ignore_ascii_case("uv.exe"))
-                })
-                .map(str::to_string);
-            if let Some(n) = fallback {
-                extract(&mut archive, &n, &mut exe_bytes);
-            }
-        }
-        let _ = std::fs::remove_file(to_long(&tmp_zip));
-        let Some(exe_bytes) = exe_bytes else {
-            log("UV 安装后未找到可执行文件");
-            return None;
-        };
-        let dest = self.runtime_dir.join("uv.exe");
-        if std::fs::write(to_long(&dest), exe_bytes).is_err() {
-            log("UV 安装失败: 写入失败");
-            return None;
-        }
-        self.invalidate_uv_which();
-        Some(dest)
-    }
-
-    /// 下载 wheel 到临时文件：完整性（Content-Length）+ zip 魔数双重校验（独立 300s 超时）。
-    fn download_wheel_to(
-        &self,
-        client: &reqwest::blocking::Client,
-        wheel_url: &str,
-        tmp_zip: &Path,
-        stop: Option<&dyn CancelFlag>,
-    ) -> Result<(), String> {
-        debug!("UV wheel URL: {wheel_url}");
-        let resp = client
-            .get(wheel_url)
-            .timeout(Duration::from_secs(300))
-            .send()
-            .map_err(|e| e.to_string())?;
-        let total = resp.content_length().unwrap_or(0);
-        let mut file = std::fs::File::create(to_long(tmp_zip)).map_err(|e| e.to_string())?;
-        let mut reader = resp;
-        let mut buf = [0u8; 64 * 1024];
-        let mut downloaded: u64 = 0;
-        let mut magic: Option<[u8; 4]> = None;
-        loop {
-            if let Some(s) = stop
-                && s.is_cancelled()
-            {
-                let _ = std::fs::remove_file(to_long(tmp_zip));
-                return Err("已取消".to_string());
-            }
-            match reader.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => {
-                    use std::io::Write;
-                    if file.write_all(&buf[..n]).is_err() {
-                        let _ = std::fs::remove_file(to_long(tmp_zip));
-                        return Err("写入失败".to_string());
+            for cand in &ranked {
+                dbg_log(dbg_fn, &format!("选用 {}", cand.src.name));
+                let Some(tmp) = finish_to else {
+                    return Some(cand.src.index_url.to_string());
+                };
+                if let Err(e) = download_wheel_to(&client, cand, tmp, stop, log_fn) {
+                    if stop.is_some_and(|s| s.is_cancelled()) {
+                        return None;
                     }
-                    if magic.is_none() {
-                        let mut m = [0u8; 4];
-                        let take = n.min(4);
-                        m[..take].copy_from_slice(&buf[..take]);
-                        magic = Some(m);
-                    }
-                    downloaded += n as u64;
+                    log_via(log_fn, &format!("下载失败: {e}"));
+                    continue;
                 }
-                Err(e) => {
-                    let _ = std::fs::remove_file(to_long(tmp_zip));
-                    return Err(format!("{e}（已收 {downloaded}/{total} 字节）"));
-                }
+                return Some(cand.src.index_url.to_string());
+            }
+            if attempt == 0 {
+                log_via(log_fn, "换源重试…");
             }
         }
-        drop(file);
-        // 字节数不足 Content-Length → 连接中断（截断 zip 无 EOCD，解包必失败）
-        if total > 0 && downloaded < total {
-            let _ = std::fs::remove_file(to_long(tmp_zip));
-            return Err(format!("下载不完整（{downloaded}/{total} 字节），连接中断"));
-        }
-        // zip 魔数：非 PK 头说明拿到的是错误页/拦截页而非 wheel
-        if magic != Some([0x50, 0x4b, 0x03, 0x04]) {
-            let _ = std::fs::remove_file(to_long(tmp_zip));
-            return Err(format!(
-                "下载内容非 zip（头 {:02x?}，{downloaded} 字节，URL: {wheel_url}）",
-                magic.unwrap_or([0; 4])
-            ));
-        }
-        Ok(())
+        None
     }
-
     /// 清理 UV 包缓存：`uv cache clean` 失败则直接清目录（Python 对位）。
     pub fn clean_uv_cache(&self, log_fn: Option<&dyn Fn(&str)>) -> UvActionResult {
         let log = |msg: &str| {
@@ -1064,46 +1326,6 @@ impl<R: Read> LineReader<R> {
 mod tests {
     use super::*;
 
-    /// ensure_uv 的 JSON API URL：/simple 索引 URL 剥段后拼 /pypi/uv/json
-    #[test]
-    fn uv_wheel_sources_chain() {
-        // 用户所选（nju）→ tuna → aliyun → sjtu → 官方 JSON 兜底
-        assert_eq!(
-            UvEnv::uv_wheel_sources("https://mirrors.nju.edu.cn/pypi/web/simple"),
-            vec![
-                "https://mirrors.nju.edu.cn/pypi/web/simple/uv/",
-                "https://pypi.tuna.tsinghua.edu.cn/simple/uv/",
-                "https://mirrors.aliyun.com/pypi/simple/uv/",
-                "https://mirror.sjtu.edu.cn/pypi/web/simple/uv/",
-                "https://pypi.org/pypi/uv/json",
-            ]
-        );
-        // 所选即回退成员时去重，不重复出现
-        let sjtu = UvEnv::uv_wheel_sources("https://mirror.sjtu.edu.cn/pypi/web/simple");
-        let count = sjtu
-            .iter()
-            .filter(|u| u.contains("mirror.sjtu.edu.cn"))
-            .count();
-        assert_eq!(count, 1);
-        assert_eq!(sjtu.last().unwrap(), "https://pypi.org/pypi/uv/json");
-    }
-
-    #[test]
-    fn pypi_meta_url_strips_simple() {
-        assert_eq!(
-            UvEnv::pypi_meta_url("https://pypi.org/simple"),
-            "https://pypi.org/pypi/uv/json"
-        );
-        assert_eq!(
-            UvEnv::pypi_meta_url("https://pypi.org/simple/"),
-            "https://pypi.org/pypi/uv/json"
-        );
-        assert_eq!(
-            UvEnv::pypi_meta_url("https://mirror.sjtu.edu.cn/pypi/web/simple"),
-            "https://mirror.sjtu.edu.cn/pypi/web/pypi/uv/json"
-        );
-    }
-
     /// find_uv：runtime 目录优先，随后 PATH；invalidate 后重新扫描。
     #[test]
     fn find_uv_prefers_runtime_dir() {
@@ -1134,31 +1356,104 @@ mod tests {
         assert!(!s.in_runtime);
     }
 
-    /// wheel JSON 解析：取 win_amd64 wheel 的 URL。
+    /// wheel 版本段解析：uv 名 / 多段 post 版 / 畸形名。
     #[test]
-    fn wheel_json_parsing() {
-        let d = tempfile::tempdir().unwrap();
-        let env = UvEnv::new(d.path());
-        let body = serde_json::json!({
-            "urls": [
-                {"filename": "uv-0.9.0-py3-none-macosx.whl", "url": "https://x/uv-macos.whl"},
-                {"filename": "uv-0.9.0-py3-none-win_amd64.whl", "url": "https://x/uv-win.whl"},
-                {"filename": "uv-0.9.0.tar.gz", "url": "https://x/uv.tar.gz"},
-            ]
-        })
-        .to_string();
+    fn wheel_version_cases() {
         assert_eq!(
-            env.uv_from_wheel_json(&body).as_deref(),
-            Some("https://x/uv-win.whl")
+            wheel_version("uv-0.5.11-py3-none-win_amd64.whl"),
+            vec![0, 5, 11]
         );
-        assert_eq!(env.uv_from_wheel_json("{}"), None);
+        assert_eq!(
+            wheel_version("tensorrt_cu13_libs-10.13.3.9.post1-py2.py3-none-win_amd64.whl"),
+            vec![10, 13, 3, 9, 0]
+        );
+        // post 版本排在同号 release 之后
+        assert!(
+            wheel_version("x-10.13.3.9.post1-py2.py3-none-win_amd64.whl")
+                > wheel_version("x-10.13.3.9-py2.py3-none-win_amd64.whl")
+        );
+        assert_eq!(wheel_version("no-version.whl"), vec![0]);
     }
 
-    /// simple 索引解析回归锁。
+    /// 预发布版本过滤（rc/alpha/beta/dev 不参与最新版选择）。
     #[test]
-    fn uv_simple_index_parsing() {
-        let d = tempfile::tempdir().unwrap();
-        let env = UvEnv::new(d.path());
+    fn is_pre_release_cases() {
+        assert!(is_pre_release("uv-0.14.0rc1-py3-none-win_amd64.whl"));
+        assert!(is_pre_release("uv-1.0a1-py3-none-win_amd64.whl"));
+        assert!(is_pre_release("uv-1.0b2-py3-none-win_amd64.whl"));
+        assert!(is_pre_release("uv-1.0.dev5-py3-none-win_amd64.whl"));
+        assert!(!is_pre_release("uv-0.9.5-py3-none-win_amd64.whl"));
+        assert!(!is_pre_release(
+            "tensorrt_cu13_libs-10.13.3.9-py2.py3-none-win_amd64.whl"
+        ));
+        assert!(!is_pre_release("bad-name.whl"));
+    }
+
+    /// rank_race：快者在前、平局保持候选序、失败/无数据剔除、未测完按窗口结束计时。
+    #[test]
+    fn rank_race_cases() {
+        const END: Duration = Duration::from_secs(3);
+        let mk = |name: &'static str| WheelSource {
+            name,
+            page_base: "",
+            index_url: "",
+        };
+        let cand = |name: &'static str| Candidate {
+            src: mk(name),
+            url: String::new(),
+            sha256: String::new(),
+        };
+        let st = |n: u64, err: Option<&str>, done_at: Option<Duration>| RaceState {
+            n,
+            err: err.map(str::to_string),
+            done_at,
+        };
+        let names =
+            |ranked: &[Candidate]| -> Vec<&str> { ranked.iter().map(|c| c.src.name).collect() };
+        let rank = |cands: &[Candidate], snap: &HashMap<String, RaceState>| {
+            names(&rank_race(cands, snap, END))
+        };
+        let mb = |n: u64| n << 20;
+
+        let cands = [cand("slow"), cand("fast"), cand("bad"), cand("stalled")];
+        let snap = HashMap::from([
+            (
+                "slow".to_string(),
+                st(mb(1), None, Some(Duration::from_secs_f64(2.9))),
+            ),
+            (
+                "fast".to_string(),
+                st(mb(1), None, Some(Duration::from_secs(1))),
+            ),
+            ("bad".to_string(), st(0, Some("HTTP 403"), None)),
+            // 未测完：512 KB 按窗口结束 3 秒计
+            ("stalled".to_string(), st(mb(1) / 2, None, None)),
+        ]);
+        assert_eq!(rank(&cands, &snap), ["fast", "slow", "stalled"]);
+
+        // 平局保持候选序
+        let cands2 = [cand("aliyun"), cand("nju")];
+        let snap2 = HashMap::from([
+            (
+                "nju".to_string(),
+                st(mb(1), None, Some(Duration::from_secs(1))),
+            ),
+            (
+                "aliyun".to_string(),
+                st(mb(1), None, Some(Duration::from_secs(1))),
+            ),
+        ]);
+        assert_eq!(rank(&cands2, &snap2), ["aliyun", "nju"]);
+
+        // 全部无效
+        let cands3 = [cand("bad")];
+        let snap3 = HashMap::from([("bad".to_string(), st(0, Some("err"), None))]);
+        assert!(rank(&cands3, &snap3).is_empty());
+    }
+
+    /// 索引页：取最新 win_amd64 wheel 的 (直链, sha256)。
+    #[test]
+    fn pick_win_wheel_from_page_cases() {
         let page = "https://mirror.sjtu.edu.cn/pypi/web/simple/uv/";
         let html = concat!(
             r#"<a href="../../packages/uv-0.5.9-py3-none-win_amd64.whl#sha256=abc">uv-0.5.9-py3-none-win_amd64.whl</a><br/>"#,
@@ -1167,35 +1462,77 @@ mod tests {
             r#"<a href="../../packages/uv-0.5.10.tar.gz">uv-0.5.10.tar.gz</a>"#,
         );
         assert_eq!(
-            env.uv_from_simple_index(html, page).as_deref(),
-            Some("https://mirror.sjtu.edu.cn/pypi/web/packages/uv-0.5.11-py3-none-win_amd64.whl")
+            pick_win_wheel_from_page(html, page),
+            Some((
+                "https://mirror.sjtu.edu.cn/pypi/web/packages/uv-0.5.11-py3-none-win_amd64.whl"
+                    .to_string(),
+                "def".to_string()
+            ))
         );
-        let html2 = r#"<a href="x">uv-0.5.11-py3-none-manylinux.whl</a>"#;
-        assert_eq!(env.uv_from_simple_index(html2, page), None);
-        // 版本比较为数值序
+
+        // 预发布版跳过
+        let html = concat!(
+            r#"<a href="h#sha256=1">uv-0.14.0rc1-py3-none-win_amd64.whl</a>"#,
+            r#"<a href="g#sha256=2">uv-0.13.13-py3-none-win_amd64.whl</a>"#,
+        );
         assert_eq!(
-            UvEnv::wheel_version("uv-0.5.9-py3-none-win_amd64.whl"),
-            (0, 5, 9)
+            pick_win_wheel_from_page(html, page),
+            Some((
+                "https://mirror.sjtu.edu.cn/pypi/web/simple/uv/g".to_string(),
+                "2".to_string()
+            ))
+        );
+
+        // yanked 跳过
+        let html = concat!(
+            r#"<a href="y#sha256=1" data-yanked="">uv-0.14.0-py3-none-win_amd64.whl</a>"#,
+            r#"<a href="g#sha256=2">uv-0.13.13-py3-none-win_amd64.whl</a>"#,
+        );
+        assert_eq!(pick_win_wheel_from_page(html, page).unwrap().1, "2");
+
+        // 无 sha256 片段：哈希为空；无 win wheel / 空页：None
+        assert_eq!(
+            pick_win_wheel_from_page(r#"<a href="w">uv-0.13.13-py3-none-win_amd64.whl</a>"#, page),
+            Some((
+                "https://mirror.sjtu.edu.cn/pypi/web/simple/uv/w".to_string(),
+                String::new()
+            ))
         );
         assert_eq!(
-            UvEnv::wheel_version("uv-0.5.11-py3-none-win_amd64.whl"),
-            (0, 5, 11)
+            pick_win_wheel_from_page(r#"<a href="x">uv-0.5.11-py3-none-manylinux.whl</a>"#, page),
+            None
         );
+        assert_eq!(pick_win_wheel_from_page("", page), None);
     }
 
-    /// 【诊断·手动】真实网络链路跑 ensure_uv 全流程（`cargo test -p hammy-infra uv_ensure_real_network -- --ignored --nocapture`）。
+    /// 【诊断·手动】真实网络链路跑 ensure_uv_and_mirror 全流程（`cargo test -p hammy-infra uv_ensure_real_network -- --ignored --nocapture`）。
     #[test]
     #[ignore]
     fn uv_ensure_real_network() {
         let d = tempfile::tempdir().unwrap();
         let env = UvEnv::new(d.path());
-        let r = env.ensure_uv(
-            "https://mirror.sjtu.edu.cn/pypi/web/simple",
+        let (uv, index) = env.ensure_uv_and_mirror(
             Some(&|m: &str| println!("LOG: {m}")),
+            Some(&|m: &str| println!("DBG: {m}")),
             None,
         );
-        println!("ensure_uv -> {:?}", r);
-        assert!(r.is_some(), "真实网络下 UV 安装应成功");
+        println!("ensure_uv_and_mirror -> uv={uv:?} index={index:?}");
+        assert!(uv.is_some(), "真实网络下 UV 安装应成功");
+    }
+
+    /// 【诊断·手动】真实网络 nvidia 双源测速（`cargo test -p hammy-infra nvidia_race_real_network -- --ignored --nocapture`）。
+    #[test]
+    #[ignore]
+    fn nvidia_race_real_network() {
+        let d = tempfile::tempdir().unwrap();
+        let env = UvEnv::new(d.path());
+        let r = env.pick_nvidia_mirror(
+            Some(&|m: &str| println!("LOG: {m}")),
+            Some(&|m: &str| println!("DBG: {m}")),
+            None,
+        );
+        println!("pick_nvidia_mirror -> {r:?}");
+        assert!(r.is_some(), "真实网络下 NVIDIA 源测速应成功");
     }
 
     /// run_subprocess：真实命令跑通（Windows cmd echo）。

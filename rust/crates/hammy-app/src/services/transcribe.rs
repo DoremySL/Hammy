@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use serde_json::{json, Map, Value};
 
 use hammy_engine::similarity::{AtomicCancel, CancelFlag};
-use hammy_engine::utils::{fmt_size, force_rmtree, to_long_path};
+use hammy_engine::utils::{force_rmtree, to_long_path};
 use hammy_infra::downloader::{
     DownloadError, DownloadManager, Downloader, LogFn, ProgressEvent, ProgressFn,
 };
@@ -18,10 +18,8 @@ use hammy_infra::uv_env::{
 
 use crate::services::config_store::{load_transcribe_config, update_transcribe_config};
 use crate::services::env::{app_root, ffmpeg_exe};
-use crate::services::installer::{ensure_module_venv, pypi_mirror_url, EventPush, InstallSteps};
-use crate::services::py_compat::{
-    as_dyn_log, display_basename, install_cancelled, tail_chars, truthy, value_to_str,
-};
+use crate::services::installer::{ensure_module_venv, install_progress, EventPush, InstallSteps};
+use crate::services::py_compat::{as_dyn_log, install_cancelled, tail_chars, truthy, value_to_str};
 use crate::services::workspace_store::Mutate;
 
 // ═══ 路径常量 → 函数（Python :24-28 模块常量对位） ══════════════
@@ -399,7 +397,6 @@ pub fn install_dependencies(
     uv: &UvEnv,
     downloader: &Downloader,
     dl_mgr: &DownloadManager,
-    pypi_mirror: &str,
     model: &str,
     log_fn: Option<LogFn>,
     stop: Option<&dyn CancelFlag>,
@@ -410,8 +407,6 @@ pub fn install_dependencies(
             f(msg);
         }
     };
-    // Python: PYPI_MIRRORS.get(pypi_mirror, PYPI_MIRRORS[DEFAULT_PYPI_MIRROR])["url"]
-    let pypi_url = pypi_mirror_url(pypi_mirror);
     if let Err(e) = std::fs::create_dir_all(to_long_path(transcribe_dir())) {
         return json!({"ok": false, "error": format!("创建目录失败: {e}")});
     }
@@ -421,11 +416,12 @@ pub fn install_dependencies(
     }
     let steps = InstallSteps::new(4, events);
     let dyn_log = as_dyn_log(&log_fn);
+    let dbg = crate::services::installer::dbg_logger();
 
     // ── 步骤 1 ──
     steps.push(1, 0.0);
-    log("━━ 步骤 1/4：检测 UV ━━");
-    let uv_path = uv.ensure_uv(pypi_url, dyn_log, stop);
+    log("━━ 步骤 1/4：检测 UV 并测速选源 ━━");
+    let (uv_path, pypi_url) = uv.ensure_uv_and_mirror(dyn_log, dbg.as_deref(), stop);
     if install_cancelled(stop) {
         log("安装已取消");
         return json!({"ok": false, "cancelled": true, "error": "安装已取消"});
@@ -433,6 +429,10 @@ pub fn install_dependencies(
     let Some(uv_path) = uv_path else {
         return json!({"ok": false, "error": "UV 安装失败"});
     };
+    if pypi_url.is_none() {
+        return json!({"ok": false, "error": "所有下载源均不可用，请检查网络"});
+    }
+    let pypi_url = pypi_url.unwrap_or_default();
     let uv_str = uv_path.to_string_lossy().to_string();
 
     // ── 步骤 2 ──
@@ -469,7 +469,14 @@ pub fn install_dependencies(
             "--index-url".to_string(),
             pypi_url.to_string(),
         ];
-        run_subprocess_streaming(&cmd, INSTALL_TIMEOUT_SEC, dyn_log, stop, &uv.cache_dir, None)
+        run_subprocess_streaming(
+            &cmd,
+            INSTALL_TIMEOUT_SEC,
+            dyn_log,
+            stop,
+            &uv.cache_dir,
+            None,
+        )
     };
     if install_cancelled(stop) {
         log("安装已取消");
@@ -501,9 +508,12 @@ pub fn install_dependencies(
         let meta = model_meta(model).expect("上方已校验");
         log(&format!("━━ 步骤 4/4：下载模型（{}）━━", meta.title));
         log(&format!("  ── {}（{}）──", meta.title, meta.size_label));
-        let last_pct10 = Arc::new(Mutex::new(-1_i64));
-        let progress_cb =
-            build_install_progress(steps.clone(), log_fn.clone(), Arc::clone(&last_pct10));
+        let progress_cb = install_progress(
+            steps.clone(),
+            log_fn.clone(),
+            4,
+            Arc::new(Mutex::new(-1_i64)),
+        );
         // Python: cleanup_on_cancel 固定 True
         let dl = download_model(
             downloader,
@@ -550,57 +560,6 @@ pub fn install_dependencies(
     }
     log("━━ 全部完成 ━━");
     json!({"ok": true, "error": null})
-}
-
-/// Python 对位 `_install_progress`（progress 每 5% 去抖记日志；file_done/skip = idx/count）。
-#[allow(clippy::too_many_arguments)]
-fn build_install_progress(
-    steps: InstallSteps,
-    log_fn: Option<LogFn>,
-    last_pct10: Arc<Mutex<i64>>,
-) -> ProgressFn {
-    Arc::new(move |ev: &ProgressEvent| match ev {
-        ProgressEvent::Progress {
-            file,
-            done,
-            total: Some(total),
-            pct: Some(pct),
-            idx,
-            count,
-            ..
-        } if *total > 0 => {
-            // Python: pct10 = int(ev["pct"] * 100 // 5)
-            let pct10 = ((*pct * 100.0) / 5.0).floor() as i64;
-            {
-                let mut last = last_pct10.lock().unwrap_or_else(|e| e.into_inner());
-                if pct10 > *last {
-                    *last = pct10;
-                    if let Some(f) = &log_fn {
-                        // Python: Path(ev['file']).name
-                        let name = display_basename(file);
-                        f(&format!(
-                            "  {name} {}%（{}/{}）",
-                            (*pct * 100.0) as i64,
-                            fmt_size(*done as f64),
-                            fmt_size(*total as f64),
-                        ));
-                    }
-                }
-            }
-            // Python: frac = ((ev.get("idx", 1) - 1) + ev["pct"]) / max(1, ev.get("count", 1))
-            let idx = idx.unwrap_or(1) as f64;
-            let count = count.unwrap_or(1).max(1) as f64;
-            let frac = (idx - 1.0 + pct) / count;
-            steps.push(4, frac);
-        }
-        ProgressEvent::FileDone { idx, count, .. } | ProgressEvent::FileSkip { idx, count, .. } => {
-            // Python: frac = ev.get("idx", 0) / max(1, ev.get("count", 1))
-            let idx = idx.unwrap_or(0) as f64;
-            let count = count.unwrap_or(1).max(1) as f64;
-            steps.push(4, idx / count);
-        }
-        _ => {}
-    })
 }
 
 // ═══ 删除（Python remove_transcribe :396 对位） ═════════════════
@@ -1391,13 +1350,8 @@ pub fn set_transcribe_enabled(enabled: bool) -> Value {
     json!({"ok": true, "enabled": enabled})
 }
 
-/// 获取安装可选镜像（仅通用 PyPI）；Python 对位 `get_transcribe_mirrors`。
-pub fn get_transcribe_mirrors() -> Value {
-    crate::services::installer::get_mirror_groups(&["pypi"])
-}
-
 /// 安装语音转录依赖（成功后自动清 UV 缓存）；Python `install_transcribe` 对位。
-pub fn install_transcribe(pypi_mirror: &str, model: &str) -> Value {
+pub fn install_transcribe(model: &str) -> Value {
     let Some(_g) = crate::services::gates::try_install_lock() else {
         return json!({"ok": false, "error": "已有模块正在安装，请等待完成后再试"});
     };
@@ -1408,7 +1362,6 @@ pub fn install_transcribe(pypi_mirror: &str, model: &str) -> Value {
         &uv,
         &Downloader::new(),
         crate::services::gates::download_controls(),
-        pypi_mirror,
         model,
         Some(Arc::new(transcribe_log())),
         Some(stop_ref),

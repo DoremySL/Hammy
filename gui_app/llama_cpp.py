@@ -56,6 +56,10 @@ STABLE_BUILD_TAG = "b12359"
 GITHUB_TAG_API = "https://api.github.com/repos/ggml-org/llama.cpp/releases/tags/"
 # 预发布版取列表首个
 GITHUB_API = "https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=5"
+# 自动模式的加速站（GitHub 直连失败两次后按序尝试，不在安装弹窗显示）
+_AUTO_PROXIES = ("https://ghproxy.felicity.land", "https://cfgh.ikgy.top",
+                 "https://ghgo.de5.net", "https://gh.monlor.com", "https://ghproxy.monkeyray.net")
+_AUTO_DIRECT_TRIES = 2
 
 # ── 默认启动参数 ──
 _CPU = 6
@@ -785,7 +789,9 @@ def _extract_model_info(meta: Dict[str, Any]) -> Dict[str, Any]:
 def install(build_sel: str, log_fn=None, proxy: str = "",
             stop_event: Optional[threading.Event] = None,
             channel: str = "stable") -> Dict[str, Any]:
-    """安装 llama.cpp：支持 manual / cuda-<ver> / vulkan / cpu。channel ∈ stable/pre。"""
+    """安装 llama.cpp：支持 manual / cuda-<ver> / vulkan / cpu。channel ∈ stable/pre。
+
+    proxy 为空 = 自动（GitHub 直连失败两次后依次换内置加速源），否则固定使用该加速站。"""
     log_fn = log_fn or _stderr_log
     proxy = _norm_proxy(proxy)
 
@@ -854,12 +860,12 @@ def install(build_sel: str, log_fn=None, proxy: str = "",
         if proxy:
             log_fn(f"下载将使用加速代理：{proxy}")
 
-        items = [{"url": _proxy_url(proxy, build["precompiled_url"]),
+        items = [{"url": build["precompiled_url"],
                   "filename": pre_zip.name,
                   "size": int(build.get("precompiled_size") or 0),
                   "label": "预编译"}]
         if build.get("cudart_url"):
-            items.append({"url": _proxy_url(proxy, build["cudart_url"]),
+            items.append({"url": build["cudart_url"],
                           "filename": cu_zip.name,
                           "size": int(build.get("cudart_size") or 0),
                           "label": "cudart"})
@@ -878,11 +884,37 @@ def install(build_sel: str, log_fn=None, proxy: str = "",
 
         steps.push(2)
         from . import models_downloader
-        r = models_downloader.download_urls_parallel(items, str(LLAMA_DIR), log_fn=log_fn,
-                                                     progress_cb=_dl_progress,
-                                                     cancel_event=stop_event)
-        if r.get("cancelled"):
-            raise InstallCancelled()
+        r: Dict[str, Any] = {}
+        pending = items
+
+        def _try_source(src: str, passes: int) -> bool:
+            """用 src 下载 pending（最多 passes 轮，每轮只补失败的包）；全部成功返回 True。"""
+            nonlocal r, pending
+            for n in range(passes):
+                r = models_downloader.download_urls_parallel(
+                    [{**e, "url": _proxy_url(src, e["url"])} for e in pending],
+                    str(LLAMA_DIR), log_fn=log_fn, progress_cb=_dl_progress,
+                    cancel_event=stop_event, fail_fast=not proxy)
+                if r.get("cancelled"):
+                    raise InstallCancelled()
+                if r.get("ok"):
+                    return True
+                failed = {f["file"] for f in r.get("failed") or []}
+                pending = [e for e in pending if e["label"] in failed]
+                if not pending:     # 磁盘空间不足等与源无关的错误：没有可补下的包
+                    return False
+                if n + 1 < passes:
+                    log_fn("GitHub 直连失败，重试一次…")
+            return False
+
+        # (加速站, 轮数)，空串 = GitHub 直连
+        plan = [(proxy, 1)] if proxy else [("", _AUTO_DIRECT_TRIES), *((p, 1) for p in _AUTO_PROXIES)]
+        for i, (src, passes) in enumerate(plan):
+            if _try_source(src, passes) or not pending:
+                break
+            if i + 1 < len(plan):
+                log_fn(f"{'GitHub 直连' if not src else f'加速源 {src}'}下载失败，"
+                       f"改用加速源 {plan[i + 1][0]}…")
         if not r.get("ok"):
             errs = "；".join(dict.fromkeys(str(f["error"]) for f in r.get("failed") or []))
             _log_network_fallback(log_fn)
@@ -890,7 +922,9 @@ def install(build_sel: str, log_fn=None, proxy: str = "",
                 # 代理只作用于下载：超时/失败时大概率是代理站本身失效
                 log_fn(f"提示：当前加速代理站 {proxy} 可能已失效或暂时不稳定。")
                 log_fn("可用浏览器/搜索引擎搜索「GitHub 加速代理」查找最新可用地址，")
-                log_fn("回到安装弹窗的「加速代理地址」中换一个再试；也可改用「GitHub 直连」或「手动安装」。")
+                log_fn("回到安装弹窗的「加速代理地址」中换一个再试；也可改用「优先 GitHub 直连」或「手动安装」。")
+            else:
+                log_fn("GitHub 直连与内置加速源均下载失败：请稍后再试，或在安装弹窗手动填写加速代理地址。")
             return {"ok": False, "error": f"下载失败: {errs or r.get('error') or '未知错误'}"}
 
         _check_cancel()

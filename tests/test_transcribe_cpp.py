@@ -170,7 +170,8 @@ class TestInstallSyncsModel(unittest.TestCase):
             with mock.patch.object(tc, "TRANSCRIBE_DIR", base), \
                  mock.patch.object(tc, "VENV_DIR", base / "venv"), \
                  mock.patch.object(tc, "MODEL_DIR", base / "models"), \
-                 mock.patch.object(tc, "_ensure_uv", return_value="uv"), \
+                 mock.patch.object(tc, "_ensure_uv_and_mirror",
+                                   return_value=("uv", "https://mirrors.nju.edu.cn/pypi/web/simple")), \
                  mock.patch.object(tc, "_run_subprocess_streaming",
                                    return_value=(0, ["ok"])), \
                  mock.patch.object(tc, "venv_python_path",
@@ -178,7 +179,7 @@ class TestInstallSyncsModel(unittest.TestCase):
                  mock.patch.object(tc, "_download_model", side_effect=_fake_download), \
                  mock.patch.object(tc, "_download_vad", return_value=True), \
                  mock.patch("gui_app.config_store.update_transcribe_config") as uwc:
-                r = tc.install_dependencies(pypi_mirror="nju", model=model)
+                r = tc.install_dependencies(model=model)
         return r, uwc
 
     def test_install_writes_selected_model(self):
@@ -221,7 +222,8 @@ class TestInstallSyncsModel(unittest.TestCase):
             with mock.patch.object(tc, "TRANSCRIBE_DIR", base), \
                  mock.patch.object(tc, "VENV_DIR", base / "venv"), \
                  mock.patch.object(tc, "MODEL_DIR", base / "models"), \
-                 mock.patch.object(tc, "_ensure_uv", return_value="uv"), \
+                 mock.patch.object(tc, "_ensure_uv_and_mirror",
+                                   return_value=("uv", "https://mirrors.nju.edu.cn/pypi/web/simple")), \
                  mock.patch.object(tc, "_run_subprocess_streaming",
                                    return_value=(0, ["ok"])), \
                  mock.patch.object(tc, "venv_python_path",
@@ -229,7 +231,7 @@ class TestInstallSyncsModel(unittest.TestCase):
                  mock.patch.object(tc, "_download_model", side_effect=_record), \
                  mock.patch.object(tc, "_download_vad", return_value=True), \
                  mock.patch("gui_app.config_store.update_transcribe_config"):
-                r = tc.install_dependencies(pypi_mirror="nju", model="whisper-turbo")
+                r = tc.install_dependencies(model="whisper-turbo")
         self.assertTrue(r["ok"])
         self.assertEqual(calls, ["whisper-turbo"])
 
@@ -244,7 +246,8 @@ class TestInstallSyncsModel(unittest.TestCase):
             with mock.patch.object(tc, "TRANSCRIBE_DIR", base), \
                  mock.patch.object(tc, "VENV_DIR", base / "venv"), \
                  mock.patch.object(tc, "MODEL_DIR", base / "models"), \
-                 mock.patch.object(tc, "_ensure_uv", return_value="uv"), \
+                 mock.patch.object(tc, "_ensure_uv_and_mirror",
+                                   return_value=("uv", "https://mirrors.nju.edu.cn/pypi/web/simple")), \
                  mock.patch.object(tc, "_run_subprocess_streaming",
                                    return_value=(0, ["ok"])), \
                  mock.patch.object(tc, "venv_python_path",
@@ -252,7 +255,7 @@ class TestInstallSyncsModel(unittest.TestCase):
                  mock.patch.object(tc, "_download_model", side_effect=_fail), \
                  mock.patch.object(tc, "_download_vad", return_value=True), \
                  mock.patch("gui_app.config_store.update_transcribe_config") as uwc:
-                r = tc.install_dependencies(pypi_mirror="nju", model="moss")
+                r = tc.install_dependencies(model="moss")
         self.assertFalse(r["ok"])
         uwc.assert_not_called()
 
@@ -268,7 +271,8 @@ class TestInstallSyncsModel(unittest.TestCase):
             with mock.patch.object(tc, "TRANSCRIBE_DIR", base), \
                  mock.patch.object(tc, "VENV_DIR", base / "venv"), \
                  mock.patch.object(tc, "MODEL_DIR", base / "models"), \
-                 mock.patch.object(tc, "_ensure_uv", return_value="uv"), \
+                 mock.patch.object(tc, "_ensure_uv_and_mirror",
+                                   return_value=("uv", "https://mirrors.nju.edu.cn/pypi/web/simple")), \
                  mock.patch.object(tc, "_run_subprocess_streaming",
                                    return_value=(0, ["ok"])), \
                  mock.patch.object(tc, "venv_python_path",
@@ -276,7 +280,7 @@ class TestInstallSyncsModel(unittest.TestCase):
                  mock.patch.object(tc, "_download_vad", return_value=True), \
                  mock.patch.object(tc, "_download_model") as dl, \
                  mock.patch("gui_app.config_store.update_transcribe_config"):
-                r = tc.install_dependencies(pypi_mirror="nju", model="whisper-turbo")
+                r = tc.install_dependencies(model="whisper-turbo")
         self.assertTrue(r["ok"])
         dl.assert_not_called()
 

@@ -18,21 +18,17 @@ use hammy_engine::config::Config;
 use hammy_engine::dependencies::FFmpegTools;
 use hammy_engine::similarity::CancelFlag;
 use hammy_engine::subprocess::{register_subprocess, unregister_subprocess, RealSubprocessRunner};
-use hammy_engine::utils::{fmt_size, force_rmtree, safe_float, safe_int, to_long_path};
+use hammy_engine::utils::{force_rmtree, safe_float, safe_int, to_long_path};
 use hammy_engine::video::{probe_and_extract_point_keyframes, VideoCtx};
-use hammy_infra::downloader::{
-    DownloadError, DownloadManager, Downloader, LogFn, ProgressEvent, ProgressFn,
-};
+use hammy_infra::downloader::{DownloadError, DownloadManager, Downloader, LogFn};
 use hammy_infra::gpu::{self, detect_gpu, gpu_has_tensor_core, GpuInfo};
 use hammy_infra::uv_env::{run_subprocess_streaming, venv_python_path, UvEnv};
 
 use crate::services::config_store::{load_tagger_config, update_tagger_config};
 use crate::services::env::{app_root, ffmpeg_exe, ffprobe_exe};
-use crate::services::installer::{
-    ensure_module_venv, mirror_host, resolve_trt_site, EventPush, InstallSteps, DEFAULT_TRT_SITE,
-};
+use crate::services::installer::{ensure_module_venv, install_progress, EventPush, InstallSteps};
 use crate::services::py_compat::{
-    as_dyn_log, display_basename, install_cancelled, tail_chars, trunc200, truthy, value_to_str,
+    as_dyn_log, install_cancelled, tail_chars, trunc200, truthy, value_to_str,
 };
 use crate::services::workspace_paths::{tagger_config_file, tagger_tags_file};
 use crate::services::workspace_store::{update_json, write_json, Mutate};
@@ -88,8 +84,10 @@ pub const SHARED_FILES: &[&str] = &[
     "preset_terms.json",
     "hammy_tagger.py",
     "hammy_server.py",
-    "build_trt.py",
 ];
+
+/// Python 对位 `TRT_FILES`（仅 TRT 安装需要）。
+pub const TRT_FILES: &[&str] = &["build_trt.py"];
 
 /// Python 对位 `_CRITICAL_SHARED`（就绪判定的必需共享文件）。
 pub const CRITICAL_SHARED: &[&str] = &[
@@ -98,6 +96,20 @@ pub const CRITICAL_SHARED: &[&str] = &[
     "hammy_tagger.py",
     "hammy_server.py",
 ];
+
+/// Python 对位 `_ONNX_PRECISION`（ONNX 后端固定 fp32，依赖锁定测试版本）。
+pub const ONNX_PRECISION: &str = "fp32";
+
+/// Python 对位 `_WEBGPU_PACKAGES`（锁定测试版本）。
+pub const WEBGPU_PACKAGES: &[&str] = &[
+    "numpy",
+    "pillow",
+    "onnxruntime==1.32.0",
+    "onnxruntime-ep-webgpu==0.6.0",
+];
+
+/// Python 对位 `_CPU_PACKAGES`（锁定测试版本）。
+pub const CPU_PACKAGES: &[&str] = &["numpy", "pillow", "onnxruntime==1.32.0"];
 
 /// Python 对位 `_INSTALL_TIMEOUT_SEC`（依赖安装子进程超时）。
 pub const INSTALL_TIMEOUT_SEC: f64 = 2400.0;
@@ -129,6 +141,13 @@ pub fn engines_dir() -> PathBuf {
 /// Python 对位 `_engine_path`（单引擎路径直检）。
 pub fn engine_path() -> PathBuf {
     engines_dir().join("tagger.trt")
+}
+
+/// Python 对位 `_onnx_path`。
+pub fn onnx_path(precision: &str) -> PathBuf {
+    repo_dir()
+        .join(format!("{precision}-onnx"))
+        .join("tagger.onnx")
 }
 
 /// Python 对位 `_server_script`：随模型仓库分发的流式分析服务。
@@ -170,29 +189,16 @@ pub fn trt_gpu_issue(gpu: &GpuInfo) -> Option<String> {
 
 // ═══ 状态查询（Python :89-149） ════════════════════════════════
 
-/// Python 对位 `get_mirrors_info`：tagger 安装弹窗数据（键序 sites → default_site → gpu → gpu_issue）。
+/// Python 对位 `get_mirrors_info`：tagger 安装弹窗数据（键序 gpu → gpu_issue → recommended_backend）。
 pub fn get_mirrors_info() -> Value {
     let gpu = detect_gpu();
+    let issue = trt_gpu_issue(&gpu);
+    let recommended = if issue.is_none() { "trt" } else { "webgpu" };
     json!({
-        "sites": mirror_site_entries(),
-        "default_site": DEFAULT_TRT_SITE,
         "gpu": serde_json::to_value(&gpu).unwrap_or(Value::Null),
-        "gpu_issue": trt_gpu_issue(&gpu),
+        "gpu_issue": issue,
+        "recommended_backend": recommended,
     })
-}
-
-/// Python 对位 sites 列表推导（id/name/desc）。
-fn mirror_site_entries() -> Vec<Value> {
-    crate::services::installer::TRT_SITES
-        .iter()
-        .map(|s| {
-            json!({
-                "id": s.id,
-                "name": s.name,
-                "desc": mirror_host(s.pypi),
-            })
-        })
-        .collect()
 }
 
 /// Python 对位 `_resolve_precision`（无 Tensor Core 的卡用 fp32）。
@@ -413,22 +419,36 @@ pub fn import_preset_terms(log_fn: Option<&dyn Fn(&str)>) -> Result<Value, Strin
     Ok(json!({"imported": fresh.len(), "skipped": skipped, "mode": mode}))
 }
 
-/// Python 对位 `get_status`：安装状态（键序 dir_exists → precision → ready）。
+/// Python 对位 `get_status`：安装状态（键序 dir_exists → backend → precision → ready）。
 pub fn get_status() -> Value {
     let vd = venv_dir();
     let venv_ok = vd.is_dir() && venv_python_path(&vd).exists();
+    let cfg = load_tagger_config();
+    let backend = cfg
+        .get("backend")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("trt")
+        .to_string();
     // Python: load_tagger_config().get("precision") or ""
-    let precision = load_tagger_config()
+    let mut precision = cfg
         .get("precision")
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
+    if backend != "trt" {
+        precision = ONNX_PRECISION.to_string();
+    }
     let repo = repo_dir();
-    let ready = venv_ok
-        && CRITICAL_SHARED.iter().all(|n| repo.join(n).is_file())
-        && engine_path().is_file();
+    let model_ok = if backend == "webgpu" || backend == "ort" {
+        onnx_path(ONNX_PRECISION).is_file()
+    } else {
+        engine_path().is_file()
+    };
+    let ready = venv_ok && CRITICAL_SHARED.iter().all(|n| repo.join(n).is_file()) && model_ok;
     json!({
         "dir_exists": tagger_dir().is_dir(),
+        "backend": backend,
         "precision": precision,
         "ready": ready,
     })
@@ -436,13 +456,13 @@ pub fn get_status() -> Value {
 
 // ═══ 依赖安装（Python install_dependencies :152 对位） ══════════
 
-/// Python 对位 `install_dependencies` 五步：显卡预检 → uv venv → 推理依赖+tensorrt → 模型下载 → TRT 引擎构建（取消附 cancelled、占坑附 busy）。
+/// Python 对位 `install_dependencies`：按后端安装（TRT 五步；WebGPU/CPU 三步）。
 #[allow(clippy::too_many_arguments)]
 pub fn install_dependencies(
+    backend: &str,
     uv: &UvEnv,
     downloader: &Downloader,
     dl_mgr: &DownloadManager,
-    site: &str,
     log_fn: Option<LogFn>,
     stop: Option<&dyn CancelFlag>,
     events: Option<EventPush>,
@@ -452,38 +472,48 @@ pub fn install_dependencies(
             f(msg);
         }
     };
-    // Python: plan = installer.resolve_trt_site(site)
-    let plan = resolve_trt_site(site);
-    let pypi_url = plan["pypi_url"].as_str().unwrap_or("");
-    let nvidia_url = plan["nvidia_url"].as_str().unwrap_or("");
-    let site_name = plan["site_name"].as_str().unwrap_or("");
-    let steps = InstallSteps::new(5, events);
+    let is_trt = backend == "trt";
+    let is_webgpu = backend == "webgpu";
+    let total_steps = if is_trt { 5 } else { 3 };
+    let steps = InstallSteps::new(total_steps, events);
     let dyn_log = as_dyn_log(&log_fn);
+    let dbg = crate::services::installer::dbg_logger();
 
     // Python: TAGGER_DIR.mkdir(parents=True)（OSError 向上抛；此处降级为错误返回）
     if let Err(e) = std::fs::create_dir_all(to_long_path(tagger_dir())) {
         return json!({"ok": false, "error": format!("创建目录失败: {e}")});
     }
 
-    // ── 步骤 1：显卡预检 ──
-    steps.push(1, 0.0);
-    log("━━ 步骤 1/5：检测显卡与驱动 ━━");
-    let gpu = detect_gpu();
-    if let Some(issue) = trt_gpu_issue(&gpu) {
-        return json!({"ok": false, "error": issue});
+    // ── 步骤 1：显卡预检（TRT）或直接准备环境（WebGPU/CPU）──
+    let mut step = 1usize;
+    steps.push(step, 0.0);
+    let precision: String;
+    if !is_trt {
+        log(&format!(
+            "━━ 步骤 {step}/{total_steps}：检测 UV 并创建虚拟环境 ━━"
+        ));
+        precision = ONNX_PRECISION.to_string();
+    } else {
+        log(&format!("━━ 步骤 {step}/{total_steps}：检测显卡与驱动 ━━"));
+        let gpu = detect_gpu();
+        if let Some(issue) = trt_gpu_issue(&gpu) {
+            return json!({"ok": false, "error": issue});
+        }
+        precision = resolve_precision(&gpu);
+        log(&format!(
+            "GPU: {}（驱动 {}） → 引擎精度 {}",
+            gpu.gpu_name,
+            gpu.driver_version,
+            precision.to_uppercase()
+        ));
+        step += 1;
+        steps.push(step, 0.0);
+        log(&format!(
+            "━━ 步骤 {step}/{total_steps}：检测 UV 并创建虚拟环境 ━━"
+        ));
     }
-    let precision = resolve_precision(&gpu);
-    log(&format!(
-        "GPU: {}（驱动 {}） → 引擎精度 {}",
-        gpu.gpu_name,
-        gpu.driver_version,
-        precision.to_uppercase()
-    ));
 
-    // ── 步骤 2：创建虚拟环境 ──
-    steps.push(2, 0.0);
-    log("━━ 步骤 2/5：创建虚拟环境 ━━");
-    let uv_path = uv.ensure_uv(pypi_url, dyn_log, stop);
+    let (uv_path, pypi_url) = uv.ensure_uv_and_mirror(dyn_log, dbg.as_deref(), stop);
     if install_cancelled(stop) {
         log("安装已取消");
         return json!({"ok": false, "cancelled": true, "error": "安装已取消"});
@@ -491,6 +521,10 @@ pub fn install_dependencies(
     let Some(uv_path) = uv_path else {
         return json!({"ok": false, "error": "UV 安装失败"});
     };
+    if pypi_url.is_none() {
+        return json!({"ok": false, "error": "所有下载源均不可用，请检查网络"});
+    }
+    let pypi_url = pypi_url.unwrap_or_default();
     let uv_str = uv_path.to_string_lossy().to_string();
     let vd = venv_dir();
     if let Err(e) = ensure_module_venv(
@@ -507,76 +541,148 @@ pub fn install_dependencies(
     log("虚拟环境就绪");
     let venv_py = venv_python_path(&vd).to_string_lossy().to_string();
 
-    // ── 步骤 3：安装推理依赖 ──
-    steps.push(3, 0.0);
-    log(&format!("━━ 步骤 3/5：安装推理依赖（{site_name}）━━"));
-    let cmd = vec![
-        uv_str.clone(),
-        "pip".to_string(),
-        "install".to_string(),
-        "--python".to_string(),
-        venv_py.clone(),
-        "numpy".to_string(),
-        "pillow".to_string(),
-        "cuda-bindings".to_string(),
-        "nvidia-cuda-runtime".to_string(),
-        "nvidia-cuda-nvrtc".to_string(),
-        "--index-url".to_string(),
-        pypi_url.to_string(),
-    ];
-    let (rc, out) =
-        run_subprocess_streaming(&cmd, INSTALL_TIMEOUT_SEC, dyn_log, stop, &uv.cache_dir, None);
-    if install_cancelled(stop) {
-        log("安装已取消");
-        return json!({"ok": false, "cancelled": true, "error": "安装已取消"});
-    }
-    if rc != 0 {
-        return json!({
-            "ok": false,
-            "error": format!("安装推理依赖失败: {}", tail_chars(&out, 500)),
-        });
-    }
-    log("→ tensorrt（NVIDIA 索引 + PyPI 主索引，约 2GB）…");
-    let cmd = vec![
-        uv_str,
-        "pip".to_string(),
-        "install".to_string(),
-        "--python".to_string(),
-        venv_py.clone(),
-        "tensorrt>=11,<12".to_string(),
-        "--extra-index-url".to_string(),
-        nvidia_url.to_string(),
-    ];
-    let (rc, out) = run_subprocess_streaming(
-        &cmd,
-        INSTALL_TIMEOUT_SEC,
-        dyn_log,
-        stop,
-        &uv.cache_dir,
-        Some("tensorrt-cu13-libs（约 1.8GiB）下载中，请耐心等待"),
-    );
-    if install_cancelled(stop) {
-        log("安装已取消");
-        return json!({"ok": false, "cancelled": true, "error": "安装已取消"});
-    }
-    if rc != 0 {
-        return json!({
-            "ok": false,
-            "error": format!("安装 tensorrt 失败: {}", tail_chars(&out, 500)),
-        });
+    // ── 步骤 2：推理依赖 ──
+    step += 1;
+    steps.push(step, 0.0);
+    if is_trt {
+        log(&format!("━━ 步骤 {step}/{total_steps}：安装推理依赖 ━━"));
+        let cmd = vec![
+            uv_str.clone(),
+            "pip".to_string(),
+            "install".to_string(),
+            "--python".to_string(),
+            venv_py.clone(),
+            "numpy".to_string(),
+            "pillow".to_string(),
+            "cuda-bindings".to_string(),
+            "nvidia-cuda-runtime".to_string(),
+            "nvidia-cuda-nvrtc".to_string(),
+            "--index-url".to_string(),
+            pypi_url.to_string(),
+        ];
+        let (rc, out) = run_subprocess_streaming(
+            &cmd,
+            INSTALL_TIMEOUT_SEC,
+            dyn_log,
+            stop,
+            &uv.cache_dir,
+            None,
+        );
+        if install_cancelled(stop) {
+            log("安装已取消");
+            return json!({"ok": false, "cancelled": true, "error": "安装已取消"});
+        }
+        if rc != 0 {
+            return json!({
+                "ok": false,
+                "error": format!("安装推理依赖失败: {}", tail_chars(&out, 500)),
+            });
+        }
+        log("→ 测速选择 NVIDIA 源…");
+        let nvidia_url = match uv.pick_nvidia_mirror(dyn_log, dbg.as_deref(), stop) {
+            Some(u) => u,
+            None => {
+                if install_cancelled(stop) {
+                    log("安装已取消");
+                    return json!({"ok": false, "cancelled": true, "error": "安装已取消"});
+                }
+                return json!({"ok": false, "error": "NVIDIA 源不可用，请检查网络"});
+            }
+        };
+        if install_cancelled(stop) {
+            log("安装已取消");
+            return json!({"ok": false, "cancelled": true, "error": "安装已取消"});
+        }
+        log("→ tensorrt（NVIDIA 索引 + PyPI 主索引，约 2GB）…");
+        let cmd = vec![
+            uv_str,
+            "pip".to_string(),
+            "install".to_string(),
+            "--python".to_string(),
+            venv_py.clone(),
+            "tensorrt>=11,<12".to_string(),
+            "--extra-index-url".to_string(),
+            nvidia_url,
+        ];
+        let (rc, out) = run_subprocess_streaming(
+            &cmd,
+            INSTALL_TIMEOUT_SEC,
+            dyn_log,
+            stop,
+            &uv.cache_dir,
+            Some("tensorrt-cu13-libs（约 1.8GiB）下载中，请耐心等待"),
+        );
+        if install_cancelled(stop) {
+            log("安装已取消");
+            return json!({"ok": false, "cancelled": true, "error": "安装已取消"});
+        }
+        if rc != 0 {
+            return json!({
+                "ok": false,
+                "error": format!("安装 tensorrt 失败: {}", tail_chars(&out, 500)),
+            });
+        }
+    } else {
+        let label = if is_webgpu { "WebGPU" } else { "CPU" };
+        let packages = if is_webgpu {
+            WEBGPU_PACKAGES
+        } else {
+            CPU_PACKAGES
+        };
+        log(&format!(
+            "━━ 步骤 {step}/{total_steps}：安装 {label} 推理依赖 ━━"
+        ));
+        let mut cmd = vec![
+            uv_str,
+            "pip".to_string(),
+            "install".to_string(),
+            "--python".to_string(),
+            venv_py.clone(),
+        ];
+        cmd.extend(packages.iter().map(|s| s.to_string()));
+        cmd.push("--index-url".to_string());
+        cmd.push(pypi_url.to_string());
+        let (rc, out) = run_subprocess_streaming(
+            &cmd,
+            INSTALL_TIMEOUT_SEC,
+            dyn_log,
+            stop,
+            &uv.cache_dir,
+            None,
+        );
+        if install_cancelled(stop) {
+            log("安装已取消");
+            return json!({"ok": false, "cancelled": true, "error": "安装已取消"});
+        }
+        if rc != 0 {
+            return json!({
+                "ok": false,
+                "error": format!("安装 {label} 推理依赖失败: {}", tail_chars(&out, 500)),
+            });
+        }
     }
 
-    // ── 步骤 4：模型下载（ms 源；tag_zh.json 失败不阻断） ──
-    let progress_cb = build_install_progress(steps.clone(), log_fn.clone());
+    // ── 步骤 3：模型下载（ms 源；tag_zh.json 失败不阻断） ──
+    step += 1;
+    let model_step = step;
+    let progress_cb = install_progress(
+        steps.clone(),
+        log_fn.clone(),
+        model_step,
+        Arc::new(Mutex::new(-1_i64)),
+    );
     if !dl_mgr.begin_download() {
         return json!({"ok": false, "busy": true, "error": "已有下载任务进行中，请稍后再试"});
     }
+    steps.push(model_step, 0.0);
     let dl_result = {
-        steps.push(4, 0.0);
         let mut files: Vec<String> = vec![format!("{precision}-onnx/tagger.onnx")];
         files.extend(SHARED_FILES.iter().map(|s| s.to_string()));
+        if is_trt {
+            files.extend(TRT_FILES.iter().map(|s| s.to_string()));
+        }
         log(&format!(
-            "━━ 步骤 4/5：下载 Hammy tagger 模型与脚本（{}，共 {} 个文件）━━",
+            "━━ 步骤 {model_step}/{total_steps}：下载 Hammy tagger 模型与脚本（{}，共 {} 个文件）━━",
             precision.to_uppercase(),
             files.len()
         ));
@@ -621,109 +727,82 @@ pub fn install_dependencies(
         return dl_result;
     }
 
-    // ── 步骤 5：构建 TRT 引擎（build_trt.py 构建成功后自动删除 ONNX） ──
-    steps.push(5, 0.0);
-    log("━━ 步骤 5/5：构建 TensorRT 引擎 ━━");
-    // Python: from .llama_cpp import pause_for_task; pause_for_task(log_fn=log_fn)
-    crate::services::llama_cpp::pause_for_task(log_fn.clone()); // 让出显存
-    let cmd = vec![
-        venv_py,
-        repo_dir()
-            .join("build_trt.py")
-            .to_string_lossy()
-            .to_string(),
-        "--precision".to_string(),
-        precision.clone(),
-    ];
-    let (rc, out) =
-        run_subprocess_streaming(&cmd, BUILD_TIMEOUT_SEC, dyn_log, stop, &uv.cache_dir, None);
-    if install_cancelled(stop) {
-        return json!({"ok": false, "cancelled": true, "error": "安装已取消"});
-    }
-    if rc != 0 {
-        return json!({
-            "ok": false,
-            "error": format!("引擎构建失败: {}", tail_chars(&out, 300)),
-        });
-    }
-    // Python 对位：单引擎直检（`if not _engine_path().is_file()`）
-    if !engine_path().is_file() {
-        return json!({
-            "ok": false,
-            "error": "引擎构建失败: tagger.trt 未生成",
-        });
+    if is_trt {
+        // ── 步骤 4：构建 TRT 引擎（build_trt.py 构建成功后自动删除 ONNX）──
+        step += 1;
+        steps.push(step, 0.0);
+        log(&format!(
+            "━━ 步骤 {step}/{total_steps}：构建 TensorRT 引擎 ━━"
+        ));
+        // Python: from .llama_cpp import pause_for_task; pause_for_task(log_fn=log_fn)
+        crate::services::llama_cpp::pause_for_task(log_fn.clone()); // 让出显存
+        let cmd = vec![
+            venv_py,
+            repo_dir()
+                .join("build_trt.py")
+                .to_string_lossy()
+                .to_string(),
+            "--precision".to_string(),
+            precision.clone(),
+        ];
+        let (rc, out) =
+            run_subprocess_streaming(&cmd, BUILD_TIMEOUT_SEC, dyn_log, stop, &uv.cache_dir, None);
+        if install_cancelled(stop) {
+            return json!({"ok": false, "cancelled": true, "error": "安装已取消"});
+        }
+        if rc != 0 {
+            return json!({
+                "ok": false,
+                "error": format!("引擎构建失败: {}", tail_chars(&out, 300)),
+            });
+        }
+        // Python 对位：单引擎直检（`if not _engine_path().is_file()`）
+        if !engine_path().is_file() {
+            return json!({
+                "ok": false,
+                "error": "引擎构建失败: tagger.trt 未生成",
+            });
+        }
     }
 
-    // Python: update_tagger_config(lambda c: c.update(precision=precision))
-    let _ = update_tagger_config(|c| {
+    // Python: update_tagger_config(lambda c: c.update(backend=backend, precision=precision))
+    if let Err(e) = update_tagger_config(|c| {
+        c.insert("backend".to_string(), json!(backend));
         c.insert("precision".to_string(), json!(precision));
         Mutate::Modified
-    });
+    }) {
+        return json!({"ok": false, "error": format!("写入配置失败: {e}")});
+    }
     log("━━ 全部完成 ━━");
     json!({"ok": true, "error": null})
 }
 
-/// Python 对位 `_model_progress`（progress 每 5% 去抖记日志，frac = ((idx-1)+pct)/count）。
-fn build_install_progress(steps: InstallSteps, log_fn: Option<LogFn>) -> ProgressFn {
-    let last_pct = Arc::new(Mutex::new(-1_i64));
-    Arc::new(move |ev: &ProgressEvent| match ev {
-        ProgressEvent::Progress {
-            file,
-            done,
-            total: Some(total),
-            pct: Some(pct),
-            idx,
-            count,
-            ..
-        } if *total > 0 => {
-            // Python: pct5 = int(ev["pct"] * 100 // 5)
-            let pct5 = ((*pct * 100.0) / 5.0).floor() as i64;
-            {
-                let mut last = last_pct.lock().unwrap_or_else(|e| e.into_inner());
-                if pct5 > *last {
-                    *last = pct5;
-                    if let Some(f) = &log_fn {
-                        // Python: Path(ev['file']).name
-                        let name = display_basename(file);
-                        f(&format!(
-                            "  {name} {}%（{}/{}）",
-                            (*pct * 100.0) as i64,
-                            fmt_size(*done as f64),
-                            fmt_size(*total as f64),
-                        ));
-                    }
-                }
-            }
-            // Python: steps.push(4, ((ev.get("idx", 1) - 1) + ev["pct"]) / max(1, ev.get("count", 1)))
-            let idx = idx.unwrap_or(1) as f64;
-            let count = count.unwrap_or(1).max(1) as f64;
-            steps.push(4, (idx - 1.0 + pct) / count);
-        }
-        ProgressEvent::FileDone { idx, count, .. } | ProgressEvent::FileSkip { idx, count, .. } => {
-            // Python: steps.push(4, ev.get("idx", 0) / max(1, ev.get("count", 1)))
-            let idx = idx.unwrap_or(0) as f64;
-            let count = count.unwrap_or(1).max(1) as f64;
-            steps.push(4, idx / count);
-        }
-        _ => {}
-    })
-}
-
 // ═══ 模型补下 / 删除（Python ensure_model_files :289 / remove_tagger :319） ══
 
-/// Python 对位 `ensure_model_files`：引擎/仓库文件缺失一律报重装；返回错误信息或 None。
+/// Python 对位 `ensure_model_files`：后端模型/仓库文件缺失一律报重装；返回错误信息或 None。
 pub fn ensure_model_files() -> Option<String> {
-    let engine = engine_path();
-    let mut missing: Vec<String> = if engine.is_file() {
+    let backend = load_tagger_config()
+        .get("backend")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("trt")
+        .to_string();
+    let (model, label): (PathBuf, String) = if backend == "webgpu" || backend == "ort" {
+        let precision = ONNX_PRECISION;
+        (
+            onnx_path(precision),
+            format!("{precision}-onnx/tagger.onnx"),
+        )
+    } else {
+        (engine_path(), "tagger.trt".to_string())
+    };
+    let mut missing: Vec<String> = if model.is_file() {
         Vec::new()
     } else {
-        vec![engine
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_default()]
+        vec![label]
     };
     missing.extend(
-        SHARED_FILES
+        CRITICAL_SHARED
             .iter()
             .filter(|n| !repo_dir().join(n).is_file())
             .map(|s| s.to_string()),
@@ -1277,9 +1356,25 @@ pub fn start_analyze_stream<'a>(
     if status.get("ready").and_then(Value::as_bool) != Some(true) {
         return None;
     }
-    // Python 对位：params 不传 precision（引擎按自身构建精度运行）
+    let cfg = load_tagger_config();
+    let backend = cfg
+        .get("backend")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("trt")
+        .to_string();
+    let precision = if backend == "trt" {
+        cfg.get("precision")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("fp16")
+            .to_string()
+    } else {
+        ONNX_PRECISION.to_string()
+    };
     let params = json!({
-        "backend": "trt",
+        "backend": backend,
+        "precision": precision,
         "char_threshold": tag_threshold,
         "ip_threshold": ip_threshold,
     });
@@ -1462,14 +1557,13 @@ pub fn set_tagger_enabled(enabled: bool) -> Value {
     json!({"ok": true, "enabled": enabled})
 }
 
-/// 获取 Hammy-tagger 安装选项（版本/站点/GPU 检测；Python `get_tagger_mirrors`）。
+/// 获取 Hammy-tagger 安装选项（GPU 检测；Python `get_tagger_mirrors`）。
 pub fn get_tagger_mirrors() -> Value {
     get_mirrors_info()
 }
 
-/// 安装 Hammy-tagger 依赖（uv + venv + tensorrt + 模型下载 + TRT 引擎构建；
-/// 成功后自动清缓存。Python `install_tagger`）。
-pub fn install_tagger(site: &str) -> Value {
+/// 安装 Hammy-tagger 依赖（按后端安装；成功后自动清缓存。Python `install_tagger`）。
+pub fn install_tagger(backend: &str) -> Value {
     let Some(_g) = crate::services::gates::try_install_lock() else {
         return json!({"ok": false, "error": "已有模块正在安装，请等待完成后再试"});
     };
@@ -1477,10 +1571,10 @@ pub fn install_tagger(site: &str) -> Value {
     let stop_ref: &dyn CancelFlag = crate::services::gates::install_stop();
     let uv = UvEnv::new(&app_root());
     let mut r = install_dependencies(
+        backend,
         &uv,
         &Downloader::new(),
         crate::services::gates::download_controls(),
-        site,
         Some(tagger_log()),
         Some(stop_ref),
         EVENT_PUSH.read().unwrap().clone(),
@@ -2243,9 +2337,20 @@ mod tests {
                 "preset_terms.json",
                 "hammy_tagger.py",
                 "hammy_server.py",
-                "build_trt.py",
             ]
         );
+        assert_eq!(TRT_FILES, &["build_trt.py"]);
+        assert_eq!(ONNX_PRECISION, "fp32");
+        assert_eq!(
+            WEBGPU_PACKAGES,
+            &[
+                "numpy",
+                "pillow",
+                "onnxruntime==1.32.0",
+                "onnxruntime-ep-webgpu==0.6.0"
+            ]
+        );
+        assert_eq!(CPU_PACKAGES, &["numpy", "pillow", "onnxruntime==1.32.0"]);
         assert_eq!(
             CRITICAL_SHARED,
             &[
@@ -2279,6 +2384,10 @@ mod tests {
         );
         assert_eq!(engines_dir(), repo_dir().join("engines"));
         assert_eq!(engine_path(), engines_dir().join("tagger.trt"));
+        assert_eq!(
+            onnx_path("fp32"),
+            repo_dir().join("fp32-onnx").join("tagger.onnx")
+        );
         assert_eq!(server_script(), repo_dir().join("hammy_server.py"));
     }
 
@@ -2498,7 +2607,7 @@ mod tests {
 
     // ── get_status ──
 
-    /// get_status 键序（dir_exists → precision → ready）与伪造布局下的取值。
+    /// get_status 键序（dir_exists → backend → precision → ready）与伪造布局下的取值。
     #[test]
     fn get_status_key_order_and_layout() {
         let _g = test_lock();
@@ -2507,8 +2616,9 @@ mod tests {
         // 全空：未安装形态
         let st = get_status();
         let keys: Vec<&str> = st.as_object().unwrap().keys().map(String::as_str).collect();
-        assert_eq!(keys, ["dir_exists", "precision", "ready"]);
+        assert_eq!(keys, ["dir_exists", "backend", "precision", "ready"]);
         assert_eq!(st["dir_exists"], false);
+        assert_eq!(st["backend"], "trt");
         assert_eq!(st["precision"], "");
         assert_eq!(st["ready"], false);
         // 伪造布局：venv + 关键共享文件 + 引擎 + 配置精度
@@ -2528,6 +2638,7 @@ mod tests {
         reset_for_tests();
         let st = get_status();
         assert_eq!(st["dir_exists"], true);
+        assert_eq!(st["backend"], "trt");
         assert_eq!(st["precision"], "fp32");
         assert_eq!(st["ready"], true);
         // 引擎缺失 → ready 翻假
@@ -2536,6 +2647,24 @@ mod tests {
         // 关键共享文件缺失 → ready 翻假
         std::fs::write(engines_dir().join("tagger.trt"), b"x").unwrap();
         std::fs::remove_file(repo_dir().join("config.json")).unwrap();
+        assert_eq!(get_status()["ready"], false);
+        // WebGPU / CPU：fp32 ONNX 就绪
+        std::fs::write(repo_dir().join("config.json"), b"x").unwrap();
+        std::fs::create_dir_all(repo_dir().join("fp32-onnx")).unwrap();
+        std::fs::write(onnx_path(ONNX_PRECISION), b"x").unwrap();
+        std::fs::remove_file(engine_path()).unwrap();
+        for backend in ["webgpu", "ort"] {
+            update_tagger_config(|c| {
+                c.insert("backend".to_string(), json!(backend));
+                Mutate::Modified
+            })
+            .unwrap();
+            reset_for_tests();
+            let st = get_status();
+            assert_eq!(st["backend"], backend);
+            assert_eq!(st["ready"], true, "backend={backend}");
+        }
+        std::fs::remove_file(onnx_path(ONNX_PRECISION)).unwrap();
         assert_eq!(get_status()["ready"], false);
     }
 
@@ -2989,7 +3118,14 @@ mod tests {
         let keys: Vec<&str> = st.as_object().unwrap().keys().map(String::as_str).collect();
         assert_eq!(
             keys,
-            ["dir_exists", "precision", "ready", "enabled", "config"]
+            [
+                "dir_exists",
+                "backend",
+                "precision",
+                "ready",
+                "enabled",
+                "config"
+            ]
         );
         assert_eq!(st["enabled"], false);
         // 未安装目录：set_tagger_enabled 仅回显，不写配置
@@ -3045,7 +3181,7 @@ mod tests {
         let _g = test_lock();
         set_roots(temp("lk_ws"), temp("lk_app"));
         let _held = crate::services::gates::try_install_lock();
-        let r = install_tagger("sjtu");
+        let r = install_tagger("trt");
         assert_eq!(
             r.to_string(),
             r#"{"ok":false,"error":"已有模块正在安装，请等待完成后再试"}"#
@@ -3071,12 +3207,12 @@ mod tests {
         let mgr = DownloadManager::new();
         let stop = AtomicCancel::new();
         stop.cancel();
-        let r = install_dependencies(&uv, &dl, &mgr, "sjtu", None, Some(&stop), None);
+        let r = install_dependencies("trt", &uv, &dl, &mgr, None, Some(&stop), None);
         assert_eq!(r["ok"], false, "r: {r}");
         assert!(r["error"].is_string(), "r: {r}");
     }
 
-    /// get_mirrors_info 形态：顶层键序与 sites 条目键序锁定。
+    /// get_mirrors_info 形态：顶层键序锁定（站点选择已自动化移除）。
     #[test]
     fn get_mirrors_info_shape() {
         let info = get_mirrors_info();
@@ -3086,21 +3222,7 @@ mod tests {
             .keys()
             .map(String::as_str)
             .collect();
-        assert_eq!(keys, ["sites", "default_site", "gpu", "gpu_issue"]);
-        assert_eq!(info["default_site"], "aliyun");
-        let sites = info["sites"].as_array().unwrap();
-        assert_eq!(sites.len(), 4);
-        let skeys: Vec<&str> = sites[0]
-            .as_object()
-            .unwrap()
-            .keys()
-            .map(String::as_str)
-            .collect();
-        assert_eq!(skeys, ["id", "name", "desc"]);
-        assert_eq!(sites[0]["id"], "aliyun");
-        assert_eq!(sites[0]["desc"], "https://mirrors.aliyun.com");
-        assert_eq!(sites[3]["id"], "official");
-        assert_eq!(sites[3]["desc"], "https://pypi.org");
+        assert_eq!(keys, ["gpu", "gpu_issue", "recommended_backend"]);
         // gpu 字段序（GpuInfo serde = Python dict 构造序）
         let gkeys: Vec<&str> = info["gpu"]
             .as_object()

@@ -51,7 +51,7 @@ tools/                 golden 采集/打包/e2e 辅助脚本
 ## 测试
 
 ```bat
-cargo test --workspace                 :: 880 单测
+cargo test --workspace                 :: 885 单测
 cargo test -p hammy-engine -- --ignored :: golden 对拍 + 真 ffmpeg 集成
 ```
 

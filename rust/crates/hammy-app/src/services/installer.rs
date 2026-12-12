@@ -1,163 +1,33 @@
 //! installer — 扩展模块共享安装基础设施（Python gui_app/installer.py 对位；UV/GPU 底座在 hammy-infra）。
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 
 use hammy_engine::similarity::CancelFlag;
+use hammy_engine::utils::fmt_size;
+use hammy_infra::downloader::{LogFn, ProgressEvent, ProgressFn};
 use hammy_infra::uv_env::{run_subprocess_streaming, UV_TIMEOUT_SEC};
 
-use crate::services::py_compat::{install_cancelled, tail_chars};
+use crate::services::py_compat::{display_basename, install_cancelled, tail_chars};
 
 // ═══ 前端事件 seam ══════════════════════════════════════════════
 
 /// 前端事件推送 seam（services 层禁 tauri；对位 Python `js_pusher.push(name, *args)`）。
 pub type EventPush = Arc<dyn Fn(&str, &[Value]) + Send + Sync>;
 
-// ═══ 镜像表（Python :28-54 逐值对位，插入序即前端渲染序） ══════
+// ═══ 诊断日志（Python `_dbg` 对位） ═════════════════════════════
 
-/// 通用 PyPI 镜像条目（Python `PYPI_MIRRORS[k] = {"name", "url"}`）。
-pub struct MirrorEntry {
-    pub id: &'static str,
-    pub name: &'static str,
-    pub url: &'static str,
-}
+/// 诊断日志闭包类型。
+pub type DbgLog = Box<dyn Fn(&str)>;
 
-/// Python 对位 `PYPI_MIRRORS`（默认 aliyun，表序 aliyun → nju → sjtu → official）。
-pub const PYPI_MIRRORS: &[MirrorEntry] = &[
-    MirrorEntry {
-        id: "aliyun",
-        name: "阿里云",
-        url: "https://mirrors.aliyun.com/pypi/simple",
-    },
-    MirrorEntry {
-        id: "nju",
-        name: "南京大学",
-        url: "https://mirrors.nju.edu.cn/pypi/web/simple",
-    },
-    MirrorEntry {
-        id: "sjtu",
-        name: "上海交通大学",
-        url: "https://mirror.sjtu.edu.cn/pypi/web/simple",
-    },
-    MirrorEntry {
-        id: "official",
-        name: "PyPI 官方",
-        url: "https://pypi.org/simple",
-    },
-];
-
-/// Python 对位 `DEFAULT_PYPI_MIRROR`。
-pub const DEFAULT_PYPI_MIRROR: &str = "aliyun";
-
-/// NVIDIA 包索引（CUDA 依赖专用）。Python 对位 `NVIDIA_PYPI_URL`。
-pub const NVIDIA_PYPI_URL: &str = "https://pypi.nvidia.cn";
-
-/// TensorRT 站点条目（Python `TRT_SITES[k] = {"name", "pypi", "nvidia"}`）。
-pub struct TrtSiteEntry {
-    pub id: &'static str,
-    pub name: &'static str,
-    pub pypi: &'static str,
-    pub nvidia: &'static str,
-}
-
-/// Python 对位 `TRT_SITES`（Hammy-tagger 用；pypi/nvidia 取值与 Python 逐值一致）。
-pub const TRT_SITES: &[TrtSiteEntry] = &[
-    TrtSiteEntry {
-        id: "aliyun",
-        name: "阿里云",
-        pypi: "https://mirrors.aliyun.com/pypi/simple",
-        nvidia: NVIDIA_PYPI_URL,
-    },
-    TrtSiteEntry {
-        id: "nju",
-        name: "南京大学",
-        pypi: "https://mirrors.nju.edu.cn/pypi/web/simple",
-        nvidia: NVIDIA_PYPI_URL,
-    },
-    TrtSiteEntry {
-        id: "sjtu",
-        name: "上海交通大学",
-        pypi: "https://mirror.sjtu.edu.cn/pypi/web/simple",
-        nvidia: NVIDIA_PYPI_URL,
-    },
-    TrtSiteEntry {
-        id: "official",
-        name: "NVIDIA 官方",
-        pypi: "https://pypi.org/simple",
-        nvidia: "https://pypi.nvidia.com",
-    },
-];
-
-/// Python 对位 `DEFAULT_TRT_SITE`。
-pub const DEFAULT_TRT_SITE: &str = "aliyun";
-
-// ═══ 镜像 / 站点解析 ════════════════════════════════════════════
-
-/// Python 对位 `resolve_trt_site`（未知站点回退默认；键序 site→site_name→pypi_url→nvidia_url）。
-pub fn resolve_trt_site(site: &str) -> Value {
-    let st = TRT_SITES
-        .iter()
-        .find(|s| s.id == site)
-        .or_else(|| TRT_SITES.iter().find(|s| s.id == DEFAULT_TRT_SITE))
-        .expect("DEFAULT_TRT_SITE 必须在 TRT_SITES 内");
-    serde_json::json!({
-        "site": st.id,
-        "site_name": st.name,
-        "pypi_url": st.pypi,
-        "nvidia_url": st.nvidia,
-    })
-}
-
-/// Python 对位 `mirror_host`（scheme+host；不匹配返回原串）。
-pub fn mirror_host(url: &str) -> String {
-    let stripped = url.trim();
-    for scheme in ["https://", "http://"] {
-        if let Some(rest) = stripped.strip_prefix(scheme) {
-            let host = rest.split('/').next().unwrap_or("");
-            if !host.is_empty() {
-                return format!("{scheme}{host}");
-            }
-        }
-    }
-    url.to_string()
-}
-
-/// Python 对位 `get_mirror_groups`（目前只有 "pypi" 组；无命中分组返回空 object）。
-pub fn get_mirror_groups(groups: &[&str]) -> Value {
-    let mut result = Map::new();
-    if groups.contains(&"pypi") {
-        let entries: Vec<Value> = PYPI_MIRRORS
-            .iter()
-            .map(|m| {
-                serde_json::json!({
-                    "id": m.id,
-                    "name": m.name,
-                    "url": m.url,
-                    "desc": mirror_host(m.url),
-                })
-            })
-            .collect();
-        result.insert("pypi".to_string(), Value::Array(entries));
-        result.insert(
-            "default_pypi".to_string(),
-            Value::String(DEFAULT_PYPI_MIRROR.to_string()),
-        );
-    }
-    Value::Object(result)
-}
-
-/// Python 对位 `PYPI_MIRRORS.get(m, PYPI_MIRRORS[DEFAULT_PYPI_MIRROR])["url"]`。
-pub fn pypi_mirror_url(mirror: &str) -> &'static str {
-    let fallback = PYPI_MIRRORS
-        .iter()
-        .find(|m| m.id == DEFAULT_PYPI_MIRROR)
-        .expect("DEFAULT_PYPI_MIRROR 必须在 PYPI_MIRRORS 内");
-    PYPI_MIRRORS
-        .iter()
-        .find(|m| m.id == mirror)
-        .unwrap_or(fallback)
-        .url
+/// 诊断日志闭包：config `debug_log` 开时推 GUI（debug 级），否则丢弃。
+pub fn dbg_logger() -> Option<DbgLog> {
+    let on = crate::services::config_store::load_config()
+        .ok()
+        .and_then(|c| c.get("debug_log").and_then(Value::as_bool))
+        .unwrap_or(false);
+    on.then(|| Box::new(|m: &str| crate::services::llama_cpp::push_log(m, "debug")) as DbgLog)
 }
 
 // ═══ venv 无窗口子进程补丁 ══════════════════════════════════════
@@ -301,6 +171,52 @@ impl InstallSteps {
     }
 }
 
+/// Python 对位各模块 `_install_progress`：5% 去抖日志 + idx/count 步内分数。
+pub fn install_progress(
+    steps: InstallSteps,
+    log_fn: Option<LogFn>,
+    step: usize,
+    last_pct: Arc<Mutex<i64>>,
+) -> ProgressFn {
+    Arc::new(move |ev: &ProgressEvent| match ev {
+        ProgressEvent::Progress {
+            file,
+            done,
+            total: Some(total),
+            pct: Some(pct),
+            idx,
+            count,
+            ..
+        } if *total > 0 => {
+            let mark = ((*pct * 100.0) / 5.0).floor() as i64;
+            {
+                let mut last = last_pct.lock().unwrap_or_else(|e| e.into_inner());
+                if mark > *last {
+                    *last = mark;
+                    if let Some(f) = &log_fn {
+                        f(&format!(
+                            "  {} {}%（{}/{}）",
+                            display_basename(file),
+                            (*pct * 100.0) as i64,
+                            fmt_size(*done as f64),
+                            fmt_size(*total as f64),
+                        ));
+                    }
+                }
+            }
+            let idx = idx.unwrap_or(1) as f64;
+            let count = count.unwrap_or(1).max(1) as f64;
+            steps.push(step, (idx - 1.0 + pct) / count);
+        }
+        ProgressEvent::FileDone { idx, count, .. } | ProgressEvent::FileSkip { idx, count, .. } => {
+            let idx = idx.unwrap_or(0) as f64;
+            let count = count.unwrap_or(1).max(1) as f64;
+            steps.push(step, idx / count);
+        }
+        _ => {}
+    })
+}
+
 // ═══ 测试 ═══════════════════════════════════════════════════════
 
 #[cfg(test)]
@@ -319,158 +235,6 @@ mod tests {
                 .push((name.to_string(), args.to_vec()));
         })
     }
-
-    // ── 镜像 / 站点表 ──
-
-    /// PYPI_MIRRORS 表逐键锁定（Python dict 字面量序与取值）。
-    #[test]
-    fn pypi_mirrors_table_locked() {
-        let got: Vec<(&str, &str, &str)> =
-            PYPI_MIRRORS.iter().map(|m| (m.id, m.name, m.url)).collect();
-        assert_eq!(
-            got,
-            [
-                (
-                    "aliyun",
-                    "阿里云",
-                    "https://mirrors.aliyun.com/pypi/simple"
-                ),
-                (
-                    "nju",
-                    "南京大学",
-                    "https://mirrors.nju.edu.cn/pypi/web/simple"
-                ),
-                (
-                    "sjtu",
-                    "上海交通大学",
-                    "https://mirror.sjtu.edu.cn/pypi/web/simple"
-                ),
-                ("official", "PyPI 官方", "https://pypi.org/simple"),
-            ]
-        );
-        assert_eq!(DEFAULT_PYPI_MIRROR, "aliyun");
-        assert_eq!(NVIDIA_PYPI_URL, "https://pypi.nvidia.cn");
-    }
-
-    /// TRT_SITES 表逐键锁定（Python dict 字面量序与取值）。
-    #[test]
-    fn trt_sites_table_locked() {
-        let got: Vec<(&str, &str, &str, &str)> = TRT_SITES
-            .iter()
-            .map(|s| (s.id, s.name, s.pypi, s.nvidia))
-            .collect();
-        assert_eq!(
-            got,
-            [
-                (
-                    "aliyun",
-                    "阿里云",
-                    "https://mirrors.aliyun.com/pypi/simple",
-                    "https://pypi.nvidia.cn"
-                ),
-                (
-                    "nju",
-                    "南京大学",
-                    "https://mirrors.nju.edu.cn/pypi/web/simple",
-                    "https://pypi.nvidia.cn"
-                ),
-                (
-                    "sjtu",
-                    "上海交通大学",
-                    "https://mirror.sjtu.edu.cn/pypi/web/simple",
-                    "https://pypi.nvidia.cn"
-                ),
-                (
-                    "official",
-                    "NVIDIA 官方",
-                    "https://pypi.org/simple",
-                    "https://pypi.nvidia.com"
-                ),
-            ]
-        );
-        assert_eq!(DEFAULT_TRT_SITE, "aliyun");
-    }
-
-    /// resolve_trt_site 分支：命中 / 未知回退默认 / 键序。
-    #[test]
-    fn resolve_trt_site_cases() {
-        let nju = resolve_trt_site("nju");
-        assert_eq!(
-            serde_json::to_string(&nju).unwrap(),
-            r#"{"site":"nju","site_name":"南京大学","pypi_url":"https://mirrors.nju.edu.cn/pypi/web/simple","nvidia_url":"https://pypi.nvidia.cn"}"#
-        );
-        // 未知站点回退默认（Python `site if site in TRT_SITES else DEFAULT_TRT_SITE`）
-        let unknown = resolve_trt_site("xyz");
-        assert_eq!(unknown["site"], "aliyun");
-        assert_eq!(unknown["site_name"], "阿里云");
-        assert_eq!(
-            unknown["pypi_url"],
-            "https://mirrors.aliyun.com/pypi/simple"
-        );
-        assert_eq!(unknown["nvidia_url"], "https://pypi.nvidia.cn");
-        let official = resolve_trt_site("official");
-        assert_eq!(official["nvidia_url"], "https://pypi.nvidia.com");
-    }
-
-    /// mirror_host：构造对位 Python `re.match(r"(https?://[^/]+)")` 语义。
-    #[test]
-    fn mirror_host_cases() {
-        assert_eq!(
-            mirror_host("https://mirror.sjtu.edu.cn/pypi/web/simple"),
-            "https://mirror.sjtu.edu.cn"
-        );
-        assert_eq!(mirror_host("http://a.b/c"), "http://a.b");
-        assert_eq!(
-            mirror_host("http://localhost:8080/x"),
-            "http://localhost:8080"
-        );
-        assert_eq!(mirror_host("https://x.org"), "https://x.org");
-        assert_eq!(mirror_host("https://"), "https://");
-        assert_eq!(mirror_host("pypi.org/simple"), "pypi.org/simple");
-        assert_eq!(mirror_host("ftp://a.b/c"), "ftp://a.b/c");
-        assert_eq!(mirror_host(""), "");
-        // 匹配前 strip；不匹配返回未 strip 原串（Python else 分支）
-        assert_eq!(mirror_host("  https://a.b/c  "), "https://a.b");
-        assert_eq!(mirror_host("  ftp://a.b  "), "  ftp://a.b  ");
-        assert_eq!(mirror_host("HTTPS://a.b/c"), "HTTPS://a.b/c");
-    }
-
-    /// get_mirror_groups：pypi 组输出键序与未知分组空 object。
-    #[test]
-    fn get_mirror_groups_shape() {
-        let g = get_mirror_groups(&["pypi"]);
-        assert_eq!(
-            serde_json::to_string(&g).unwrap(),
-            concat!(
-                r#"{"pypi":[{"id":"aliyun","name":"阿里云","url":"https://mirrors.aliyun.com/pypi/simple","desc":"https://mirrors.aliyun.com"},"#,
-                r#"{"id":"nju","name":"南京大学","url":"https://mirrors.nju.edu.cn/pypi/web/simple","desc":"https://mirrors.nju.edu.cn"},"#,
-                r#"{"id":"sjtu","name":"上海交通大学","url":"https://mirror.sjtu.edu.cn/pypi/web/simple","desc":"https://mirror.sjtu.edu.cn"},"#,
-                r#"{"id":"official","name":"PyPI 官方","url":"https://pypi.org/simple","desc":"https://pypi.org"}],"#,
-                r#""default_pypi":"aliyun"}"#
-            )
-        );
-        assert_eq!(get_mirror_groups(&[]).to_string(), "{}");
-        assert_eq!(get_mirror_groups(&["other"]).to_string(), "{}");
-    }
-
-    /// pypi_mirror_url：命中 / 未知回退默认（语音转录安装入口依赖）。
-    #[test]
-    fn pypi_mirror_url_cases() {
-        assert_eq!(
-            pypi_mirror_url("nju"),
-            "https://mirrors.nju.edu.cn/pypi/web/simple"
-        );
-        assert_eq!(
-            pypi_mirror_url("nope"),
-            "https://mirrors.aliyun.com/pypi/simple"
-        );
-        assert_eq!(
-            pypi_mirror_url(""),
-            "https://mirrors.aliyun.com/pypi/simple"
-        );
-    }
-
-    // ── 安装进度推送 ──
 
     /// InstallSteps 步进百分比序列（mock EventPush 收集 [installProgress, [pct]]）。
     #[test]

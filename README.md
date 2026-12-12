@@ -33,7 +33,7 @@ AI模型（本地或云端均可）， 自动生成标题、剧情描述与标�
 | 依赖                     | 说明                                                                              |
 | ---------------------- | ------------------------------------------------------------------------------- |
 | **Windows**            | GUI支持平台（脚本简单修改后或许可以在其他平台使用）                                                     |
-| **Python 3.8+**        | 优先使用目录内 `python\python.exe`（便携版）；缺失时回退系统 `python`                               |
+| **Python 3.11+**       | 优先使用目录内 `python\python.exe`（便携版）；缺失时回退系统 `python`                               |
 | **ffmpeg / ffprobe**   | 建议8.1.1或以上，部分版本似乎有bug会导致快速抽帧不生效，放入 `Hammy\ffmpeg\` 或加入系统 `PATH`，用于抽帧 / 探针 / 缩略图 |
 | **openai**             | `pip install "openai>=1.0"`（AI 调用 SDK）                                          |
 | **pywebview**          | `pip install pywebview`（GUI 渲染后端）                                               |

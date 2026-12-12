@@ -419,18 +419,13 @@ fn dispatch(
                 .ok_or_else(|| "参数 enabled 必须是布尔值".to_string())?;
             Ok(services::transcribe::set_transcribe_enabled(enabled))
         }
-        "get_transcribe_mirrors" => Ok(services::transcribe::get_transcribe_mirrors()),
         "install_transcribe" => {
-            // Python 默认：pypi_mirror=DEFAULT_PYPI_MIRROR, model="whisper-turbo"
-            let mirror = args
+            // Python 默认：model="whisper-turbo"
+            let model = args
                 .first()
                 .and_then(Value::as_str)
-                .unwrap_or(services::installer::DEFAULT_PYPI_MIRROR);
-            let model = args
-                .get(1)
-                .and_then(Value::as_str)
                 .unwrap_or(services::transcribe::DEFAULT_MODEL);
-            Ok(services::transcribe::install_transcribe(mirror, model))
+            Ok(services::transcribe::install_transcribe(model))
         }
         "download_transcribe_model" => {
             let model_key = arg_str(args, 0, "model_key")?;
@@ -528,11 +523,8 @@ fn dispatch(
         }
         "get_tagger_mirrors" => Ok(services::tagger::get_tagger_mirrors()),
         "install_tagger" => {
-            let site = args
-                .first()
-                .and_then(Value::as_str)
-                .unwrap_or(services::installer::DEFAULT_TRT_SITE);
-            Ok(services::tagger::install_tagger(site))
+            let backend = args.first().and_then(Value::as_str).unwrap_or("trt");
+            Ok(services::tagger::install_tagger(backend))
         }
         "remove_tagger" => Ok(services::tagger::remove_tagger_cmd()),
         "detect_ip_tags" => {
@@ -561,11 +553,7 @@ fn dispatch(
         "get_rag_vec_mirrors" => Ok(services::ort_embedding::get_rag_vec_mirrors()),
         "install_rag_vec" => {
             let device = args.first().and_then(Value::as_str).unwrap_or("gpu");
-            let site = args
-                .get(1)
-                .and_then(Value::as_str)
-                .unwrap_or(services::installer::DEFAULT_PYPI_MIRROR);
-            Ok(services::ort_embedding::install_rag_vec(device, site))
+            Ok(services::ort_embedding::install_rag_vec(device))
         }
         "remove_rag_vec" => Ok(services::ort_embedding::remove_rag_vec()),
         "stop_rag_vec" => Ok(services::ort_embedding::stop_rag_vec()),

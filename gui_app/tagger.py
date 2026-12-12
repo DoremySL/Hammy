@@ -22,8 +22,8 @@ from .env import APP_ROOT, PYTHON_EXE, make_logger
 from .js_push import js_pusher
 from . import installer
 from .installer import (
-    DEFAULT_TRT_SITE,
-    ensure_uv as _ensure_uv,
+    ensure_uv_and_mirror as _ensure_uv_and_mirror,
+    pick_nvidia_mirror as _pick_nvidia_mirror,
     run_subprocess_streaming as _run_subprocess_streaming,
     InstallSteps,
     UV_TIMEOUT_SEC,
@@ -46,10 +46,17 @@ GROUP_GENERAL = "Hammy-tagger-G"
 _TAGGER_GROUPS = (GROUP_CHAR_IP, GROUP_GENERAL)
 _SEC_KEYS = (("char", "character_tags"), ("ip", "ip_tags"), ("general", "general_tags"))
 
-# 仓库文件：ONNX 与构建脚本仅安装期需要，共享文件长期保留
+# 仓库文件：共享文件长期保留，构建脚本仅 TRT 安装期需要
 SHARED_FILES = ("config.json", "char_ip_map.json", PRESET_TERMS_FILE,
-                "hammy_tagger.py", "hammy_server.py", "build_trt.py")
+                "hammy_tagger.py", "hammy_server.py")
+TRT_FILES = ("build_trt.py",)
 _CRITICAL_SHARED = ("config.json", "char_ip_map.json", "hammy_tagger.py", "hammy_server.py")
+
+# ONNX 后端固定 fp32，依赖锁定测试版本
+_ONNX_PRECISION = "fp32"
+_WEBGPU_PACKAGES = ("numpy", "pillow", "onnxruntime==1.32.0",
+                    "onnxruntime-ep-webgpu==0.6.0")
+_CPU_PACKAGES = ("numpy", "pillow", "onnxruntime==1.32.0")
 
 
 # 子进程超时
@@ -76,19 +83,22 @@ def _engine_path() -> Path:
     return _engines_dir() / "tagger.trt"
 
 
+def _onnx_path(precision: str) -> Path:
+    return _repo_dir() / f"{precision}-onnx" / "tagger.onnx"
+
+
 def _server_script() -> Path:
     return _repo_dir() / "hammy_server.py"
 
 
 def get_mirrors_info() -> Dict[str, Any]:
-    """返回 tagger 安装弹窗数据（站点/GPU 检测）。"""
+    """返回 tagger 安装弹窗数据（GPU 检测与推荐后端）。"""
     gpu = installer.detect_gpu()
+    issue = installer.trt_gpu_issue(gpu)
     return {
-        "sites": [{"id": k, "name": v["name"], "desc": installer.mirror_host(v["pypi"])}
-                  for k, v in installer.TRT_SITES.items()],
-        "default_site": installer.DEFAULT_TRT_SITE,
         "gpu": gpu,
-        "gpu_issue": installer.trt_gpu_issue(gpu),
+        "gpu_issue": issue,
+        "recommended_backend": "webgpu" if issue else "trt",
     }
 
 
@@ -244,29 +254,36 @@ def save_tag_results(results: Dict[str, Any]) -> None:
 
 
 def get_status() -> Dict[str, Any]:
-    """获取 Hammy-tagger 安装状态（精度读安装时写入的配置值）。"""
+    """获取 Hammy-tagger 安装状态（后端/精度读安装时写入的配置值）。"""
     from .config_store import load_tagger_config
+    cfg = load_tagger_config()
+    backend = str(cfg.get("backend") or "trt")
+    precision = str(cfg.get("precision") or "")
+    if backend != "trt":
+        precision = _ONNX_PRECISION
     venv_python = venv_python_path(VENV_DIR)
     venv_ok = VENV_DIR.is_dir() and venv_python.exists()
-    precision = load_tagger_config().get("precision") or ""
-    ready = (venv_ok
-             and all((_repo_dir() / n).is_file() for n in _CRITICAL_SHARED)
-             and _engine_path().is_file())
+    shared_ok = all((_repo_dir() / n).is_file() for n in _CRITICAL_SHARED)
+    model_ok = (_onnx_path(_ONNX_PRECISION).is_file()
+                if backend in ("webgpu", "ort") else _engine_path().is_file())
     return {
         "dir_exists": TAGGER_DIR.is_dir(),
+        "backend": backend,
         "precision": precision,
-        "ready": ready,
+        "ready": venv_ok and shared_ok and model_ok,
     }
 
 
 def install_dependencies(
-    site: str = DEFAULT_TRT_SITE,
+    backend: str = "trt",
     log_fn: Optional[Callable[[str], None]] = None,
     stop_event: Optional[threading.Event] = None,
 ) -> Dict[str, Any]:
-    """安装全部依赖（uv + venv + 推理依赖 + 模型下载 + TRT 引擎构建），返回 {"ok", "error"}。"""
-    plan = installer.resolve_trt_site(site)
-    steps = InstallSteps(5)
+    """按后端安装依赖（uv + venv + 推理依赖 + 模型下载；TRT 额外构建引擎）。"""
+    is_trt = backend == "trt"
+    is_webgpu = backend == "webgpu"
+    precision = _ONNX_PRECISION
+    steps = InstallSteps(5 if is_trt else 3)
 
     TAGGER_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -276,26 +293,32 @@ def install_dependencies(
             return {"ok": False, "cancelled": True, "error": "安装已取消"}
         return None
 
-    # ── 步骤 1：显卡预检 ──
-    steps.push(1)
-    _log("━━ 步骤 1/5：检测显卡与驱动 ━━", log_fn)
-    gpu = installer.detect_gpu()
-    issue = installer.trt_gpu_issue(gpu)
-    if issue:
-        return {"ok": False, "error": issue}
-    precision = _resolve_precision(gpu)
-    _log(f"GPU: {gpu.get('gpu_name')}（驱动 {gpu.get('driver_version')}）"
-         f" → 引擎精度 {precision.upper()}", log_fn)
+    # ── 步骤 1：显卡预检（TRT）或直接准备环境（WebGPU/CPU）──
+    step = 1
+    steps.push(step)
+    if not is_trt:
+        _log(f"━━ 步骤 {step}/{steps.total}：检测 UV 并创建虚拟环境 ━━", log_fn)
+    else:
+        _log(f"━━ 步骤 {step}/{steps.total}：检测显卡与驱动 ━━", log_fn)
+        gpu = installer.detect_gpu()
+        issue = installer.trt_gpu_issue(gpu)
+        if issue:
+            return {"ok": False, "error": issue}
+        precision = _resolve_precision(gpu)
+        _log(f"GPU: {gpu.get('gpu_name')}（驱动 {gpu.get('driver_version')}）"
+             f" → 引擎精度 {precision.upper()}", log_fn)
+        step += 1
+        steps.push(step)
+        _log(f"━━ 步骤 {step}/{steps.total}：检测 UV 并创建虚拟环境 ━━", log_fn)
 
-    # ── 步骤 2 ──
-    steps.push(2)
-    _log("━━ 步骤 2/5：创建虚拟环境 ━━", log_fn)
-    uv = _ensure_uv(plan["pypi_url"], log_fn, stop_event)
+    uv, pypi_url = _ensure_uv_and_mirror(log_fn, stop_event)
     r = _cancelled()
     if r:
         return r
     if not uv:
         return {"ok": False, "error": "UV 安装失败"}
+    if not pypi_url:
+        return {"ok": False, "error": "所有下载源均不可用，请检查网络"}
     if not venv_python_path(VENV_DIR).exists():
         rc, out = _run_subprocess_streaming(
             [uv, "venv", str(VENV_DIR), "--python", PYTHON_EXE],
@@ -309,40 +332,65 @@ def install_dependencies(
     _log("虚拟环境就绪", log_fn)
     venv_py = str(venv_python_path(VENV_DIR))
 
-    # ── 步骤 3 ──
-    steps.push(3)
-    _log(f"━━ 步骤 3/5：安装推理依赖（{plan['site_name']}）━━", log_fn)
-    rc, out = _run_subprocess_streaming(
-        [uv, "pip", "install", "--python", venv_py,
-         "numpy", "pillow", "cuda-bindings",
-         "nvidia-cuda-runtime", "nvidia-cuda-nvrtc",
-         "--index-url", plan["pypi_url"]],
-        _INSTALL_TIMEOUT_SEC, log_fn, stop_event,
-    )
-    r = _cancelled()
-    if r:
-        return r
-    if rc != 0:
-        return {"ok": False, "error": f"安装推理依赖失败: {out[-500:]}"}
-    _log("→ tensorrt（NVIDIA 索引 + PyPI 主索引，约 2GB）…", log_fn)
-    rc, out = _run_subprocess_streaming(
-        [uv, "pip", "install", "--python", venv_py,
-         "tensorrt>=11,<12", "--extra-index-url", plan["nvidia_url"]],
-        _INSTALL_TIMEOUT_SEC, log_fn, stop_event,
-        idle_hint="tensorrt-cu13-libs（约 1.8GiB）下载中，请耐心等待",
-    )
-    r = _cancelled()
-    if r:
-        return r
-    if rc != 0:
-        return {"ok": False, "error": f"安装 tensorrt 失败: {out[-500:]}"}
+    # ── 步骤 2：推理依赖 ──
+    step += 1
+    steps.push(step)
+    if is_trt:
+        _log(f"━━ 步骤 {step}/{steps.total}：安装推理依赖 ━━", log_fn)
+        rc, out = _run_subprocess_streaming(
+            [uv, "pip", "install", "--python", venv_py,
+             "numpy", "pillow", "cuda-bindings",
+             "nvidia-cuda-runtime", "nvidia-cuda-nvrtc",
+             "--index-url", pypi_url],
+            _INSTALL_TIMEOUT_SEC, log_fn, stop_event,
+        )
+        r = _cancelled()
+        if r:
+            return r
+        if rc != 0:
+            return {"ok": False, "error": f"安装推理依赖失败: {out[-500:]}"}
+        _log("→ 测速选择 NVIDIA 源…", log_fn)
+        nvidia_url = _pick_nvidia_mirror(log_fn, stop_event)
+        r = _cancelled()
+        if r:
+            return r
+        if not nvidia_url:
+            return {"ok": False, "error": "NVIDIA 源不可用，请检查网络"}
+        _log("→ tensorrt（NVIDIA 索引 + PyPI 主索引，约 2GB）…", log_fn)
+        rc, out = _run_subprocess_streaming(
+            [uv, "pip", "install", "--python", venv_py,
+             "tensorrt>=11,<12", "--extra-index-url", nvidia_url],
+            _INSTALL_TIMEOUT_SEC, log_fn, stop_event,
+            idle_hint="tensorrt-cu13-libs（约 1.8GiB）下载中，请耐心等待",
+        )
+        r = _cancelled()
+        if r:
+            return r
+        if rc != 0:
+            return {"ok": False, "error": f"安装 tensorrt 失败: {out[-500:]}"}
+    else:
+        label = "WebGPU" if is_webgpu else "CPU"
+        packages = _WEBGPU_PACKAGES if is_webgpu else _CPU_PACKAGES
+        _log(f"━━ 步骤 {step}/{steps.total}：安装 {label} 推理依赖 ━━", log_fn)
+        rc, out = _run_subprocess_streaming(
+            [uv, "pip", "install", "--python", venv_py, *packages,
+             "--index-url", pypi_url],
+            _INSTALL_TIMEOUT_SEC, log_fn, stop_event,
+        )
+        r = _cancelled()
+        if r:
+            return r
+        if rc != 0:
+            return {"ok": False, "error": f"安装 {label} 推理依赖失败: {out[-500:]}"}
 
-    # ── 步骤 4：模型下载 ──
+    # ── 步骤 3：模型下载 ──
+    step += 1
     from . import models_downloader
     if not models_downloader.begin_download():
         return {"ok": False, "busy": True, "error": "已有下载任务进行中，请稍后再试"}
     try:
         last_pct = {"v": -1}
+        model_step = step
 
         def _model_progress(ev: Dict[str, Any]):
             if ev.get("type") == "progress" and ev.get("total") and ev.get("pct") is not None:
@@ -351,13 +399,16 @@ def install_dependencies(
                     last_pct["v"] = pct5
                     _log(f"  {Path(ev['file']).name} {int(ev['pct'] * 100)}%"
                          f"（{fmt_size(ev['done'])}/{fmt_size(ev['total'])}）", log_fn)
-                steps.push(4, ((ev.get("idx", 1) - 1) + ev["pct"]) / max(1, ev.get("count", 1)))
+                steps.push(model_step, ((ev.get("idx", 1) - 1) + ev["pct"])
+                           / max(1, ev.get("count", 1)))
             elif ev.get("type") in ("file_done", "file_skip"):
-                steps.push(4, ev.get("idx", 0) / max(1, ev.get("count", 1)))
+                steps.push(model_step, ev.get("idx", 0) / max(1, ev.get("count", 1)))
 
-        steps.push(4)
+        steps.push(model_step)
         files = [f"{precision}-onnx/tagger.onnx", *SHARED_FILES]
-        _log(f"━━ 步骤 4/5：下载 Hammy tagger 模型与脚本"
+        if is_trt:
+            files += list(TRT_FILES)
+        _log(f"━━ 步骤 {model_step}/{steps.total}：下载 Hammy tagger 模型与脚本"
              f"（{precision.upper()}，共 {len(files)} 个文件）━━", log_fn)
         dl = models_downloader.download_files(
             "ms", REPO_ID, files, str(MODEL_DIR),
@@ -371,33 +422,41 @@ def install_dependencies(
     finally:
         models_downloader.end_download()
 
-    # ── 步骤 5：构建 TRT 引擎（build_trt.py 构建成功后自动删除 ONNX）──
-    steps.push(5)
-    _log("━━ 步骤 5/5：构建 TensorRT 引擎 ━━", log_fn)
-    from .llama_cpp import pause_for_task
-    pause_for_task(log_fn=log_fn)  # 让出显存
-    rc, out = _run_subprocess_streaming(
-        [venv_py, str(_repo_dir() / "build_trt.py"), "--precision", precision],
-        _BUILD_TIMEOUT_SEC, log_fn, stop_event,
-    )
-    if stop_event is not None and stop_event.is_set():
-        return {"ok": False, "cancelled": True, "error": "安装已取消"}
-    if rc != 0:
-        return {"ok": False, "error": f"引擎构建失败: {out[-300:]}"}
-    if not _engine_path().is_file():
-        return {"ok": False, "error": "引擎构建失败: tagger.trt 未生成"}
+    if is_trt:
+        # ── 步骤 4：构建 TRT 引擎（build_trt.py 构建成功后自动删除 ONNX）──
+        step += 1
+        steps.push(step)
+        _log(f"━━ 步骤 {step}/{steps.total}：构建 TensorRT 引擎 ━━", log_fn)
+        from .llama_cpp import pause_for_task
+        pause_for_task(log_fn=log_fn)  # 让出显存
+        rc, out = _run_subprocess_streaming(
+            [venv_py, str(_repo_dir() / "build_trt.py"), "--precision", precision],
+            _BUILD_TIMEOUT_SEC, log_fn, stop_event,
+        )
+        if stop_event is not None and stop_event.is_set():
+            return {"ok": False, "cancelled": True, "error": "安装已取消"}
+        if rc != 0:
+            return {"ok": False, "error": f"引擎构建失败: {out[-300:]}"}
+        if not _engine_path().is_file():
+            return {"ok": False, "error": "引擎构建失败: tagger.trt 未生成"}
 
     from .config_store import update_tagger_config
-    update_tagger_config(lambda c: c.update(precision=precision))
+    update_tagger_config(lambda c: c.update(backend=backend, precision=precision))
     _log("━━ 全部完成 ━━", log_fn)
     return {"ok": True, "error": None}
 
 
 def ensure_model_files() -> Optional[str]:
-    """分析前预检：引擎或仓库文件缺失一律报重装（安装时保证齐全）。返回错误信息或 None。"""
-    engine = _engine_path()
-    missing = [] if engine.is_file() else [engine.name]
-    missing += [n for n in SHARED_FILES if not (_repo_dir() / n).is_file()]
+    """分析前预检：后端模型或关键仓库文件缺失一律报重装。返回错误信息或 None。"""
+    from .config_store import load_tagger_config
+    backend = str(load_tagger_config().get("backend") or "trt")
+    if backend in ("webgpu", "ort"):
+        model = _onnx_path(_ONNX_PRECISION)
+        missing = [] if model.is_file() else [model.relative_to(_repo_dir()).as_posix()]
+    else:
+        model = _engine_path()
+        missing = [] if model.is_file() else [model.name]
+    missing += [n for n in _CRITICAL_SHARED if not (_repo_dir() / n).is_file()]
     if missing:
         return f"文件缺失（{'、'.join(missing)}），请卸载后重新安装 Hammy-tagger"
     return None
@@ -658,8 +717,14 @@ def start_analyze_stream(
     status = get_status()
     if not status["ready"]:
         return None
+    from .config_store import load_tagger_config
+    cfg = load_tagger_config()
+    backend = str(cfg.get("backend") or "trt")
+    precision = (str(cfg.get("precision") or "fp16") if backend == "trt"
+                 else _ONNX_PRECISION)
     params = {
-        "backend": "trt",
+        "backend": backend,
+        "precision": precision,
         "char_threshold": tag_threshold,
         "ip_threshold": ip_threshold,
     }

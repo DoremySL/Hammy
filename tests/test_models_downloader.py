@@ -393,7 +393,7 @@ class TestDownloadFile(unittest.TestCase):
         clock = {"t": 0.0}
 
         def fake_monotonic():
-            clock["t"] += 10.0   # 每次调用前进 10s，首次读即触发测速
+            clock["t"] += 10.0   # 每次调用前进 10s：首块起算，第二块触发测速
             return clock["t"]
 
         data = b"abcdef" * 8
@@ -434,7 +434,52 @@ class TestDownloadFile(unittest.TestCase):
                               "model.gguf", self.logs.append, None, None,
                               expected_size=len(data))
         self.assertEqual(self.dest.read_bytes(), data)
-        self.assertEqual(calls, [0, 1, 2])   # 两次踢除重连 + 末次放行
+        self.assertEqual(calls, [0, 2, 4])   # 两次踢除重连（各留 2 字节断点）+ 末次放行
+
+    def test_complete_file_not_kicked_for_low_speed(self):
+        """首窗口内已下完且均速低：不再按低速踢除（fail_fast 下会误判整轮失败）。"""
+        clock = {"t": 0.0}
+
+        def fake_monotonic():
+            clock["t"] += 10.0
+            return clock["t"]
+
+        data = b"a" * (md.DOWNLOAD_CHUNK * 2)
+        calls = []
+
+        def _open(req, timeout=None):
+            rng = req.headers.get("Range")
+            s = int(re.match(r"bytes=(\d+)-", rng).group(1)) if rng else 0
+            calls.append(s)
+            pos = {"i": s}
+
+            class _Resp:
+                status = 200 if s == 0 else 206
+                headers = {"Content-Length": str(len(data) - s)}
+
+                def read(self, n):
+                    if pos["i"] >= len(data):
+                        return b""
+                    b = data[pos["i"]:pos["i"] + n]
+                    pos["i"] += len(b)
+                    return b
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *a):
+                    return False
+
+            return _Resp()
+
+        with mock.patch("urllib.request.urlopen", side_effect=_open), \
+             mock.patch("gui_app.models_downloader.time.monotonic", fake_monotonic):
+            md._download_once("http://x/model.gguf", str(self.dest), "model.gguf",
+                              self.logs.append, None, None, len(data),
+                              md.DEFAULT_TIMEOUT, slow_kick=True)
+        self.assertEqual(self.dest.read_bytes(), data)
+        self.assertEqual(calls, [0])
+        self.assertFalse(any("速度过低" in s for s in self.logs))
 
 
 class TestChunkedDownload(unittest.TestCase):
@@ -583,7 +628,7 @@ class TestChunkedDownload(unittest.TestCase):
         clock = {"t": 0.0}
 
         def fake_monotonic():
-            clock["t"] += 10.0   # 每次调用前进 10s，首次读即触发测速
+            clock["t"] += 10.0   # 每次调用前进 10s，第二块触发测速
             return clock["t"]
 
         calls = []
@@ -624,7 +669,56 @@ class TestChunkedDownload(unittest.TestCase):
                 self.logs.append, self.events.append, None,
                 expected_size=self.SIZE)
         self.assertEqual(self.dest.read_bytes(), self.data)
-        self.assertEqual(calls, [0, 1, 2])   # 两次踢除重连 + 末次放行
+        self.assertEqual(calls, [0, 2, 4])   # 两次踢除重连（各留 2 字节断点）+ 末次放行
+
+    def test_complete_segment_not_kicked_for_low_speed(self):
+        """段在首窗口内已下完且均速低：不再按低速踢除并空等重试。"""
+        clock = {"t": 0.0}
+
+        def fake_monotonic():
+            clock["t"] += 10.0
+            return clock["t"]
+
+        calls = []
+
+        def _open(req, timeout=None):
+            m = re.match(r"bytes=(\d+)-(\d+)", req.headers.get("Range") or "")
+            s, e = (int(m.group(1)), int(m.group(2))) if m else (0, self.SIZE - 1)
+            calls.append(s)
+            pos = {"i": s}
+            data = self.data
+
+            class _Resp:
+                status = 206
+                headers = {"Content-Length": str(e - s + 1)}
+
+                def read(self, n):
+                    if pos["i"] > e:
+                        return b""
+                    b = data[pos["i"]:min(pos["i"] + 1024, e + 1)]
+                    pos["i"] += len(b)
+                    return b
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *a):
+                    return False
+
+            return _Resp()
+
+        with mock.patch.object(md, "CHUNK_SEG_SIZE", self.SIZE), \
+             mock.patch.object(md, "CHUNK_WORKERS", 1), \
+             mock.patch("urllib.request.urlopen", side_effect=_open), \
+             mock.patch("gui_app.models_downloader.time.sleep") as sleep, \
+             mock.patch("gui_app.models_downloader.time.monotonic", fake_monotonic):
+            md._download_file_chunked(
+                "http://x/model.gguf", str(self.dest), "model.gguf",
+                self.logs.append, self.events.append, None,
+                expected_size=self.SIZE)
+        self.assertEqual(self.dest.read_bytes(), self.data)
+        self.assertEqual(calls, [0])
+        sleep.assert_not_called()  # 未触发低速重试的退避
 
     def test_cancel_cleans_parts(self):
         ev = threading.Event()

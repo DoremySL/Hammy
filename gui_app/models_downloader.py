@@ -21,6 +21,7 @@ from .installer import start_cancel_watcher
 HF_ENDPOINT = os.environ.get("HF_ENDPOINT", "https://hf-mirror.com").rstrip("/")
 MS_ENDPOINT = os.environ.get("MODELSCOPE_ENDPOINT", "https://modelscope.cn").rstrip("/")
 DEFAULT_TIMEOUT = 30          # 网络/单请求超时(秒)
+FAIL_FAST_CONNECT_TIMEOUT = 10  # 换源模式的建连超时(秒)
 DEFAULT_RETRIES = 3
 DOWNLOAD_CHUNK = 1024 * 256
 # 慢速连接看门狗：窗口内均速低于阈值则断开重连（末次尝试放行）
@@ -388,23 +389,46 @@ def _delete_sibling_parts(dest_path: str) -> None:
 
 def _open_with_cancel(req: urllib.request.Request, timeout: int,
                       cancel_event: Optional[threading.Event],
-                      stop_event: Optional[threading.Event] = None):
-    """后台线程 urlopen，连接期间可响应取消；返回响应（stop_event 置位时为 None），失败抛原始异常。"""
+                      stop_event: Optional[threading.Event] = None,
+                      connect_timeout: int = 0):
+    """后台线程 urlopen，连接期间可响应取消；返回响应（stop_event 置位时为 None），失败抛原始异常。
+
+    connect_timeout 给定时整个建连阶段（含跳转与响应头）限时，超时抛 TimeoutError。"""
     box: dict = {}
+    waiting = True
+    lock = threading.Lock()
 
     def _do():
         try:
-            box["resp"] = urllib.request.urlopen(req, timeout=timeout)
+            resp = urllib.request.urlopen(req, timeout=timeout)
         except Exception as e:  # noqa
             box["err"] = e
+            return
+        with lock:
+            if waiting:
+                box["resp"] = resp
+                return
+        resp.close()  # 调用方已放弃
+
+    def abandon() -> bool:
+        """不再等待；返回响应是否已经到手。"""
+        nonlocal waiting
+        with lock:
+            waiting = False
+            return "resp" in box
 
     t = threading.Thread(target=_do, daemon=True)
     t.start()
+    deadline = time.monotonic() + connect_timeout if connect_timeout else None
     while t.is_alive():
         if cancel_event is not None and cancel_event.is_set():
+            abandon()
             raise DownloadCancelled()
         if stop_event is not None and stop_event.is_set():
+            abandon()
             return None
+        if deadline and time.monotonic() >= deadline and not abandon():
+            raise TimeoutError(f"建连超时（{connect_timeout}s）")
         t.join(timeout=0.2)
     if "err" in box:
         raise box["err"]
@@ -416,7 +440,7 @@ def _download_once(url: str, dest_path: str, filename: str,
                    progress_cb: Optional[Callable[[Dict[str, Any]], None]],
                    cancel_event: Optional[threading.Event],
                    expected_size: int, timeout: int,
-                   slow_kick: bool = True) -> None:
+                   slow_kick: bool = True, connect_timeout: int = 0) -> None:
     """单次下载尝试：Range 续传(206)/从头(200)/已完整(416)，慢速断开重连，完成后校验大小。"""
     resumed = os.path.getsize(dest_path) if os.path.exists(dest_path) else 0
     headers = _headers()
@@ -424,7 +448,7 @@ def _download_once(url: str, dest_path: str, filename: str,
         headers["Range"] = f"bytes={resumed}-"
     req = urllib.request.Request(url, headers=headers)
     try:
-        resp = _open_with_cancel(req, timeout, cancel_event)
+        resp = _open_with_cancel(req, timeout, cancel_event, connect_timeout=connect_timeout)
     except urllib.error.HTTPError as e:
         if e.code == 416:  # Range 超出：本地已 >= 服务器大小
             if not expected_size or resumed == expected_size:
@@ -454,22 +478,27 @@ def _download_once(url: str, dest_path: str, filename: str,
             stop_watch = start_cancel_watcher(cancel_event, resp.close)
         try:
             with open(dest_path, mode) as fp:
-                speed_t0 = time.monotonic()
+                speed_t0: Optional[float] = None  # 首块数据到达后才开始计时
                 speed_n0 = downloaded
                 while True:
                     chunk = resp.read(DOWNLOAD_CHUNK)
                     if not chunk:
+                        if downloaded < total:
+                            raise _SegmentIncomplete("连接提前关闭")
                         break
                     fp.write(chunk)
                     downloaded += len(chunk)
                     if cancel_event and cancel_event.is_set():
                         raise DownloadCancelled()
-                    dt = time.monotonic() - speed_t0
-                    if dt >= SPEED_WINDOW:
-                        speed = (downloaded - speed_n0) / dt
-                        if speed < MIN_SPEED and slow_kick:
+                    now = time.monotonic()
+                    if speed_t0 is None:
+                        speed_t0 = now
+                    elif now - speed_t0 >= SPEED_WINDOW:
+                        speed = (downloaded - speed_n0) / (now - speed_t0)
+                        if (speed < MIN_SPEED and slow_kick
+                                and (not total or downloaded < total)):
                             raise _SegmentIncomplete(f"速度过低 {fmt_size(int(speed))}/s")
-                        speed_t0 = time.monotonic()
+                        speed_t0 = now
                         speed_n0 = downloaded
                     if progress_cb:
                         if total:
@@ -499,8 +528,11 @@ def _download_file(url: str, dest_path: str, filename: str, log_fn: Callable[[st
                    progress_cb: Optional[Callable[[Dict[str, Any]], None]] = None,
                    cancel_event: Optional[threading.Event] = None,
                    expected_size: int = 0,
-                   timeout: int = DEFAULT_TIMEOUT) -> None:
-    """下载单个文件：已完整跳过，不完整续传，失败/慢速重试（保留断点），取消清理半成品。"""
+                   timeout: int = DEFAULT_TIMEOUT,
+                   fail_fast: bool = False) -> None:
+    """下载单个文件：已完整跳过，不完整续传，失败/慢速重试（保留断点），取消清理半成品。
+
+    fail_fast：只试一次且低速即失败，交给调用方换源重试；建连超时另用 FAIL_FAST_CONNECT_TIMEOUT。"""
     os.makedirs(os.path.dirname(os.path.abspath(dest_path)), exist_ok=True)
     _delete_sibling_parts(dest_path)
     if cancel_event and cancel_event.is_set():
@@ -515,14 +547,16 @@ def _download_file(url: str, dest_path: str, filename: str, log_fn: Callable[[st
         _delete_quiet(dest_path)
         log_fn(f"  本地文件大小异常，重新下载: {filename}")
 
+    attempts = 1 if fail_fast else DEFAULT_RETRIES
     last_err = None
-    for attempt in range(1, DEFAULT_RETRIES + 1):
+    for attempt in range(1, attempts + 1):
         if cancel_event and cancel_event.is_set():
             raise DownloadCancelled()
         try:
             _download_once(url, dest_path, filename, log_fn, progress_cb,
                            cancel_event, expected_size, timeout,
-                           slow_kick=attempt < DEFAULT_RETRIES)
+                           slow_kick=fail_fast or attempt < DEFAULT_RETRIES,
+                           connect_timeout=FAIL_FAST_CONNECT_TIMEOUT if fail_fast else 0)
             return
         except DownloadCancelled:
             _delete_quiet(dest_path)
@@ -534,11 +568,11 @@ def _download_file(url: str, dest_path: str, filename: str, log_fn: Callable[[st
             if not _retriable(e):
                 raise HttpError(f"下载失败: {filename}\n原因: {e}")
             last_err = e
-        if attempt < DEFAULT_RETRIES:
+        if attempt < attempts:
             log_fn(f"  下载中断（{last_err}），{attempt}s 后重试"
-                   f"（{attempt}/{DEFAULT_RETRIES - 1}）…")
+                   f"（{attempt}/{attempts - 1}）…")
             _backoff(cancel_event, attempt)
-    raise HttpError(f"下载失败({DEFAULT_RETRIES}次尝试后): {filename}\n原因: {last_err}")
+    raise HttpError(f"下载失败({attempts}次尝试后): {filename}\n原因: {last_err}")
 
 
 def _make_chunk_ranges(size: int) -> List[Tuple[int, int, int]]:
@@ -649,7 +683,7 @@ def _download_file_chunked(url: str, dest_path: str, filename: str,
                             raise ChunkedFallback()
                         stop_watch = (start_cancel_watcher(cancel_event, resp.close)
                                       if cancel_event else None)
-                        speed_t0 = time.monotonic()
+                        speed_t0: Optional[float] = None
                         speed_n0 = written
                         try:
                             while written < seg_bytes:
@@ -662,13 +696,16 @@ def _download_file_chunked(url: str, dest_path: str, filename: str,
                                     raise _SegmentIncomplete("连接提前关闭")
                                 os.write(wfd, chunk)
                                 written += len(chunk)
-                                dt = time.monotonic() - speed_t0
-                                if dt >= SPEED_WINDOW:
-                                    speed = (written - speed_n0) / dt
-                                    if speed < MIN_SPEED and attempt < DEFAULT_RETRIES:
+                                now = time.monotonic()
+                                if speed_t0 is None:
+                                    speed_t0 = now
+                                elif now - speed_t0 >= SPEED_WINDOW:
+                                    speed = (written - speed_n0) / (now - speed_t0)
+                                    if (speed < MIN_SPEED and attempt < DEFAULT_RETRIES
+                                            and written < seg_bytes):
                                         raise _SegmentIncomplete(
                                             f"速度过低 {fmt_size(int(speed))}/s")
-                                    speed_t0 = time.monotonic()
+                                    speed_t0 = now
                                     speed_n0 = written
                                 if progress.add(len(chunk)) and progress_cb:
                                     progress_cb({"type": "progress", "file": filename,
@@ -777,11 +814,13 @@ def _download_entries(entries: List[Dict[str, Any]], cleanup_dir: str,
                       progress_cb: Optional[Callable[[Dict[str, Any]], None]],
                       cancel_event: Optional[threading.Event],
                       cleanup_on_cancel: bool,
-                      concurrent: bool = False) -> Dict[str, Any]:
+                      concurrent: bool = False,
+                      fail_fast: bool = False) -> Dict[str, Any]:
     """逐条目下载，entries = [{url, dest, display, size}]。
 
     concurrent=False：逐个下载（大文件分片多连接），进度带 idx/count；
     concurrent=True：全部错峰并发单流，进度为总字节口径；取消只清理未完成文件。
+    fail_fast：每个文件只试一次、失败即计入 failed，由调用方换源重试。
     """
     partial_files: set = set()
 
@@ -832,8 +871,9 @@ def _download_entries(entries: List[Dict[str, Any]], cleanup_dir: str,
                 out = _batch_ev({**ev, "file": display, "idx": idx, "count": count}, done)
                 if typ == "progress":
                     now = time.monotonic()
-                    if speed_t0:
-                        out["speed"] = (int(ev.get("done") or 0) - speed_n0) / (now - speed_t0)
+                    dt = now - speed_t0
+                    if speed_t0 and dt > 0:
+                        out["speed"] = (int(ev.get("done") or 0) - speed_n0) / dt
                     speed_t0, speed_n0 = now, int(ev.get("done") or 0)
                 progress_cb(out)
 
@@ -852,7 +892,7 @@ def _download_entries(entries: List[Dict[str, Any]], cleanup_dir: str,
                                        expected_size=exp)
                 else:
                     _download_file(url, dest, display, log_fn, file_cb, cancel_event,
-                                   expected_size=exp)
+                                   expected_size=exp, fail_fast=fail_fast)
                 ok += 1
                 batch_done += exp
                 partial_files.discard(dest)
@@ -902,7 +942,7 @@ def _download_entries(entries: List[Dict[str, Any]], cleanup_dir: str,
             if cancel_event and cancel_event.is_set():
                 raise DownloadCancelled()
             _download_file(ent["url"], ent["dest"], ent["display"], quiet_log, cb,
-                           cancel_event, expected_size=ent["size"])
+                           cancel_event, expected_size=ent["size"], fail_fast=fail_fast)
 
         if entries:
             for ent in entries:
@@ -982,10 +1022,12 @@ def download_files(source: str, repo_id: str, filenames: List[str], dest_root: s
 def download_urls_parallel(items: List[Dict[str, Any]], dest_root: str,
                            log_fn: Optional[Callable[[str], None]] = None,
                            progress_cb: Optional[Callable[[Dict[str, Any]], None]] = None,
-                           cancel_event: Optional[threading.Event] = None) -> Dict[str, Any]:
+                           cancel_event: Optional[threading.Event] = None,
+                           fail_fast: bool = False) -> Dict[str, Any]:
     """直连 URL 并发下载：所有文件同时单流下载，共用一份总进度。
 
-    items = [{"url", "filename", "size", "label"?}]。
+    items = [{"url", "filename", "size", "label"?}]；
+    fail_fast：每个文件只试一次且低速即失败，由调用方换源重试。
     """
     log_fn = log_fn or (lambda s: None)
     os.makedirs(dest_root, exist_ok=True)
@@ -1009,7 +1051,8 @@ def download_urls_parallel(items: List[Dict[str, Any]], dest_root: str,
     log_fn(f"开始下载（共 {len(entries)} 个文件"
            + (f" {fmt_size(total)}" if total else "") + "）")
     r = _download_entries(entries, dest_root, log_fn, progress_cb,
-                          cancel_event, cleanup_on_cancel=False, concurrent=True)
+                          cancel_event, cleanup_on_cancel=False, concurrent=True,
+                          fail_fast=fail_fast)
     if pre_failed:
         r["failed"] = pre_failed + r["failed"]
         r["ok"] = False

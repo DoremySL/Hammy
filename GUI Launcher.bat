@@ -51,7 +51,7 @@ goto :run
 
 :no_python
 echo [ERROR] Python not found.
-echo        Please install Python 3.8+ or place a portable python
+echo        Please install Python 3.11+ or place a portable python
 echo        at !ROOT!python\python.exe
 echo.
 pause

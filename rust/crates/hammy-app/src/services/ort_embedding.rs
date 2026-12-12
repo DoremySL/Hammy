@@ -14,21 +14,15 @@ use serde_json::{json, Value};
 use hammy_engine::similarity::{AtomicCancel, CancelFlag};
 use hammy_engine::subprocess::register_subprocess;
 use hammy_engine::term_recall::{DenseError, DenseMatch, DenseProvider, TagItem};
-use hammy_engine::utils::{fmt_size, force_rmtree, py_trim, to_long_path};
-use hammy_infra::downloader::{
-    DownloadError, DownloadManager, Downloader, LogFn, ProgressEvent, ProgressFn,
-};
+use hammy_engine::utils::{force_rmtree, py_trim, to_long_path};
+use hammy_infra::downloader::{DownloadError, DownloadManager, Downloader, LogFn, ProgressFn};
 use hammy_infra::uv_env::{run_subprocess_streaming, venv_python_path, UvEnv};
 use md5::Digest;
 
 use crate::services::config_store::update_config;
 use crate::services::env::app_root;
-use crate::services::installer::{
-    ensure_module_venv, EventPush, InstallSteps, DEFAULT_PYPI_MIRROR, NVIDIA_PYPI_URL, PYPI_MIRRORS,
-};
-use crate::services::py_compat::{
-    display_basename, tail_chars, trunc200, truthy, write_params_tempfile,
-};
+use crate::services::installer::{ensure_module_venv, install_progress, EventPush, InstallSteps};
+use crate::services::py_compat::{tail_chars, trunc200, truthy, write_params_tempfile};
 use crate::services::workspace_store::Mutate;
 
 // ═══ 路径常量 → 函数（Python :29-33 模块常量对位） ══════════════
@@ -431,7 +425,6 @@ pub fn install_dependencies(
     downloader: &Downloader,
     dl_mgr: &DownloadManager,
     device: &str,
-    site: &str,
     log_fn: Option<LogFn>,
     stop: Option<Arc<AtomicCancel>>,
     events: Option<EventPush>,
@@ -442,13 +435,6 @@ pub fn install_dependencies(
         }
     };
     let device = norm_device(device);
-    // Python: mir = PYPI_MIRRORS.get(site) or PYPI_MIRRORS[DEFAULT_PYPI_MIRROR]
-    let mir = PYPI_MIRRORS
-        .iter()
-        .find(|m| m.id == site)
-        .or_else(|| PYPI_MIRRORS.iter().find(|m| m.id == DEFAULT_PYPI_MIRROR))
-        .expect("DEFAULT_PYPI_MIRROR 必须在 PYPI_MIRRORS 内");
-    let pypi_url = mir.url;
     let ort_pkg = if device == "gpu" {
         "onnxruntime-gpu"
     } else {
@@ -457,6 +443,7 @@ pub fn install_dependencies(
     let steps = InstallSteps::new(4, events);
     let dyn_log: Option<&dyn Fn(&str)> = log_fn.as_ref().map(|a| a.as_ref() as &dyn Fn(&str));
     let stop_flag: Option<&dyn CancelFlag> = stop.as_ref().map(|a| a.as_ref() as &dyn CancelFlag);
+    let dbg = crate::services::installer::dbg_logger();
 
     let _ = std::fs::create_dir_all(to_long_path(ort_dir()));
 
@@ -465,18 +452,21 @@ pub fn install_dependencies(
         json!({"ok": false, "cancelled": true, "error": "安装已取消"})
     };
 
-    // ── 步骤 1：检测 UV ──
+    // ── 步骤 1：检测 UV 并测速选源 ──
     steps.push(1, 0.0);
-    log("━━ 步骤 1/4：检测 UV ━━");
-    let uv_path = match uv.ensure_uv(pypi_url, dyn_log, stop_flag) {
+    log("━━ 步骤 1/4：检测 UV 并测速选源 ━━");
+    let (uv_path, pypi_url) = uv.ensure_uv_and_mirror(dyn_log, dbg.as_deref(), stop_flag);
+    if stop_flag.is_some_and(|s| s.is_cancelled()) {
+        return cancelled(&log);
+    }
+    let uv_path = match uv_path {
         Some(p) => p,
-        None => {
-            if stop_flag.is_some_and(|s| s.is_cancelled()) {
-                return cancelled(&log);
-            }
-            return json!({"ok": false, "error": "UV 安装失败"});
-        }
+        None => return json!({"ok": false, "error": "UV 安装失败"}),
     };
+    if pypi_url.is_none() {
+        return json!({"ok": false, "error": "所有下载源均不可用，请检查网络"});
+    }
+    let pypi_url = pypi_url.unwrap_or_default();
     if stop_flag.is_some_and(|s| s.is_cancelled()) {
         return cancelled(&log);
     }
@@ -502,8 +492,7 @@ pub fn install_dependencies(
     // ── 步骤 3：安装依赖 ──
     steps.push(3, 0.0);
     log(&format!(
-        "━━ 步骤 3/4：安装 {ort_pkg} + numpy/tokenizers（{}）━━",
-        mir.name
+        "━━ 步骤 3/4：安装 {ort_pkg} + numpy/tokenizers ━━",
     ));
     // 换设备重装前先卸旧包（含 nvidia CUDA 库，未装时 uv 跳过并告警）
     let uninstall_cmd = vec![
@@ -564,7 +553,17 @@ pub fn install_dependencies(
 
     if device == "gpu" {
         // CUDA 运行库固定走 NVIDIA 源（通用镜像不装这些）
-        log("→ 安装 CUDA 运行库（NVIDIA 中国源）…");
+        log("→ 测速选择 NVIDIA 源…");
+        let nvidia_url = match uv.pick_nvidia_mirror(dyn_log, dbg.as_deref(), stop_flag) {
+            Some(u) => u,
+            None => {
+                if stop_flag.is_some_and(|s| s.is_cancelled()) {
+                    return cancelled(&log);
+                }
+                return json!({"ok": false, "error": "NVIDIA 源不可用，请检查网络"});
+            }
+        };
+        log("→ 安装 CUDA 运行库…");
         let cuda_cmd = vec![
             uv_path.to_string_lossy().to_string(),
             "pip".to_string(),
@@ -577,7 +576,7 @@ pub fn install_dependencies(
             "nvidia-curand".to_string(),
             "nvidia-cudnn-cu13".to_string(),
             "--index-url".to_string(),
-            NVIDIA_PYPI_URL.to_string(),
+            nvidia_url,
         ];
         let (rc, out) = run_subprocess_streaming(
             &cuda_cmd,
@@ -609,7 +608,12 @@ pub fn install_dependencies(
     log(&format!(
         "━━ 步骤 4/4：下载模型（{EMBED_TITLE} · {label}，魔搭）━━"
     ));
-    let progress_cb = make_install_progress(steps.clone(), log_fn.clone());
+    let progress_cb = install_progress(
+        steps.clone(),
+        log_fn.clone(),
+        4,
+        Arc::new(Mutex::new(-1_i64)),
+    );
     steps.push(4, 0.0);
     let dl = download_model(
         downloader,
@@ -657,51 +661,6 @@ pub fn install_dependencies(
     }
     log("━━ 全部完成 ━━");
     json!({"ok": true, "error": null})
-}
-
-/// Python `_install_progress` 对位（5% 去抖日志 + idx/count 步内分数，与 tagger 同构）。
-fn make_install_progress(steps: InstallSteps, log_fn: Option<LogFn>) -> ProgressFn {
-    let last_mark = Arc::new(Mutex::new(-1_i64));
-    Arc::new(move |ev: &ProgressEvent| match ev {
-        ProgressEvent::Progress {
-            file,
-            done,
-            total: Some(total),
-            pct: Some(pct),
-            idx,
-            count,
-            ..
-        } if *total > 0 => {
-            // Python: mark = int(ev["pct"] * 100 // 5)
-            let mark = ((*pct * 100.0) / 5.0).floor() as i64;
-            {
-                let mut last = last_mark.lock().unwrap_or_else(|e| e.into_inner());
-                if mark > *last {
-                    *last = mark;
-                    if let Some(f) = &log_fn {
-                        // Python: f"  {Path(ev['file']).name} {int(ev['pct'] * 100)}%"
-                        //         f"（{fmt_size(ev['done'])}/{fmt_size(ev['total'])}）"
-                        f(&format!(
-                            "  {} {}%（{}/{}）",
-                            display_basename(file),
-                            (*pct * 100.0) as i64,
-                            fmt_size(*done as f64),
-                            fmt_size(*total as f64),
-                        ));
-                    }
-                }
-            }
-            let idx = idx.unwrap_or(1) as f64;
-            let count = count.unwrap_or(1).max(1) as f64;
-            steps.push(4, (idx - 1.0 + pct) / count);
-        }
-        ProgressEvent::FileDone { idx, count, .. } | ProgressEvent::FileSkip { idx, count, .. } => {
-            let idx = idx.unwrap_or(0) as f64;
-            let count = count.unwrap_or(1).max(1) as f64;
-            steps.push(4, idx / count);
-        }
-        _ => {}
-    })
 }
 
 // ═══ 删除（Python remove_ort_embedding :271-294） ════════════════
@@ -1487,11 +1446,14 @@ pub fn get_rag_vec_status(exp: Option<&Value>) -> Value {
     status
 }
 
-/// 向量检索安装选项：运行设备（按 GPU 检测推荐）+ PyPI 镜像。
+/// 向量检索安装选项：运行设备（按 GPU 检测推荐）。
 pub fn get_rag_vec_mirrors() -> Value {
-    let mut info = crate::services::installer::get_mirror_groups(&["pypi"]);
     let gpu = hammy_infra::gpu::detect_gpu();
-    info["gpu"] = serde_json::to_value(&gpu).unwrap_or(Value::Null);
+    let mut info = serde_json::Map::new();
+    info.insert(
+        "gpu".to_string(),
+        serde_json::to_value(&gpu).unwrap_or(Value::Null),
+    );
     let has_gpu = gpu.has_nvidia;
     // onnxruntime-gpu 需 CUDA 13 驱动（≥580）
     let rec = if has_gpu && gpu.recommended == "cu132" {
@@ -1519,11 +1481,11 @@ pub fn get_rag_vec_mirrors() -> Value {
         {"id": "cpu", "name": "CPU（int8 模型）", "desc": "约 345MB",
          "recommended": rec == "cpu"},
     ]);
-    info
+    Value::Object(info)
 }
 
 /// 安装向量检索依赖（uv + venv + onnxruntime + 所选设备的模型文件）。
-pub fn install_rag_vec(device: &str, site: &str) -> Value {
+pub fn install_rag_vec(device: &str) -> Value {
     let Some(_g) = crate::services::gates::try_install_lock() else {
         return json!({"ok": false, "error": "已有模块正在安装，请等待完成后再试"});
     };
@@ -1535,7 +1497,6 @@ pub fn install_rag_vec(device: &str, site: &str) -> Value {
         &Downloader::new(),
         crate::services::gates::download_controls(),
         device,
-        site,
         Some(Arc::new(rag_log())),
         Some(stop_ref),
         EVENT_PUSH.read().unwrap().clone(),
@@ -2031,15 +1992,15 @@ mod tests {
         let mgr = DownloadManager::new();
         let stop = Arc::new(AtomicCancel::new());
         stop.cancel();
-        let r = install_dependencies(&uv, &dl, &mgr, "gpu", "sjtu", None, Some(stop), None);
+        let r = install_dependencies(&uv, &dl, &mgr, "gpu", None, Some(stop), None);
         assert_eq!(r["ok"], false);
         assert_eq!(r["cancelled"], true);
         assert_eq!(r["error"], "安装已取消");
     }
 
-    /// 设备名归一 + 镜像回退 + 假 uv 报「创建虚拟环境失败」（不触网）。
+    /// 设备名归一（不 panic）+ 取消即退出（假 uv 下测速立即取消，不触网）。
     #[test]
-    fn install_unknown_site_falls_back_and_venv_fails_with_fake_uv() {
+    fn install_unknown_device_normalized_and_cancel_exits() {
         let _wg = WorkerGuard::new();
         let _g = test_lock();
         let app = temp("iu_app");
@@ -2049,15 +2010,12 @@ mod tests {
         let uv = UvEnv::new(&app);
         let dl = Downloader::default();
         let mgr = DownloadManager::new();
-        let r = install_dependencies(&uv, &dl, &mgr, "weird", "unknown-site", None, None, None);
-        // 假 uv 无法创建 venv → 报「创建虚拟环境失败」（证明步骤 1 走默认镜像回退成功）
-        assert!(
-            r["error"]
-                .as_str()
-                .map(|s| s.starts_with("创建虚拟环境失败"))
-                .unwrap_or(false),
-            "r: {r}"
-        );
+        let stop = Arc::new(AtomicCancel::new());
+        stop.cancel();
+        let r = install_dependencies(&uv, &dl, &mgr, "weird", None, Some(stop), None);
+        assert_eq!(r["ok"], false);
+        assert_eq!(r["cancelled"], true);
+        assert_eq!(r["error"], "安装已取消");
     }
 
     #[test]

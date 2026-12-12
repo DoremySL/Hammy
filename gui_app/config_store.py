@@ -139,7 +139,7 @@ def _update_module_config(path, defaults: Dict[str, Any],
 def _tagger_defaults() -> Dict[str, Any]:
     """tagger 模块配置默认值（文件缺失/损坏时的兜底）。"""
     return {"enabled": False, "integration": False, "threshold": 0.75,
-            "general_count": 15, "precision": ""}
+            "general_count": 15, "backend": "trt", "precision": ""}
 
 
 def _transcribe_defaults() -> Dict[str, Any]:

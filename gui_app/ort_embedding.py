@@ -18,8 +18,8 @@ from batch_rename.utils import fmt_size
 from .env import APP_ROOT, PYTHON_EXE, make_logger
 from . import installer
 from .installer import (
-    PYPI_MIRRORS, DEFAULT_PYPI_MIRROR,
-    ensure_uv as _ensure_uv,
+    ensure_uv_and_mirror as _ensure_uv_and_mirror,
+    pick_nvidia_mirror as _pick_nvidia_mirror,
     run_subprocess_streaming as _run_subprocess_streaming,
     _terminate_proc,
     venv_python_path,
@@ -146,14 +146,11 @@ def _download_model(device: str,
 
 def install_dependencies(
     device: str = "gpu",
-    site: str = DEFAULT_PYPI_MIRROR,
     log_fn: Optional[Callable[[str], None]] = None,
     stop_event: Optional[threading.Event] = None,
 ) -> Dict[str, Any]:
-    """安装依赖并下载所选设备的模型文件（device: gpu/cpu，site: PyPI 站点 ID）。"""
+    """安装依赖并下载所选设备的模型文件（device: gpu/cpu）。"""
     device = _norm_device(device)
-    mir = PYPI_MIRRORS.get(site) or PYPI_MIRRORS[DEFAULT_PYPI_MIRROR]
-    pypi_url = mir["url"]
     ort_pkg = "onnxruntime-gpu" if device == "gpu" else "onnxruntime"
     steps = InstallSteps(4)
 
@@ -166,12 +163,14 @@ def install_dependencies(
         return None
 
     steps.push(1)
-    _log("━━ 步骤 1/4：检测 UV ━━", log_fn)
-    uv = _ensure_uv(pypi_url, log_fn, stop_event)
+    _log("━━ 步骤 1/4：检测 UV 并测速选源 ━━", log_fn)
+    uv, pypi_url = _ensure_uv_and_mirror(log_fn, stop_event)
     if r := _cancelled():
         return r
     if not uv:
         return {"ok": False, "error": "UV 安装失败"}
+    if not pypi_url:
+        return {"ok": False, "error": "所有下载源均不可用，请检查网络"}
 
     steps.push(2)
     _log("━━ 步骤 2/4：创建虚拟环境 ━━", log_fn)
@@ -188,7 +187,7 @@ def install_dependencies(
     _log("虚拟环境就绪", log_fn)
 
     steps.push(3)
-    _log(f"━━ 步骤 3/4：安装 {ort_pkg} + numpy/tokenizers（{mir['name']}）━━", log_fn)
+    _log(f"━━ 步骤 3/4：安装 {ort_pkg} + numpy/tokenizers ━━", log_fn)
     # 换设备重装前先卸旧包（含 nvidia CUDA 库，未装时 uv 跳过并告警）
     rc, out = _run_subprocess_streaming(
         [uv, "pip", "uninstall", "--python", venv_py,
@@ -212,12 +211,18 @@ def install_dependencies(
 
     if device == "gpu":
         # CUDA 运行库固定走 NVIDIA 源（通用镜像不装这些）
-        _log("→ 安装 CUDA 运行库（NVIDIA 中国源）…", log_fn)
+        _log("→ 测速选择 NVIDIA 源…", log_fn)
+        nvidia_url = _pick_nvidia_mirror(log_fn, stop_event)
+        if r := _cancelled():
+            return r
+        if not nvidia_url:
+            return {"ok": False, "error": "NVIDIA 源不可用，请检查网络"}
+        _log("→ 安装 CUDA 运行库…", log_fn)
         rc, out = _run_subprocess_streaming(
             [uv, "pip", "install", "--python", venv_py,
              "nvidia-cuda-runtime", "nvidia-cuda-nvrtc", "nvidia-cufft",
              "nvidia-curand", "nvidia-cudnn-cu13",
-             "--index-url", installer.NVIDIA_PYPI_URL],
+             "--index-url", nvidia_url],
             _INSTALL_TIMEOUT_SEC, log_fn, stop_event,
         )
         if r := _cancelled():

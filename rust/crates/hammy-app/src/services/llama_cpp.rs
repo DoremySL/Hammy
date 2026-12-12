@@ -14,7 +14,7 @@ use serde_json::{json, Map, Value};
 use hammy_engine::similarity::AtomicCancel;
 use hammy_engine::similarity::CancelFlag;
 use hammy_engine::subprocess::{register_subprocess, unregister_subprocess, RegistryKey};
-use hammy_infra::downloader::LogFn;
+use hammy_infra::downloader::{DownloadResult, LogFn};
 use hammy_infra::gguf::path_in_dir;
 
 use crate::services::config_store;
@@ -108,6 +108,16 @@ pub const STABLE_BUILD_TAG: &str = "b12359";
 pub const GITHUB_TAG_API: &str = "https://api.github.com/repos/ggml-org/llama.cpp/releases/tags/";
 /// Python: `GITHUB_API`（per_page=5：预发布版走列表取首个，通常为最新 b 号构建）
 pub const GITHUB_API: &str = "https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=5";
+/// 自动模式的加速站（GitHub 直连失败两次后按序尝试，不在安装弹窗显示）
+pub const AUTO_PROXIES: [&str; 5] = [
+    "https://ghproxy.felicity.land",
+    "https://cfgh.ikgy.top",
+    "https://ghgo.de5.net",
+    "https://gh.monlor.com",
+    "https://ghproxy.monkeyray.net",
+];
+/// 自动模式 GitHub 直连的轮数
+const AUTO_DIRECT_TRIES: usize = 2;
 
 /// Python `_CPU = 6`
 const CPU: i64 = 6;
@@ -973,7 +983,71 @@ fn walkdir_all(base: &Path) -> Vec<PathBuf> {
     out
 }
 
+/// 换源下载的提前退出原因。
+#[derive(Debug)]
+enum FallbackErr {
+    /// 用户取消
+    Cancelled,
+    /// 下载调用出错
+    Failed(String),
+}
+
+/// 按计划换源下载。plan = [(加速站, 轮数)]，空串 = GitHub 直连；每轮只补未完成的包，
+/// 全部完成或来源用尽后返回最后一轮结果。pass 负责实际下载一轮。
+fn download_with_fallback(
+    plan: &[(&str, usize)],
+    pending: &mut Vec<Value>,
+    log: &LogFn,
+    mut pass: impl FnMut(&[Value]) -> Result<DownloadResult, String>,
+) -> Result<DownloadResult, FallbackErr> {
+    let mut last = None;
+    'sources: for (i, &(src, passes)) in plan.iter().enumerate() {
+        for n in 0..passes {
+            let batch: Vec<Value> = pending
+                .iter()
+                .map(|e| {
+                    let mut e = e.clone();
+                    e["url"] = json!(proxy_url(src, e["url"].as_str().unwrap_or("")));
+                    e
+                })
+                .collect();
+            let res = pass(&batch).map_err(FallbackErr::Failed)?;
+            if res.cancelled {
+                return Err(FallbackErr::Cancelled);
+            }
+            if res.ok {
+                return Ok(res);
+            }
+            let failed: Vec<&str> = res.failed.iter().map(|f| f.file.as_str()).collect();
+            pending.retain(|e| failed.contains(&e["label"].as_str().unwrap_or("")));
+            let exhausted = pending.is_empty();
+            last = Some(res);
+            if exhausted {
+                // 磁盘空间不足等与源无关的错误：没有可补下的包
+                break 'sources;
+            }
+            if n + 1 < passes {
+                log("GitHub 直连失败，重试一次…");
+            }
+        }
+        let Some(&(next, _)) = plan.get(i + 1) else {
+            break;
+        };
+        log(&format!(
+            "{}下载失败，改用加速源 {next}…",
+            if src.is_empty() {
+                "GitHub 直连".to_string()
+            } else {
+                format!("加速源 {src}")
+            }
+        ));
+    }
+    last.ok_or_else(|| FallbackErr::Failed("没有可用下载源".to_string()))
+}
+
 /// 安装 llama.cpp：支持 manual / cuda-<ver> / vulkan / cpu。channel ∈ stable/pre。
+///
+/// proxy 为空 = 自动（GitHub 直连失败两次后依次换内置加速源），否则固定使用该加速站。
 pub fn install(
     build_sel: &str,
     log: Option<LogFn>,
@@ -1102,6 +1176,14 @@ pub fn install(
     let key = build_key(build);
     let pre_zip = dir.join(format!("_pre_{key}.zip"));
     let cu_zip = dir.join(format!("_cudart_{key}.zip"));
+    // (加速站, 轮数)，空串 = GitHub 直连；proxy 为空 = 自动
+    let plan: Vec<(&str, usize)> = if proxy.is_empty() {
+        std::iter::once(("", AUTO_DIRECT_TRIES))
+            .chain(AUTO_PROXIES.iter().map(|p| (*p, 1)))
+            .collect()
+    } else {
+        vec![(proxy.as_str(), 1)]
+    };
     let result = (|| -> Value {
         let btype = build.get("type").and_then(Value::as_str).unwrap_or("");
         let bver = build.get("ver").and_then(Value::as_str).unwrap_or("");
@@ -1119,7 +1201,7 @@ pub fn install(
         }
 
         let mut items: Vec<Value> = vec![json!({
-            "url": proxy_url(&proxy, build["precompiled_url"].as_str().unwrap_or("")),
+            "url": build["precompiled_url"].as_str().unwrap_or(""),
             "filename": pre_zip.file_name().map(|n| n.to_string_lossy()).unwrap_or_default(),
             "size": build.get("precompiled_size").cloned().unwrap_or(json!(0)),
             "label": "预编译",
@@ -1131,7 +1213,7 @@ pub fn install(
             .is_empty()
         {
             items.push(json!({
-                "url": proxy_url(&proxy, build["cudart_url"].as_str().unwrap_or("")),
+                "url": build["cudart_url"].as_str().unwrap_or(""),
                 "filename": cu_zip.file_name().map(|n| n.to_string_lossy()).unwrap_or_default(),
                 "size": build.get("cudart_size").cloned().unwrap_or(json!(0)),
                 "label": "cudart",
@@ -1177,21 +1259,25 @@ pub fn install(
         steps.push(2, 0.0);
         let dl = hammy_infra::downloader::Downloader::new();
         let cancel_ref = stop.as_deref().map(|s| s as &dyn CancelFlag);
-        let log_dl2 = Arc::clone(&log);
-        let r = match dl.download_urls_parallel(
-            &items,
-            &dir,
-            Some(Arc::new(move |m: &str| log_dl2(m))),
-            Some(progress_cb),
-            cancel_ref,
-        ) {
+        let mut pending = items;
+        let r = match download_with_fallback(&plan, &mut pending, &log, |batch| {
+            dl.download_urls_parallel(
+                batch,
+                &dir,
+                Some(Arc::clone(&log)),
+                Some(Arc::clone(&progress_cb)),
+                cancel_ref,
+                proxy.is_empty(),
+            )
+            .map_err(|e| e.to_string())
+        }) {
             Ok(r) => r,
+            Err(FallbackErr::Cancelled) => return cancelled_result(CANCELLED_ERR, &log),
             // Python：抛异常走外层 except →「安装失败」（不打印网络兜底指引）
-            Err(e) => return json!({"ok": false, "error": format!("安装失败: {e}")}),
+            Err(FallbackErr::Failed(e)) => {
+                return json!({"ok": false, "error": format!("安装失败: {e}")});
+            }
         };
-        if r.cancelled {
-            return cancelled_result(CANCELLED_ERR, &log);
-        }
         if !r.ok {
             let errs: Vec<String> = r.failed.iter().map(|f| f.error.clone()).collect::<Vec<_>>();
             // Python dict.fromkeys 去重保序
@@ -1207,7 +1293,9 @@ pub fn install(
                     "提示：当前加速代理站 {proxy} 可能已失效或暂时不稳定。"
                 ));
                 log("可用浏览器/搜索引擎搜索「GitHub 加速代理」查找最新可用地址，");
-                log("回到安装弹窗的「加速代理地址」中换一个再试；也可改用「GitHub 直连」或「手动安装」。");
+                log("回到安装弹窗的「加速代理地址」中换一个再试；也可改用「优先 GitHub 直连」或「手动安装」。");
+            } else {
+                log("GitHub 直连与内置加速源均下载失败：请稍后再试，或在安装弹窗手动填写加速代理地址。");
             }
             // Python 对位：errs join 后 or r.error or '未知错误'
             let errs = seen.join("；");
@@ -2308,6 +2396,41 @@ pub fn launch_llama(model_path: &str, params: &Value) -> Value {
     r
 }
 
+/// 启动 autostart 目标；成功记录 last_model。返回 launch 结果。
+fn launch_autostart(start_msg: &str, ok_msg: Option<&str>, fail_prefix: &str) -> Value {
+    let target = autostart_target();
+    push_log(start_msg, "info");
+    let params = autostart_params(&target);
+    let r = launch(
+        &target,
+        &params,
+        Some(llama_log_fn()),
+        Some(llama_server_log_fn()),
+    );
+    if r.get("ok").and_then(Value::as_bool) == Some(true) {
+        if let Some(msg) = ok_msg {
+            push_log(msg, "info");
+        }
+        // Python：_record_last_model(r.get("model") or target or "")
+        let model = r
+            .get("model")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&target)
+            .to_string();
+        record_last_model(&model);
+    } else {
+        push_log(
+            &format!(
+                "{fail_prefix}{}",
+                r.get("error").and_then(Value::as_str).unwrap_or("未知错误")
+            ),
+            "info",
+        );
+    }
+    r
+}
+
 /// 程序启动时按开关自动启动上次使用的模型（app.py 的 auto_run 段调用）。
 pub fn auto_run_llama() -> Value {
     let llama_cfg = config_store::load_llama_config();
@@ -2325,35 +2448,11 @@ pub fn auto_run_llama() -> Value {
     if st.get("running").and_then(Value::as_bool) == Some(true) {
         return json!({"ok": false, "skipped": "already_running"});
     }
-    let target = autostart_target();
-    push_log("检测到自动运行已开启，正在启动本地推理服务…", "info");
-    let params = autostart_params(&target);
-    let r = launch(
-        &target,
-        &params,
-        Some(llama_log_fn()),
-        Some(llama_server_log_fn()),
-    );
-    if r.get("ok").and_then(Value::as_bool) == Some(true) {
-        push_log("自动运行启动成功。", "info");
-        // Python：_record_last_model(r.get("model") or target or "")
-        let model = r
-            .get("model")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(&target)
-            .to_string();
-        record_last_model(&model);
-    } else {
-        push_log(
-            &format!(
-                "自动运行启动失败：{}",
-                r.get("error").and_then(Value::as_str).unwrap_or("未知错误")
-            ),
-            "info",
-        );
-    }
-    r
+    launch_autostart(
+        "检测到自动运行已开启，正在启动本地推理服务…",
+        Some("自动运行启动成功。"),
+        "自动运行启动失败：",
+    )
 }
 
 /// 「开始自动重命名」前置保障（本地推理集成模式）。
@@ -2375,37 +2474,11 @@ pub fn ensure_llama_running() -> Value {
     if st.get("ready").and_then(Value::as_bool) != Some(true) {
         return json!({"ok": false, "error": "llama.cpp 未安装，请先在扩展功能页安装"});
     }
-    let target = autostart_target();
-    push_log(
+    launch_autostart(
         "本地推理服务未运行，「开始自动重命名」触发自动启动…",
-        "info",
-    );
-    let params = autostart_params(&target);
-    let r = launch(
-        &target,
-        &params,
-        Some(llama_log_fn()),
-        Some(llama_server_log_fn()),
-    );
-    if r.get("ok").and_then(Value::as_bool) == Some(true) {
-        // Python：_record_last_model(r.get("model") or target or "")
-        let model = r
-            .get("model")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(&target)
-            .to_string();
-        record_last_model(&model);
-    } else {
-        push_log(
-            &format!(
-                "本地推理服务自动启动失败：{}",
-                r.get("error").and_then(Value::as_str).unwrap_or("未知错误")
-            ),
-            "info",
-        );
-    }
-    r
+        None,
+        "本地推理服务自动启动失败：",
+    )
 }
 
 /// 启动预案（Python `llama_launch_plan` 对位；llama 开启且已安装时返回编排参数）。
@@ -2981,5 +3054,291 @@ mod tests {
         assert_eq!(abs_dir(r"D:\abs\m"), r"D:\abs\m");
         crate::services::env::set_app_root_for_tests(std::env::current_dir().unwrap());
         let _ = std::fs::remove_dir_all(&app);
+    }
+
+    /// 【诊断·手动】真实网络：自动模式安装 CPU 版，装进临时应用根
+    /// （`cargo test -p hammy-app llama_install_auto_real_network -- --ignored --nocapture`）。
+    #[test]
+    #[ignore]
+    fn llama_install_auto_real_network() {
+        let _g = crate::services::test_util::test_lock();
+        let app = std::env::temp_dir().join(format!("llama_auto_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&app);
+        std::fs::create_dir_all(&app).unwrap();
+        crate::services::env::set_app_root_for_tests(app.clone());
+        crate::services::workspace_paths::set_workspace_root_for_tests(app.clone());
+        crate::services::workspace_store::reset_for_tests();
+        let (logs, log) = capture_logs();
+        let r = install("cpu", Some(log), "", None, None, "stable");
+        let _ = std::fs::remove_dir_all(&app);
+        crate::services::env::set_app_root_for_tests(std::env::current_dir().unwrap());
+        println!("install -> {r}");
+        for m in logs.lock().unwrap().iter() {
+            println!("LOG: {m}");
+        }
+        assert_eq!(r["ok"], json!(true), "真实网络下自动模式安装应成功");
+        assert!(
+            logs.lock()
+                .unwrap()
+                .iter()
+                .any(|m| m.starts_with("[完成] 安装完成")),
+            "{:?}",
+            logs.lock().unwrap()
+        );
+    }
+
+    // ═══ 换源下载计划（Python TestInstallAutoSources 对位） ══════════════
+
+    use hammy_infra::downloader::FailedEntry;
+
+    /// 每轮下载记录：(URL 列表, fail_fast)。
+    type Calls = std::sync::Mutex<Vec<(Vec<String>, bool)>>;
+
+    const ACC: [&str; 5] = [
+        "https://acc1",
+        "https://acc2",
+        "https://acc3",
+        "https://acc4",
+        "https://acc5",
+    ];
+
+    /// 自动模式计划：直连 AUTO_DIRECT_TRIES 轮 + 每个加速站 1 轮。
+    fn auto_plan() -> Vec<(&'static str, usize)> {
+        std::iter::once(("", AUTO_DIRECT_TRIES))
+            .chain(ACC.iter().map(|p| (*p, 1)))
+            .collect()
+    }
+
+    fn llama_items() -> Vec<Value> {
+        vec![
+            json!({"url": "http://x/pre.zip", "filename": "_pre.zip", "size": 1, "label": "预编译"}),
+            json!({"url": "http://x/cudart.zip", "filename": "_cudart.zip", "size": 1, "label": "cudart"}),
+        ]
+    }
+
+    /// 下载闭包：failed_urls 里的 URL 失败、其余成功；每轮记入 calls。
+    fn fake_pass<'a>(
+        failed_urls: &'a [&'a str],
+        fail_fast: bool,
+        calls: &'a Calls,
+    ) -> impl FnMut(&[Value]) -> Result<DownloadResult, String> + 'a {
+        move |batch: &[Value]| {
+            let url = |e: &Value| e["url"].as_str().unwrap_or_default().to_string();
+            let failed: Vec<FailedEntry> = batch
+                .iter()
+                .filter(|e| failed_urls.contains(&url(e).as_str()))
+                .map(|e| FailedEntry {
+                    file: e["label"].as_str().unwrap_or_default().to_string(),
+                    error: "reset".to_string(),
+                })
+                .collect();
+            calls
+                .lock()
+                .unwrap()
+                .push((batch.iter().map(url).collect(), fail_fast));
+            Ok(DownloadResult {
+                ok: failed.is_empty(),
+                downloaded: batch.len() - failed.len(),
+                failed,
+                cancelled: false,
+                dir: None,
+                error: None,
+            })
+        }
+    }
+
+    /// 跑一遍计划，返回 (结果, 各轮记录, 日志)。
+    fn run_plan(
+        plan: &[(&str, usize)],
+        failed_urls: &[&str],
+        fail_fast: bool,
+    ) -> (DownloadResult, Vec<(Vec<String>, bool)>, Vec<String>) {
+        let (logs, log) = capture_logs();
+        let calls = Calls::default();
+        let mut pending = llama_items();
+        let r = download_with_fallback(
+            plan,
+            &mut pending,
+            &log,
+            fake_pass(failed_urls, fail_fast, &calls),
+        )
+        .unwrap();
+        let logs = logs.lock().unwrap().clone();
+        (r, calls.into_inner().unwrap(), logs)
+    }
+
+    /// 收集日志的 LogFn 与其存储。
+    fn capture_logs() -> (Arc<std::sync::Mutex<Vec<String>>>, LogFn) {
+        let logs = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = Arc::clone(&logs);
+        (
+            logs,
+            Arc::new(move |m: &str| sink.lock().unwrap().push(m.to_string())),
+        )
+    }
+
+    fn run_auto(failed_urls: &[&str]) -> (DownloadResult, Vec<(Vec<String>, bool)>, Vec<String>) {
+        run_plan(&auto_plan(), failed_urls, true)
+    }
+
+    fn urls(calls: &[(Vec<String>, bool)]) -> Vec<Vec<String>> {
+        calls.iter().map(|(urls, _)| urls.clone()).collect()
+    }
+
+    #[test]
+    fn fallback_direct_success_single_pass() {
+        let (r, calls, logs) = run_auto(&[]);
+        assert!(r.ok);
+        assert_eq!(urls(&calls), [["http://x/pre.zip", "http://x/cudart.zip"]]);
+        assert!(calls[0].1);
+        assert!(logs.is_empty());
+    }
+
+    #[test]
+    fn fallback_direct_fails_twice_then_first_accelerator() {
+        let (r, calls, logs) = run_auto(&["http://x/pre.zip", "http://x/cudart.zip"]);
+        assert!(r.ok);
+        let both = ["http://x/pre.zip", "http://x/cudart.zip"];
+        assert_eq!(
+            urls(&calls),
+            [
+                both,
+                both,
+                [
+                    "https://acc1/http://x/pre.zip",
+                    "https://acc1/http://x/cudart.zip"
+                ]
+            ]
+        );
+        assert!(calls.iter().all(|(_, fail_fast)| *fail_fast));
+        assert_eq!(
+            logs,
+            [
+                "GitHub 直连失败，重试一次…",
+                "GitHub 直连下载失败，改用加速源 https://acc1…"
+            ]
+        );
+    }
+
+    #[test]
+    fn fallback_only_failed_archive_is_retried() {
+        let (r, calls, _) = run_auto(&["http://x/cudart.zip", "https://acc1/http://x/cudart.zip"]);
+        assert!(r.ok);
+        assert_eq!(
+            urls(&calls),
+            vec![
+                vec!["http://x/pre.zip", "http://x/cudart.zip"],
+                vec!["http://x/cudart.zip"],
+                vec!["https://acc1/http://x/cudart.zip"],
+                vec!["https://acc2/http://x/cudart.zip"],
+            ]
+        );
+    }
+
+    #[test]
+    fn fallback_all_sources_fail_in_order() {
+        let direct = ["http://x/pre.zip", "http://x/cudart.zip"];
+        let mut failed: Vec<String> = direct.iter().map(|u| u.to_string()).collect();
+        for acc in ACC {
+            failed.extend(direct.iter().map(|u| format!("{acc}/{u}")));
+        }
+        let failed: Vec<&str> = failed.iter().map(|s| s.as_str()).collect();
+        let (r, calls, logs) = run_auto(&failed);
+        assert!(!r.ok);
+        // 每轮首个 URL 去掉文件名即所用来源：直连两次 + 五个加速站各一次
+        let urls = urls(&calls);
+        let tried: Vec<&str> = urls
+            .iter()
+            .map(|batch| {
+                batch[0]
+                    .rsplit_once("http://x/")
+                    .unwrap()
+                    .0
+                    .trim_end_matches('/')
+            })
+            .collect();
+        assert_eq!(
+            tried,
+            [
+                "",
+                "",
+                "https://acc1",
+                "https://acc2",
+                "https://acc3",
+                "https://acc4",
+                "https://acc5"
+            ]
+        );
+        assert_eq!(logs.len(), 6);
+        assert_eq!(
+            logs[5],
+            "加速源 https://acc4下载失败，改用加速源 https://acc5…"
+        );
+    }
+
+    #[test]
+    fn fallback_manual_proxy_single_pass_without_fail_fast() {
+        let (r, calls, logs) = run_plan(
+            &[("https://p", 1)],
+            &[
+                "https://p/http://x/pre.zip",
+                "https://p/http://x/cudart.zip",
+            ],
+            false,
+        );
+        assert!(!r.ok);
+        assert_eq!(
+            urls(&calls),
+            [[
+                "https://p/http://x/pre.zip",
+                "https://p/http://x/cudart.zip"
+            ]]
+        );
+        assert!(!calls[0].1);
+        assert!(logs.is_empty());
+    }
+
+    #[test]
+    fn fallback_non_source_error_stops_switching() {
+        let (logs, log) = capture_logs();
+        let passes = std::sync::Mutex::new(0);
+        let mut pending = llama_items();
+        let r = download_with_fallback(&auto_plan(), &mut pending, &log, |_batch| {
+            *passes.lock().unwrap() += 1;
+            Ok(DownloadResult {
+                ok: false,
+                downloaded: 0,
+                failed: Vec::new(),
+                cancelled: false,
+                dir: None,
+                error: Some("磁盘空间不足：约需 1 GB，剩余 1 MB".to_string()),
+            })
+        })
+        .unwrap();
+        assert_eq!(*passes.lock().unwrap(), 1);
+        assert!(r.error.unwrap().contains("磁盘空间不足"));
+        assert!(logs.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn fallback_pass_error_and_cancel_propagate() {
+        let log: LogFn = Arc::new(|_m: &str| {});
+        let mut pending = llama_items();
+        let r = download_with_fallback(&auto_plan(), &mut pending, &log, |_batch| {
+            Err("boom".to_string())
+        });
+        assert!(matches!(r, Err(FallbackErr::Failed(ref e)) if e == "boom"));
+        let mut pending = llama_items();
+        let r = download_with_fallback(&auto_plan(), &mut pending, &log, |_batch| {
+            Ok(DownloadResult {
+                ok: false,
+                downloaded: 0,
+                failed: Vec::new(),
+                cancelled: true,
+                dir: None,
+                error: None,
+            })
+        });
+        assert!(matches!(r, Err(FallbackErr::Cancelled)));
     }
 }

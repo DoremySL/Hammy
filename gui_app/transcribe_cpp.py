@@ -11,9 +11,9 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 from batch_rename.utils import fmt_size
 from .env import APP_ROOT, PYTHON_EXE, FFMPEG_EXE, make_logger
 from .installer import (
-    PYPI_MIRRORS, DEFAULT_PYPI_MIRROR, UV_TIMEOUT_SEC,
+    UV_TIMEOUT_SEC,
     RC_CANCEL, RC_TIMEOUT,
-    ensure_uv as _ensure_uv,
+    ensure_uv_and_mirror as _ensure_uv_and_mirror,
     venv_python_path,
     run_subprocess_streaming as _run_subprocess_streaming,
     run_venv_script as _run_venv_script,
@@ -205,12 +205,10 @@ def _download_model(model_key: str,
         models_downloader.end_download()
 
 
-def install_dependencies(pypi_mirror: str = DEFAULT_PYPI_MIRROR,
-                         model: str = DEFAULT_MODEL,
+def install_dependencies(model: str = DEFAULT_MODEL,
                          log_fn: Optional[Callable[[str], None]] = None,
                          stop_event: Optional[threading.Event] = None) -> Dict[str, Any]:
     """安装 transcribe.cpp 全部依赖并下载所选模型。"""
-    pypi_url = PYPI_MIRRORS.get(pypi_mirror, PYPI_MIRRORS[DEFAULT_PYPI_MIRROR])["url"]
     TRANSCRIBE_DIR.mkdir(parents=True, exist_ok=True)
     if model not in TRANSCRIBE_MODELS:
         return {"ok": False, "error": f"未知模型: {model}"}
@@ -224,13 +222,15 @@ def install_dependencies(pypi_mirror: str = DEFAULT_PYPI_MIRROR,
 
     # ── 步骤 1 ──
     steps.push(1)
-    _log("━━ 步骤 1/4：检测 UV ━━", log_fn)
-    uv = _ensure_uv(pypi_url, log_fn, stop_event)
+    _log("━━ 步骤 1/4：检测 UV 并测速选源 ━━", log_fn)
+    uv, pypi_url = _ensure_uv_and_mirror(log_fn, stop_event)
     r = _cancelled()
     if r:
         return r
     if not uv:
         return {"ok": False, "error": "UV 安装失败"}
+    if not pypi_url:
+        return {"ok": False, "error": "所有下载源均不可用，请检查网络"}
 
     # ── 步骤 2 ──
     steps.push(2)

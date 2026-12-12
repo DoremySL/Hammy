@@ -11,7 +11,6 @@ from typing import Any, Dict, List, Optional, Tuple
 from ..config_store import (load_config, load_llama_config, load_llama_model_configs,
                             load_tagger_config, load_transcribe_config,
                             update_llama_config, update_tagger_config, update_transcribe_config)
-from ..installer import DEFAULT_PYPI_MIRROR, DEFAULT_TRT_SITE
 from ..js_push import js_pusher
 from ..workspace_paths import (LLAMA_CONFIG_FILE, TAGGER_TAGS_FILE,
                                TRANSCRIBE_SRT_DIR, TRANSCRIBE_TRANSCRIPTS_FILE)
@@ -177,9 +176,9 @@ class ExperimentalMixin:
         return status
 
     def get_rag_vec_mirrors(self) -> Dict[str, Any]:
-        """向量检索安装选项：运行设备（按 GPU 检测推荐）+ PyPI 镜像。"""
-        from ..installer import detect_gpu, get_mirror_groups
-        info = get_mirror_groups(["pypi"])
+        """向量检索安装选项：运行设备（按 GPU 检测推荐）。"""
+        from ..installer import detect_gpu
+        info: Dict[str, Any] = {}
         gpu = detect_gpu()
         info["gpu"] = gpu
         has_gpu = bool(gpu.get("has_nvidia"))
@@ -201,14 +200,13 @@ class ExperimentalMixin:
         ]
         return info
 
-    def install_rag_vec(self, device: str = "gpu",
-                        site: str = DEFAULT_PYPI_MIRROR) -> Dict[str, Any]:
+    def install_rag_vec(self, device: str = "gpu") -> Dict[str, Any]:
         """安装向量检索依赖（uv + venv + onnxruntime + 所选设备的模型文件）。"""
         from ..ort_embedding import install_dependencies
         with _install_slot() as ok:
             if not ok:
                 return {"ok": False, "error": "已有模块正在安装，请等待完成后再试"}
-            r = install_dependencies(device=device, site=site,
+            r = install_dependencies(device=device,
                                      log_fn=_push_log,
                                      stop_event=_install_stop_event)
             if r.get("ok"):
@@ -254,18 +252,18 @@ class ExperimentalMixin:
         return {"ok": True, "enabled": enabled}
 
     def get_tagger_mirrors(self) -> Dict[str, Any]:
-        """获取 Hammy-tagger 安装选项（版本/站点/GPU 检测）。"""
+        """获取 Hammy-tagger 安装选项（GPU 检测）。"""
         from ..tagger import get_mirrors_info
         return get_mirrors_info()
 
-    def install_tagger(self, site: str = DEFAULT_TRT_SITE) -> Dict[str, Any]:
-        """安装 Hammy-tagger 依赖（uv + venv + tensorrt + 模型下载 + TRT 引擎构建）。"""
+    def install_tagger(self, backend: str = "trt") -> Dict[str, Any]:
+        """安装 Hammy-tagger 依赖（TRT / WebGPU / CPU）。"""
         from ..tagger import install_dependencies
 
         with _install_slot() as ok:
             if not ok:
                 return {"ok": False, "error": "已有模块正在安装，请等待完成后再试"}
-            r = install_dependencies(site=site, log_fn=_push_log,
+            r = install_dependencies(backend=backend, log_fn=_push_log,
                                      stop_event=_install_stop_event)
             if r.get("ok"):
                 self._auto_clean_uv_cache()
@@ -626,20 +624,14 @@ class ExperimentalMixin:
         update_transcribe_config(lambda c: c.update(enabled=enabled))
         return {"ok": True, "enabled": enabled}
 
-    def get_transcribe_mirrors(self) -> Dict[str, Any]:
-        """获取语音转写安装可选镜像。"""
-        from ..installer import get_mirror_groups
-        return get_mirror_groups(["pypi"])
-
-    def install_transcribe(self, pypi_mirror: str = DEFAULT_PYPI_MIRROR,
-                           model: str = "whisper-turbo") -> Dict[str, Any]:
+    def install_transcribe(self, model: str = "whisper-turbo") -> Dict[str, Any]:
         """安装语音转写依赖并下载所选模型。"""
         from ..transcribe_cpp import install_dependencies
 
         with _install_slot() as ok:
             if not ok:
                 return {"ok": False, "error": "已有模块正在安装，请等待完成后再试"}
-            r = install_dependencies(pypi_mirror=pypi_mirror, model=model,
+            r = install_dependencies(model=model,
                                      log_fn=_push_log,
                                      stop_event=_install_stop_event)
             if r.get("ok"):
