@@ -986,11 +986,18 @@
   .mirror-opt .mirror-url-input{flex:1 1 100%;width:auto;margin-top:4px}
 
   /* ── 模型下载弹窗 ── */
-  .hf-dialog{width:min(700px,94vw)!important}
+  .hf-dialog{width:min(700px,94vw)!important;max-height:90vh;overflow-y:auto}
   .hf-hint{font-size:12.5px;color:var(--faint);text-align:center;padding:26px 10px}
   .hf-search-row{display:flex;gap:8px;align-items:center}
   .hf-search-widget{flex:1;min-width:0}
   .hf-search-widget input,.hf-search-widget input:focus{width:auto;flex:1;min-width:0;transition:none}
+  .hf-recs{display:flex;flex-direction:column;gap:4px}
+  .hf-recs-title{font-size:11.5px;font-weight:700;color:var(--muted);letter-spacing:.3px}
+  .hf-recs .wm-list{margin:0;gap:6px}
+  .hf-recs .wm-row{padding:4px 10px}
+  .hf-recs .wm-name{gap:6px}
+  .hf-rec-desc{font-size:11.5px;font-weight:400;color:var(--muted)}
+  .hf-recs .hf-rec-btn{padding:0;width:28px;height:28px;flex:none;box-shadow:none}
   .hf-results{max-height:46vh;overflow-y:auto;display:flex;flex-direction:column;gap:6px;text-align:left}
   .hf-result{padding:9px 12px;border:1px solid var(--border);border-radius:var(--r-md);cursor:pointer;
     background:var(--panel-2);transition:.15s}

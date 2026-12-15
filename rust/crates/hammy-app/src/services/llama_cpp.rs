@@ -15,7 +15,7 @@ use hammy_engine::similarity::AtomicCancel;
 use hammy_engine::similarity::CancelFlag;
 use hammy_engine::subprocess::{register_subprocess, unregister_subprocess, RegistryKey};
 use hammy_infra::downloader::{DownloadResult, LogFn};
-use hammy_infra::gguf::path_in_dir;
+use hammy_infra::gguf::{path_in_dir, same_path};
 
 use crate::services::config_store;
 use crate::services::env::app_root;
@@ -102,8 +102,8 @@ pub fn get_models_dir() -> PathBuf {
 }
 
 /// Python 稳定版渠道（win 构建挂在对应 b 号构建上；升级正式版时同步改两个常量）。
-pub const STABLE_VERSION: &str = "v1.0.0";
-pub const STABLE_BUILD_TAG: &str = "b12359";
+pub const STABLE_VERSION: &str = "v1.1.1";
+pub const STABLE_BUILD_TAG: &str = "b12977";
 /// Python: `GITHUB_TAG_API`——按 tag 取稳定构建 release。
 pub const GITHUB_TAG_API: &str = "https://api.github.com/repos/ggml-org/llama.cpp/releases/tags/";
 /// Python: `GITHUB_API`（per_page=5：预发布版走列表取首个，通常为最新 b 号构建）
@@ -119,25 +119,22 @@ pub const AUTO_PROXIES: [&str; 5] = [
 /// 自动模式 GitHub 直连的轮数
 const AUTO_DIRECT_TRIES: usize = 2;
 
-/// Python `_CPU = 6`
-const CPU: i64 = 6;
-
 /// 默认启动参数（Python `DEFAULTS` 字面量序 = JSON 键序契约）。
 pub fn defaults() -> Value {
     json!({
         "host": "127.0.0.1",
         "port": 8080,
-        "threads": CPU,
-        "threads_batch": CPU,
-        "ngl": 999,
-        "ctx": 10240,
+        "threads": -1,
+        "threads_batch": -1,
+        "ngl": "all",
+        "ctx": 40960,
         "batch": 4096,
         "ubatch": 512,
         "npredict": -1,
-        "parallel": 1,
+        "parallel": 4,
         "timeout": 1200,
-        "kv_quant": "q8_0",
-        "kv_preset": "",
+        "kv_quant": "",
+        "kv_preset": "kv_unified",
         "reasoning_mode": "off",
         "load_mode": "none",
         "image_min_tokens": "",
@@ -574,47 +571,9 @@ pub fn get_latest_release_assets(
 
 // ═══ 模型扫描（infra gguf 复用 + 包装） ══════════════════════════════
 
-/// Python `_find_draft_model` 对位（mtp 开头 .gguf 取体积最小，平局按路径序；
-/// stat 失败逐个跳过）。
+/// Python `_find_draft_model` 对位（infra 扫描模型目录子树及上一级目录）。
 pub fn find_draft_model(model_path: &Path) -> Option<PathBuf> {
-    // Python Path("m.gguf").parent == Path(".")：裸文件名退化为当前目录
-    let dir = match model_path.parent() {
-        Some(p) if p.as_os_str().is_empty() => PathBuf::from("."),
-        Some(p) => p.to_path_buf(),
-        None => return None,
-    };
-    let mut candidates: Vec<(u64, String, PathBuf)> = Vec::new();
-    let mut stack = vec![dir];
-    while let Some(d) = stack.pop() {
-        let Ok(rd) = std::fs::read_dir(&d) else {
-            continue;
-        };
-        let mut entries: Vec<_> = rd.flatten().collect();
-        entries.sort_by_key(|e| e.file_name());
-        for e in entries {
-            let p = e.path();
-            if p.is_dir() {
-                stack.push(p);
-                continue;
-            }
-            let is_gguf = p
-                .extension()
-                .map(|x| x.eq_ignore_ascii_case("gguf"))
-                .unwrap_or(false);
-            let name = p
-                .file_name()
-                .map(|n| n.to_string_lossy().to_lowercase())
-                .unwrap_or_default();
-            if is_gguf && name.starts_with("mtp") && p.is_file() {
-                if let Ok(st) = p.metadata() {
-                    candidates.push((st.len(), p.to_string_lossy().to_string(), p));
-                }
-            }
-        }
-    }
-    // Python min((size, str(p), p))：体积优先，平局按路径字符串序
-    candidates.sort();
-    candidates.into_iter().next().map(|(_, _, p)| p)
+    hammy_infra::gguf::find_draft_model(model_path)
 }
 
 /// 扫描模型文件夹下的 .gguf（infra gguf 复用，指纹缓存与磁盘缓存同源）。
@@ -676,6 +635,13 @@ pub fn model_config_updates(params: &Value) -> (String, Value) {
     (model, Value::Object(updates))
 }
 
+/// 按路径（大小写/分隔符不敏感）取 per-model 配置。
+pub(crate) fn model_cfg_by_path<'a>(cfgs: &'a Value, path: &str) -> Option<&'a Value> {
+    let obj = cfgs.as_object()?;
+    obj.get(path)
+        .or_else(|| obj.iter().find(|(k, _)| same_path(k, path)).map(|(_, v)| v))
+}
+
 /// 把提交参数合并进指定模型的 per-model 配置。
 pub fn apply_model_configs(params: &Value) -> bool {
     let (model, updates) = model_config_updates(params);
@@ -693,11 +659,16 @@ pub fn apply_model_configs(params: &Value) -> bool {
         if !mcfgs.is_object() {
             *mcfgs = json!({});
         }
-        let entry = mcfgs
-            .as_object_mut()
-            .unwrap()
-            .entry(model_key.clone())
-            .or_insert_with(|| json!({}));
+        let obj = mcfgs.as_object_mut().unwrap();
+        let old_key = obj.keys().find(|k| same_path(k, &model_key)).cloned();
+        if let Some(old_key) = old_key {
+            if old_key != model_key {
+                if let Some(entry) = obj.remove(&old_key) {
+                    obj.insert(model_key.clone(), entry);
+                }
+            }
+        }
+        let entry = obj.entry(model_key.clone()).or_insert_with(|| json!({}));
         for (k, v) in upd_obj {
             if v.is_null() {
                 if let Some(e) = entry.as_object_mut() {
@@ -728,12 +699,17 @@ pub fn ensure_model_configs(models: &[hammy_infra::gguf::ModelEntry]) -> Value {
     let mcfgs = config_store::load_llama_model_configs();
     let missing: Vec<String> = by_path
         .iter()
-        .filter(|p| mcfgs.get(p.as_str()).is_none())
+        .filter(|p| model_cfg_by_path(&mcfgs, p.as_str()).is_none())
         .cloned()
         .collect();
     if !missing.is_empty() {
         let llama = config_store::load_llama_config();
-        let ctx_default = defaults()["ctx"].clone();
+        let default_ctx = py_int(defaults().get("ctx"), 0);
+        let ctx_by_path: HashMap<&str, i64> = models
+            .iter()
+            .filter(|m| !m.path.is_empty())
+            .map(|m| (m.path.as_str(), m.ctx))
+            .collect();
         let missing = missing.clone();
         let _ = config_store::update_llama_model_configs(|inner| {
             for p in &missing {
@@ -745,7 +721,13 @@ pub fn ensure_model_configs(models: &[hammy_infra::gguf::ModelEntry]) -> Value {
                         }
                     }
                 }
-                entry.insert("ctx".to_string(), ctx_default.clone());
+                let mctx = ctx_by_path.get(p.as_str()).copied().unwrap_or(0);
+                let ctx = if mctx > 0 {
+                    default_ctx.min(mctx)
+                } else {
+                    default_ctx
+                };
+                entry.insert("ctx".to_string(), json!(ctx));
                 // Python: entry.pop("n_cpu_moe", None); entry.pop("moe_cache_mib", None)
                 entry.remove("n_cpu_moe");
                 entry.remove("moe_cache_mib");
@@ -1219,39 +1201,50 @@ pub fn install(
                 "label": "cudart",
             }));
         }
-        let last_pct = Arc::new(Mutex::new(-1i64));
+        let total_bytes: u64 = items.iter().map(|e| e["size"].as_u64().unwrap_or(0)).sum();
+        // (本轮待下字节, 上次日志百分比)
+        let dl_state = Arc::new(Mutex::new((total_bytes, -1i64)));
         let log_dl = Arc::clone(&log);
         let progress_cb: hammy_infra::downloader::ProgressFn = {
-            let last_pct = Arc::clone(&last_pct);
+            let dl_state = Arc::clone(&dl_state);
             let steps = steps.clone();
             Arc::new(move |ev: &hammy_infra::downloader::ProgressEvent| {
                 if let hammy_infra::downloader::ProgressEvent::Progress {
                     done, total, pct, ..
                 } = ev
                 {
-                    if let (Some(total), Some(pct)) = (total, pct) {
-                        if *total > 0 {
-                            let cur = (pct * 100.0) as i64;
-                            // 锁内只做比较赋值；用户回调（log/progress）不持锁
-                            let should_log = {
-                                let mut lp = last_pct.lock().unwrap_or_else(|e| e.into_inner());
-                                if cur > *lp {
-                                    *lp = cur;
-                                    true
-                                } else {
-                                    false
-                                }
-                            };
-                            if should_log {
-                                log_dl(&format!(
-                                    "  下载中 {cur}%（{}/{} MB）",
-                                    done / (1024 * 1024),
-                                    total / (1024 * 1024)
-                                ));
-                            }
-                            steps.push(2, *pct);
-                        }
+                    let (Some(total), Some(pct)) = (total, pct) else {
+                        return;
+                    };
+                    if *total == 0 {
+                        return;
                     }
+                    // 全局进度：已完成包字节 + 本轮已下载字节
+                    let (done, total, pct, should_log) = {
+                        let mut st = dl_state.lock().unwrap_or_else(|e| e.into_inner());
+                        let (pending, last) = *st;
+                        let (d, t, p) = if total_bytes > 0 {
+                            let d = total_bytes.saturating_sub(pending).saturating_add(*done);
+                            (d, total_bytes, (d as f64 / total_bytes as f64).min(1.0))
+                        } else {
+                            (*done, *total, *pct)
+                        };
+                        let cur = (p * 100.0) as i64;
+                        let should_log = cur > last;
+                        if should_log {
+                            st.1 = cur;
+                        }
+                        (d, t, p, should_log)
+                    };
+                    if should_log {
+                        let cur = (pct * 100.0) as i64;
+                        log_dl(&format!(
+                            "  下载中 {cur}%（{}/{} MB）",
+                            done / (1024 * 1024),
+                            total / (1024 * 1024)
+                        ));
+                    }
+                    steps.push(2, pct);
                 }
             })
         };
@@ -1260,7 +1253,12 @@ pub fn install(
         let dl = hammy_infra::downloader::Downloader::new();
         let cancel_ref = stop.as_deref().map(|s| s as &dyn CancelFlag);
         let mut pending = items;
+        let pass_state = Arc::clone(&dl_state);
         let r = match download_with_fallback(&plan, &mut pending, &log, |batch| {
+            let pending_bytes: u64 = batch.iter().map(|e| e["size"].as_u64().unwrap_or(0)).sum();
+            if let Ok(mut st) = pass_state.lock() {
+                st.0 = pending_bytes;
+            }
             dl.download_urls_parallel(
                 batch,
                 &dir,
@@ -1489,7 +1487,7 @@ fn py_truthy(v: &Value) -> bool {
 }
 
 /// 构造 llama-server argv（Python `_build_args` 逐分支对位）。
-pub fn build_args(model_path: &Path, p: &Value, layers: i64) -> Vec<String> {
+pub fn build_args(model_path: &Path, p: &Value, layers: i64, nextn: i64) -> Vec<String> {
     let num = |key: &str, default: i64| py_int(p.get(key), default);
     // Python 对位 str(p.get(key, default) or "")：键缺失 → default，falsy → 空串
     let get_s = |key: &str, default: &str| -> String {
@@ -1517,11 +1515,23 @@ pub fn build_args(model_path: &Path, p: &Value, layers: i64) -> Vec<String> {
         }
     };
 
-    // ngl == 层数时视为「全量卸载」改写 999（llama.cpp 卸载单位是 N+1 个）
-    let mut ngl = num("ngl", 999);
-    if ngl > 0 && layers > 0 && ngl == layers {
-        ngl = 999;
-    }
+    // 满层传 all：llama.cpp 卸载单位含输出层，传具体层数会留下块 0
+    let ngl_raw = match p.get("ngl") {
+        None | Some(Value::Null) => defaults()["ngl"].clone(),
+        Some(Value::String(s)) if s.is_empty() => defaults()["ngl"].clone(),
+        Some(v) => v.clone(),
+    };
+    let ngl_raw = value_to_string(&ngl_raw).trim().to_lowercase();
+    let ngl_arg = if ngl_raw == "all" {
+        "all".to_string()
+    } else {
+        let ngl = py_int(p.get("ngl"), 0);
+        if layers > 0 && ngl >= layers {
+            "all".to_string()
+        } else {
+            ngl.to_string()
+        }
+    };
 
     let mut args: Vec<String> = vec![
         "-m".into(),
@@ -1534,13 +1544,13 @@ pub fn build_args(model_path: &Path, p: &Value, layers: i64) -> Vec<String> {
         "--port".into(),
         num("port", 8080).to_string(),
         "-t".into(),
-        num("threads", CPU).to_string(),
+        num("threads", -1).to_string(),
         "-tb".into(),
-        num("threads_batch", CPU).to_string(),
+        num("threads_batch", -1).to_string(),
         "-ngl".into(),
-        ngl.to_string(),
+        ngl_arg,
         "-c".into(),
-        num("ctx", 10240).to_string(),
+        num("ctx", 40960).to_string(),
         "-b".into(),
         num("batch", 4096).to_string(),
         "-ub".into(),
@@ -1548,27 +1558,22 @@ pub fn build_args(model_path: &Path, p: &Value, layers: i64) -> Vec<String> {
         "-n".into(),
         num("npredict", -1).to_string(),
         "-np".into(),
-        num("parallel", 1).to_string(),
+        num("parallel", 4).to_string(),
         "--timeout".into(),
         num("timeout", 1200).to_string(),
     ];
-    // 缓存预设：空 = 不传参
-    let kv_preset = get_s("kv_preset", "").trim().to_string();
+    // 缓存预设：统一 KV / 连续批处理提速 / 关闭统一 KV
+    let kv_preset = get_s("kv_preset", "kv_unified").trim().to_string();
     match kv_preset.as_str() {
         "kv_unified" => args.push("--kv-unified".into()),
         "disable_reuse" => args.extend([
-            "--cache-ram".into(),
-            "0".into(),
-            "--ctx-checkpoints".into(),
-            "0".into(),
-        ]),
-        "kv_unified_disable_reuse" => args.extend([
             "--kv-unified".into(),
             "--cache-ram".into(),
             "0".into(),
             "--ctx-checkpoints".into(),
             "0".into(),
         ]),
+        "no_kv_unified" => args.push("--no-kv-unified".into()),
         _ => {}
     }
     // MoE：前 N 个专家层权重留在 CPU（0 = 不启用）
@@ -1614,7 +1619,7 @@ pub fn build_args(model_path: &Path, p: &Value, layers: i64) -> Vec<String> {
         ]),
     }
     // KV 缓存量化；空 = 不传参
-    let kv = get_s("kv_quant", "q8_0").trim().to_lowercase();
+    let kv = get_s("kv_quant", "").trim().to_lowercase();
     if !kv.is_empty() {
         args.extend([
             "--cache-type-k".into(),
@@ -1623,27 +1628,28 @@ pub fn build_args(model_path: &Path, p: &Value, layers: i64) -> Vec<String> {
             kv,
         ]);
     }
-    // mmproj：空时自动检测关闭则显式 --no-mmproj（防新版 llama-server 自动加载）
+    // mmproj：显式指定时传参，auto 检测在 launch 中处理
     let mmproj = p.get("mmproj").and_then(Value::as_str).unwrap_or("");
     if !mmproj.is_empty() {
         args.extend(["--mmproj".into(), mmproj.to_string()]);
         if p.get("no_mmproj_offload").map(py_truthy).unwrap_or(false) {
             args.push("--no-mmproj-offload".into());
         }
-    } else if !p.get("mmproj_auto").map(py_truthy).unwrap_or(true) {
-        args.push("--no-mmproj".into());
     }
-    // MTP 投机解码：1-5 启用；同目录有 mtp 草稿模型时附加 --model-draft
+    // MTP 投机解码：模型含内嵌 NextN 层或有 mtp 草稿模型时才启用
     let spec = get_s("spec_draft_n", "").trim().to_string();
     if matches!(spec.as_str(), "1" | "2" | "3" | "4" | "5") {
-        args.extend([
-            "--spec-type".into(),
-            "draft-mtp".into(),
-            "--spec-draft-n-max".into(),
-            spec,
-        ]);
-        if let Some(draft) = find_draft_model(model_path) {
-            args.extend(["--model-draft".into(), py_path_str(&draft)]);
+        let draft = find_draft_model(model_path);
+        if nextn > 0 || draft.is_some() {
+            args.extend([
+                "--spec-type".into(),
+                "draft-mtp".into(),
+                "--spec-draft-n-max".into(),
+                spec,
+            ]);
+            if let Some(draft) = draft {
+                args.extend(["--model-draft".into(), py_path_str(&draft)]);
+            }
         }
     }
     // extra_args：前端传 argv 列表（可嵌套）；兜底非列表按空格拆分
@@ -1899,12 +1905,22 @@ pub fn launch(
             return json!({"ok": false, "error": "检测到多个模型，请先在参数面板选择具体模型"});
         }
     }
-    let mp = PathBuf::from(&chosen);
+    let mut mp = PathBuf::from(&chosen);
     if !mp.is_file() {
         return json!({"ok": false, "error": format!("模型文件不存在: {chosen}")});
     }
     // Python 侧统一用 str(mp)（分隔符归一为 `\`）做 scan 查找、argv 与状态记录
-    let mp_str = py_path_str(&mp);
+    let mut mp_str = py_path_str(&mp);
+    // 统一使用扫描条目的规范路径，避免配置查找/记录因大小写或分隔符 miss
+    let entry = scan_models(None, false)
+        .into_iter()
+        .find(|m| same_path(&m.path, &mp_str));
+    if let Some(m) = &entry {
+        if !m.path.is_empty() && Path::new(&m.path).is_file() {
+            mp = PathBuf::from(&m.path);
+            mp_str = m.path.clone();
+        }
+    }
 
     // 参数合并：DEFAULTS + 非 None 的提交值
     let mut merged = defaults();
@@ -1927,14 +1943,20 @@ pub fn launch(
         }
     }
 
-    // ngl=999 改写需要层数：优先 scan 缓存，未命中再读 GGUF 头
-    let layers = scan_models(None, false)
-        .iter()
-        .find(|m| m.path == mp_str)
+    // ngl 满层 / ctx 截断 / nextn 需要扫描信息：优先缓存，未命中再读 GGUF 头
+    let layers = entry
+        .as_ref()
         .map(|m| m.layers)
         .filter(|l| *l > 0)
         .unwrap_or_else(|| model_layers(&mp));
-    let args = build_args(&mp, &merged, layers);
+    let nextn = entry.as_ref().map(|m| m.nextn).unwrap_or(0);
+    if let Some(m) = &entry {
+        if m.ctx > 0 {
+            let ctx = py_int(merged.get("ctx"), py_int(defaults().get("ctx"), 0));
+            merged["ctx"] = json!(ctx.min(m.ctx));
+        }
+    }
+    let args = build_args(&mp, &merged, layers, nextn);
     // Python: cmd = [str(exe)] + args
     let mut cmd: Vec<String> = vec![py_path_str(&exe)];
     cmd.extend(args);
@@ -2262,8 +2284,8 @@ fn autostart_params(target: &str) -> Value {
             }
         }
     }
-    let mcfg = config_store::load_llama_model_configs()
-        .get(target)
+    let mcfgs = config_store::load_llama_model_configs();
+    let mcfg = model_cfg_by_path(&mcfgs, target)
         .cloned()
         .unwrap_or(Value::Null);
     if let Some(obj) = mcfg.as_object() {
@@ -2292,8 +2314,8 @@ pub fn get_llama_status() -> Value {
         .filter(|s| !s.is_empty())
         .or_else(|| llama_cfg.get("model").and_then(Value::as_str))
         .unwrap_or("");
-    let model_parallel = config_store::load_llama_model_configs()
-        .get(target)
+    let mcfgs = config_store::load_llama_model_configs();
+    let model_parallel = model_cfg_by_path(&mcfgs, target)
         .and_then(|m| m.get("parallel").cloned())
         .filter(|v| !v.is_null());
     let mut config = defaults();
@@ -2504,7 +2526,11 @@ pub fn llama_launch_plan() -> Option<Value> {
         }
     }
     let port = safe_cfg_int(params.get("port"), 8080);
-    let parallel = safe_cfg_int(params.get("parallel"), 1).max(1);
+    let parallel = safe_cfg_int(
+        params.get("parallel"),
+        py_int(defaults().get("parallel"), 4),
+    )
+    .max(1);
     let host = local_host(
         params
             .get("host")
@@ -2832,7 +2858,7 @@ mod tests {
     fn build_args_defaults_match_python() {
         // Python _build_args(Path("m.gguf"), DEFAULTS) 逐参数
         let p = defaults();
-        let args = build_args(Path::new("m.gguf"), &p, 0);
+        let args = build_args(Path::new("m.gguf"), &p, 0, 0);
         assert_eq!(
             args,
             vec![
@@ -2843,13 +2869,13 @@ mod tests {
                 "--port",
                 "8080",
                 "-t",
-                "6",
+                "-1",
                 "-tb",
-                "6",
+                "-1",
                 "-ngl",
-                "999",
+                "all",
                 "-c",
-                "10240",
+                "40960",
                 "-b",
                 "4096",
                 "-ub",
@@ -2857,9 +2883,10 @@ mod tests {
                 "-n",
                 "-1",
                 "-np",
-                "1",
+                "4",
                 "--timeout",
                 "1200",
+                "--kv-unified",
                 // load_mode 默认 "none" 在白名单内 → 照传（Python 同）
                 "--load-mode",
                 "none",
@@ -2867,30 +2894,30 @@ mod tests {
                 "off",
                 "--reasoning-budget",
                 "0",
-                "--cache-type-k",
-                "q8_0",
-                "--cache-type-v",
-                "q8_0",
             ]
         );
     }
 
     #[test]
-    fn build_args_ngl_equals_layers_rewrites_999() {
+    fn build_args_ngl_uses_all_for_full_layers() {
         let mut p = defaults();
         p["ngl"] = json!(32);
-        let args = build_args(Path::new("m.gguf"), &p, 32);
+        let args = build_args(Path::new("m.gguf"), &p, 32, 0);
         let i = args.iter().position(|a| a == "-ngl").unwrap();
-        assert_eq!(args[i + 1], "999");
-        let args = build_args(Path::new("m.gguf"), &p, 0);
+        assert_eq!(args[i + 1], "all");
+        p["ngl"] = json!(20);
+        let args = build_args(Path::new("m.gguf"), &p, 32, 0);
         let i = args.iter().position(|a| a == "-ngl").unwrap();
-        assert_eq!(args[i + 1], "32");
+        assert_eq!(args[i + 1], "20");
+        let args = build_args(Path::new("m.gguf"), &p, 0, 0);
+        let i = args.iter().position(|a| a == "-ngl").unwrap();
+        assert_eq!(args[i + 1], "20");
     }
 
     #[test]
     fn build_args_kv_preset_and_extras() {
         let mut p = defaults();
-        p["kv_preset"] = json!("kv_unified_disable_reuse");
+        p["kv_preset"] = json!("disable_reuse");
         p["extra_args"] = json!(["--verbose", ["--device", " cuda:0 "]]);
         p["alias"] = json!("我的模型");
         p["reasoning_mode"] = json!("low");
@@ -2902,7 +2929,7 @@ mod tests {
         p["spec_draft_n"] = json!("2");
         p["mmproj"] = json!(r"D:\m\mm.gguf");
         p["no_mmproj_offload"] = json!(true);
-        let args = build_args(Path::new("m.gguf"), &p, 0);
+        let args = build_args(Path::new("m.gguf"), &p, 0, 1);
         let s = args.join(" ");
         assert!(s.contains("--kv-unified --cache-ram 0 --ctx-checkpoints 0"));
         assert!(s.contains("--n-cpu-moe 4"));
@@ -2915,6 +2942,11 @@ mod tests {
         assert!(s.contains("--spec-type draft-mtp --spec-draft-n-max 2"));
         assert!(s.ends_with("-a 我的模型"));
         assert!(s.contains("--device cuda:0"));
+
+        p["kv_preset"] = json!("no_kv_unified");
+        let args = build_args(Path::new("m.gguf"), &p, 0, 1);
+        assert!(args.iter().any(|a| a == "--no-kv-unified"));
+        assert!(!args.iter().any(|a| a == "--kv-unified"));
     }
 
     /// Python TestBuildArgsMoeCache 直译：--moe-cache-mib 仅正值传入。
@@ -2922,23 +2954,35 @@ mod tests {
     fn build_args_moe_cache_mib() {
         let mut p = defaults();
         p["moe_cache_mib"] = json!(0);
-        let args = build_args(Path::new("m.gguf"), &p, 0);
+        let args = build_args(Path::new("m.gguf"), &p, 0, 0);
         assert!(!args.iter().any(|a| a == "--moe-cache-mib"));
         p["moe_cache_mib"] = json!(1024);
-        let args = build_args(Path::new("m.gguf"), &p, 0);
+        let args = build_args(Path::new("m.gguf"), &p, 0, 0);
         let i = args.iter().position(|a| a == "--moe-cache-mib").unwrap();
         assert_eq!(args[i + 1], "1024");
     }
 
-    /// Python test_no_auto_detect_when_disabled 直译。
+    /// Python test_no_auto_detect_when_disabled 直译：不使用 mmproj 时不传任何相关参数。
     #[test]
     fn build_args_no_mmproj_when_auto_off() {
         let mut p = defaults();
         p["mmproj_auto"] = json!(false);
-        let args = build_args(Path::new("m.gguf"), &p, 0);
-        assert!(args.iter().any(|a| a == "--no-mmproj"));
-        let args = build_args(Path::new("m.gguf"), &defaults(), 0);
+        let args = build_args(Path::new("m.gguf"), &p, 0, 0);
         assert!(!args.iter().any(|a| a == "--no-mmproj"));
+        assert!(!args.iter().any(|a| a == "--mmproj"));
+        let args = build_args(Path::new("m.gguf"), &defaults(), 0, 0);
+        assert!(!args.iter().any(|a| a == "--no-mmproj"));
+    }
+
+    /// MTP：模型无 NextN 且无草稿模型时不传参；有 NextN 才传。
+    #[test]
+    fn build_args_mtp_requires_nextn_or_draft() {
+        let mut p = defaults();
+        p["spec_draft_n"] = json!("2");
+        let args = build_args(Path::new("m.gguf"), &p, 0, 0);
+        assert!(!args.iter().any(|a| a == "--spec-type"));
+        let args = build_args(Path::new("m.gguf"), &p, 0, 1);
+        assert!(args.iter().any(|a| a == "--spec-type"));
     }
 
     /// Python REASONING_OPT_LABELS 扩展档位：minimal/high/max 均走 --reasoning-effort。
@@ -2947,7 +2991,7 @@ mod tests {
         for level in ["minimal", "low", "medium", "high", "xhigh", "max"] {
             let mut p = defaults();
             p["reasoning_mode"] = json!(level);
-            let args = build_args(Path::new("m.gguf"), &p, 0);
+            let args = build_args(Path::new("m.gguf"), &p, 0, 0);
             let i = args
                 .iter()
                 .position(|a| a == "--reasoning-effort")
@@ -3000,14 +3044,16 @@ mod tests {
             size_mb: 1.0,
             mmprojs: vec![],
             pick_mmproj: String::new(),
+            mtp_draft: String::new(),
             moe: false,
             expert_count: 0,
             ctx: 0,
             layers: 32,
+            nextn: 0,
         }];
         let cfgs = ensure_model_configs(&models);
         let entry = &cfgs[r"D:\m\a.gguf"];
-        assert_eq!(entry["ctx"], json!(10240));
+        assert_eq!(entry["ctx"], json!(40960));
         assert!(entry.get("n_cpu_moe").is_none());
 
         assert!(apply_model_configs(&json!({

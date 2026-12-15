@@ -51,8 +51,8 @@ def get_models_dir() -> Path:
 
 
 # 稳定版构建指针（升级正式版时同步改这两个常量）
-STABLE_VERSION = "v1.0.0"
-STABLE_BUILD_TAG = "b12359"
+STABLE_VERSION = "v1.1.1"
+STABLE_BUILD_TAG = "b12977"
 GITHUB_TAG_API = "https://api.github.com/repos/ggml-org/llama.cpp/releases/tags/"
 # 预发布版取列表首个
 GITHUB_API = "https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=5"
@@ -62,21 +62,20 @@ _AUTO_PROXIES = ("https://ghproxy.felicity.land", "https://cfgh.ikgy.top",
 _AUTO_DIRECT_TRIES = 2
 
 # ── 默认启动参数 ──
-_CPU = 6
 DEFAULTS: Dict[str, Any] = {
     "host": "127.0.0.1",
     "port": 8080,
-    "threads": _CPU,
-    "threads_batch": _CPU,
-    "ngl": 999,
-    "ctx": 10240,
+    "threads": -1,
+    "threads_batch": -1,
+    "ngl": "all",
+    "ctx": 40960,
     "batch": 4096,
     "ubatch": 512,
     "npredict": -1,
-    "parallel": 1,
+    "parallel": 4,
     "timeout": 1200,
-    "kv_quant": "q8_0",
-    "kv_preset": "",
+    "kv_quant": "",
+    "kv_preset": "kv_unified",
     "reasoning_mode": "off",
     "load_mode": "none",
     "image_min_tokens": "",
@@ -354,21 +353,24 @@ def _is_mtp_name(name: str) -> bool:
 
 
 def _find_draft_model(model_path: Path) -> Optional[Path]:
-    """投机解码草稿模型：主模型目录子树内 mtp 开头的 .gguf，多个时取体积最小，没有返回 None。"""
+    """投机解码草稿模型：主模型目录子树或上一级目录内 mtp 开头的 .gguf，多个时取体积最小。"""
     try:
-        candidates = [(p.stat().st_size, str(p), p)
-                      for p in model_path.parent.rglob("mtp*.gguf") if p.is_file()]
+        files = {p for p in model_path.parent.rglob("mtp*.gguf") if p.is_file()}
+        files.update(p for p in model_path.parent.parent.glob("mtp*.gguf") if p.is_file())
+        candidates = [(p.stat().st_size, str(p), p) for p in files]
         return min(candidates)[2] if candidates else None
     except OSError:
         return None
 
 
 def scan_mmprojs(model_path: Path) -> List[str]:
-    """列出模型同目录（含子目录）下的 mmproj 投影文件。"""
+    """列出模型目录（含子目录）及上一级目录下的 mmproj 投影文件。"""
     d = Path(model_path).parent
     if not d.is_dir():
         return []
-    return sorted(str(p) for p in d.rglob("*.gguf") if _is_mmproj_name(p.name))
+    found = {str(p) for p in d.rglob("*.gguf") if _is_mmproj_name(p.name)}
+    found.update(str(p) for p in d.parent.glob("*.gguf") if _is_mmproj_name(p.name))
+    return sorted(found)
 
 
 def _pick_mmproj(model_path: Path, mmprojs: List[str]) -> str:
@@ -386,7 +388,7 @@ def _pick_mmproj(model_path: Path, mmprojs: List[str]) -> str:
 _GGUF_INT_TYPES = {0: "B", 1: "b", 2: "H", 3: "h", 4: "I", 5: "i", 10: "Q", 11: "q"}
 
 
-def _read_gguf_meta(path: Path, max_bytes: int = 8 << 20) -> Dict[str, Any]:
+def _read_gguf_meta(path: Path, max_bytes: int = 16 << 20) -> Dict[str, Any]:
     """读取 GGUF 文件头部的 KV 元数据（大词表模型头部可达数 MB，避免截断漏读）。"""
     try:
         with open(path, "rb") as f:
@@ -402,68 +404,49 @@ def _read_gguf_meta(path: Path, max_bytes: int = 8 << 20) -> Dict[str, Any]:
         return {}
     if ver not in (1, 2, 3):
         return {}
-    endian = "<"
     out: Dict[str, Any] = {}
+
+    def _val(t: int, pos: int):
+        """按 GGUF 类型读取一个值（含数组元素），返回 (value, 新位置)。"""
+        if t in _GGUF_INT_TYPES:
+            fmt = "<" + _GGUF_INT_TYPES[t]
+            v, = struct.unpack_from(fmt, head, pos)
+            return v, pos + struct.calcsize(fmt)
+        if t == 6:  # float32
+            v, = struct.unpack_from("<f", head, pos)
+            return v, pos + 4
+        if t == 7:  # bool
+            return bool(head[pos]), pos + 1
+        if t == 8:  # string
+            n, = struct.unpack_from("<Q", head, pos)
+            pos += 8
+            return head[pos:pos + n].decode("utf-8", "replace"), pos + n
+        if t == 9:  # array
+            at, cnt = struct.unpack_from("<IQ", head, pos)
+            pos += 12
+            arr = []
+            for _ in range(cnt):
+                v, pos = _val(at, pos)
+                arr.append(v)
+            return arr, pos
+        if t == 12:  # float64
+            v, = struct.unpack_from("<d", head, pos)
+            return v, pos + 8
+        raise ValueError(f"未知 GGUF 类型: {t}")
+
     try:
-        pos = 8  # magic(4) + version(4) 之后：tensor_count + metadata_kv_count
-        _, kv_count = struct.unpack_from(endian + "QQ", head, pos)
-        pos += 16
-    except struct.error:
-        return {}
-    for _ in range(kv_count):
-        # 顺序读 KV（不读张量区）
-        try:
-            n, = struct.unpack_from(endian + "Q", head, pos)
+        _, kv_count = struct.unpack_from("<QQ", head, 8)
+        pos = 24
+        for _ in range(kv_count):
+            n, = struct.unpack_from("<Q", head, pos)
             pos += 8
             key = head[pos:pos + n].decode("utf-8", "replace")
             pos += n
-            t, = struct.unpack_from(endian + "I", head, pos)
+            t, = struct.unpack_from("<I", head, pos)
             pos += 4
-            if t in _GGUF_INT_TYPES:
-                fmt = endian + _GGUF_INT_TYPES[t]
-                val, = struct.unpack_from(fmt, head, pos)
-                pos += struct.calcsize(fmt)
-                out[key] = val
-            elif t == 6:  # float32
-                val, = struct.unpack_from(endian + "f", head, pos)
-                pos += 4
-                out[key] = val
-            elif t == 7:  # bool
-                out[key] = bool(head[pos])
-                pos += 1
-            elif t == 8:  # string
-                n2, = struct.unpack_from(endian + "Q", head, pos)
-                pos += 8
-                out[key] = head[pos:pos + n2].decode("utf-8", "replace")
-                pos += n2
-            elif t == 9:  # array
-                at, = struct.unpack_from(endian + "I", head, pos)
-                pos += 4
-                cnt, = struct.unpack_from(endian + "Q", head, pos)
-                pos += 8
-                arr = []
-                for _ in range(cnt):
-                    if at in _GGUF_INT_TYPES:
-                        fmt = endian + _GGUF_INT_TYPES[at]
-                        v, = struct.unpack_from(fmt, head, pos)
-                        pos += struct.calcsize(fmt)
-                        arr.append(v)
-                    elif at == 8:
-                        n3, = struct.unpack_from(endian + "Q", head, pos)
-                        pos += 8
-                        arr.append(head[pos:pos + n3].decode("utf-8", "replace"))
-                        pos += n3
-                    else:
-                        break
-                out[key] = arr
-            elif t == 12:  # float64
-                val, = struct.unpack_from(endian + "d", head, pos)
-                pos += 8
-                out[key] = val
-            else:
-                break  # 未知类型：放弃继续解析
-        except (struct.error, IndexError, OverflowError):
-            return out
+            out[key], pos = _val(t, pos)
+    except (struct.error, IndexError, OverflowError, ValueError):
+        return out
     return out
 
 
@@ -522,30 +505,54 @@ def _save_scan_cache(models_dir: str, fingerprint: str,
 
 
 def _scan_full(base: Path) -> List[Dict[str, Any]]:
-    """全量扫描：过滤主模型，逐个读 GGUF 头并聚合同目录 mmproj。"""
+    """全量扫描：过滤主模型，合片统计大小，逐个读 GGUF 头并聚合 mmproj。"""
     all_gguf = sorted(base.rglob("*.gguf"))
     models = [p for p in all_gguf
               if not _is_mmproj_name(p.name) and not _is_mtp_name(p.name)
               and _is_first_shard(p.name)]
 
     mmprojs_all = sorted(str(p) for p in all_gguf if _is_mmproj_name(p.name))
+    shards: Dict[Tuple[str, str], List[Path]] = {}
+    for p in all_gguf:
+        prefix = _shard_prefix(p.name)
+        if prefix:
+            shards.setdefault((str(p.parent), prefix), []).append(p)
+
     out = []
+    draft_cache: Dict[Path, Optional[Path]] = {}
     for p in models:
-        try:
-            size_mb = p.stat().st_size / (1024 * 1024)
-        except OSError:
-            size_mb = 0
+        pdir = p.parent
+        prefix = _shard_prefix(p.name)
+        if prefix:
+            files = shards[(str(pdir), prefix)]
+            name = prefix + ".gguf"
+        else:
+            files, name = [p], p.name
+        size_mb = 0.0
+        for f in files:
+            try:
+                size_mb += f.stat().st_size / (1024 * 1024)
+            except OSError:
+                pass
         info = _extract_model_info(_read_gguf_meta(p))
-        pdir = str(p.parent)
-        mmprojs = [m for m in mmprojs_all if _path_in_dir(m, pdir)]
+        if pdir in draft_cache:
+            draft = draft_cache[pdir]
+        else:
+            draft = _find_draft_model(p)
+            draft_cache[pdir] = draft
+        near = {pdir, pdir.parent}
+        mmprojs = [m for m in mmprojs_all
+                   if Path(m).parent in near or _path_in_dir(m, str(pdir))]
         out.append({
-            "name": p.name, "path": str(p), "size_mb": round(size_mb, 1),
+            "name": name, "path": str(p), "size_mb": round(size_mb, 1),
             "mmprojs": mmprojs,
             "pick_mmproj": _pick_mmproj(p, mmprojs),
+            "mtp_draft": str(draft) if draft else "",
             "moe": info["moe"],
             "expert_count": info["experts"],
             "ctx": info["ctx"],
             "layers": info["layers"],
+            "nextn": info["nextn"],
         })
     return out
 
@@ -607,6 +614,9 @@ def apply_model_configs(params: Dict[str, Any]) -> bool:
         return False
 
     def _mutate(mcfgs):
+        key, _ = _model_cfg_for(model, mcfgs)
+        if key != model:
+            mcfgs.pop(key, None)
         entry = mcfgs.setdefault(model, {})
         for k, v in updates.items():
             if v is None:
@@ -627,7 +637,8 @@ def ensure_model_configs(models: List[Dict[str, Any]]) -> Dict[str, Any]:
     if not by_path:
         return {}
     mcfgs = load_llama_model_configs()
-    missing = [p for p in by_path if p not in mcfgs]
+    missing = [p for p in by_path
+               if p not in mcfgs and not any(_same_path(p, k) for k in mcfgs)]
     if missing:
         llama = load_llama_config() or {}
 
@@ -635,7 +646,8 @@ def ensure_model_configs(models: List[Dict[str, Any]]) -> Dict[str, Any]:
             for p in missing:
                 entry = {k: v for k, v in llama.items()
                          if k not in _GLOBAL_ONLY_KEYS}
-                entry["ctx"] = DEFAULTS["ctx"]  # 上下文窗口初始默认（与全局默认同源）
+                mctx = safe_int(by_path[p].get("ctx"), 0)
+                entry["ctx"] = min(DEFAULTS["ctx"], mctx) if mctx > 0 else DEFAULTS["ctx"]
                 entry.pop("n_cpu_moe", None)
                 entry.pop("moe_cache_mib", None)
                 inner[p] = entry
@@ -653,6 +665,27 @@ def _path_in_dir(p: str, d: str) -> bool:
     p = str(p).replace("\\", "/")
     d = str(d).replace("\\", "/").rstrip("/")
     return p == d or p.startswith(d + "/")
+
+
+def _same_path(a: str, b: str) -> bool:
+    """Windows 路径相等（大小写/分隔符不敏感）。"""
+    try:
+        return Path(a) == Path(b)
+    except (TypeError, ValueError):
+        return False
+
+
+def _model_cfg_for(path: str, cfgs: Dict[str, Any]) -> Tuple[str, Dict[str, Any]]:
+    """按路径取 per-model 配置，返回 (实际键, 配置)；大小写/分隔符不同也能命中。"""
+    if not isinstance(cfgs, dict):
+        return path, {}
+    cfg = cfgs.get(path)
+    if isinstance(cfg, dict):
+        return path, cfg
+    for key, val in cfgs.items():
+        if isinstance(val, dict) and _same_path(key, path):
+            return key, val
+    return path, {}
 
 
 def purge_stale_after_dir_change(old_dir: str, new_dir: str) -> bool:
@@ -753,16 +786,23 @@ def _normalize_layout(target: Path) -> bool:
     return (target / EXE_NAME).is_file()
 
 
+_SHARD_RE = re.compile(r"^(.+)-(\d+)-of-\d+\.gguf$", re.I)
+
+
+def _shard_prefix(name: str) -> str:
+    """分片文件名 → 模型前缀；非分片返回空串。"""
+    m = _SHARD_RE.match(name)
+    return m.group(1) if m else ""
+
+
 def _is_first_shard(name: str) -> bool:
     """分片模型（形如 model-00001-of-00003.gguf）仅第 1 片含元数据，扫描时跳过其余片。"""
-    m = re.search(r"-(\d+)-of-\d+\.gguf$", name)
-    if not m:
-        return True
-    return int(m.group(1)) == 1
+    m = _SHARD_RE.match(name)
+    return m is None or int(m.group(2)) == 1
 
 
 def _extract_model_info(meta: Dict[str, Any]) -> Dict[str, Any]:
-    """从 GGUF 元数据提取 ctx/层数/专家数（键名带架构前缀，读不到返回 0）。"""
+    """从 GGUF 元数据提取 ctx/层数/专家数/NextN 层数（键名带架构前缀，读不到返回 0）。"""
     arch = meta.get("general.architecture")
     if isinstance(arch, list):
         arch = arch[0] if arch else ""
@@ -783,7 +823,9 @@ def _extract_model_info(meta: Dict[str, Any]) -> Dict[str, Any]:
     ctx = g(prefix + "context_length", "llama.context_length")
     layers = g(prefix + "block_count", "llama.block_count")
     experts = g(prefix + "expert_count", "llama.expert_count")
-    return {"ctx": ctx, "layers": layers, "experts": experts, "moe": experts > 1}
+    nextn = g(prefix + "nextn_predict_layers", "llama.nextn_predict_layers")
+    return {"ctx": ctx, "layers": layers, "experts": experts,
+            "nextn": nextn, "moe": experts > 1}
 
 
 def install(build_sel: str, log_fn=None, proxy: str = "",
@@ -869,18 +911,30 @@ def install(build_sel: str, log_fn=None, proxy: str = "",
                           "filename": cu_zip.name,
                           "size": int(build.get("cudart_size") or 0),
                           "label": "cudart"})
-        last_pct = {"v": -1}
+        total_bytes = sum(e["size"] for e in items)
+        dl_lock = threading.Lock()
+        dl_state = {"pending": total_bytes, "log_pct": -1}
 
         def _dl_progress(ev: Dict[str, Any]):
-            if ev.get("type") == "progress" and ev.get("total") and ev.get("pct") is not None:
-                pct = ev["pct"]
+            if ev.get("type") != "progress" or not ev.get("total") or ev.get("pct") is None:
+                return
+            # 全局进度：已完成包 + 本轮已下载字节
+            with dl_lock:
+                if total_bytes:
+                    done = total_bytes - dl_state["pending"] + int(ev.get("done") or 0)
+                    done = max(0, min(done, total_bytes))
+                    pct, total = done / total_bytes, total_bytes
+                else:
+                    done, total, pct = int(ev.get("done") or 0), ev["total"], ev["pct"]
                 cur = int(pct * 100)
-                if cur > last_pct["v"]:
-                    last_pct["v"] = cur
-                    log_fn(f"  下载中 {cur}%"
-                           f"（{ev['done'] // (1024 * 1024)}"
-                           f"/{ev['total'] // (1024 * 1024)} MB）")
-                steps.push(2, pct)
+                should_log = cur > dl_state["log_pct"]
+                if should_log:
+                    dl_state["log_pct"] = cur
+            if should_log:
+                log_fn(f"  下载中 {cur}%"
+                       f"（{done // (1024 * 1024)}"
+                       f"/{total // (1024 * 1024)} MB）")
+            steps.push(2, pct)
 
         steps.push(2)
         from . import models_downloader
@@ -891,6 +945,9 @@ def install(build_sel: str, log_fn=None, proxy: str = "",
             """用 src 下载 pending（最多 passes 轮，每轮只补失败的包）；全部成功返回 True。"""
             nonlocal r, pending
             for n in range(passes):
+                pending_bytes = sum(e["size"] for e in pending)
+                with dl_lock:
+                    dl_state["pending"] = pending_bytes
                 r = models_downloader.download_urls_parallel(
                     [{**e, "url": _proxy_url(src, e["url"])} for e in pending],
                     str(LLAMA_DIR), log_fn=log_fn, progress_cb=_dl_progress,
@@ -1016,14 +1073,19 @@ def _local_host(host: str) -> str:
     return "127.0.0.1" if host in ("0.0.0.0", "::", "") else host
 
 
-def _build_args(model_path: Path, p: Dict[str, Any], layers: int = 0) -> List[str]:
+def _build_args(model_path: Path, p: Dict[str, Any], layers: int = 0,
+                nextn: int = 0) -> List[str]:
     def num(key, default):
         return safe_int(p.get(key, default), default)
 
-    # ngl=层数时 llama.cpp 会把块 0 留在 CPU（卸载单位 N+1），tensor 并行下拖慢吞吐 → 改写 999
-    ngl = num("ngl", DEFAULTS["ngl"])
-    if ngl > 0 and layers > 0 and ngl == layers:
-        ngl = 999
+    # 满层传 all：llama.cpp 卸载单位含输出层，传具体层数会留下块 0
+    ngl_raw = p.get("ngl")
+    ngl_raw = DEFAULTS["ngl"] if ngl_raw in (None, "") else str(ngl_raw).strip().lower()
+    if ngl_raw == "all":
+        ngl_arg = "all"
+    else:
+        ngl = safe_int(ngl_raw, 0)
+        ngl_arg = "all" if layers > 0 and ngl >= layers else str(ngl)
 
     args: List[str] = [
         "-m", str(model_path),
@@ -1031,7 +1093,7 @@ def _build_args(model_path: Path, p: Dict[str, Any], layers: int = 0) -> List[st
         "--port", str(num("port", DEFAULTS["port"])),
         "-t", str(num("threads", DEFAULTS["threads"])),
         "-tb", str(num("threads_batch", DEFAULTS["threads_batch"])),
-        "-ngl", str(ngl),
+        "-ngl", ngl_arg,
         "-c", str(num("ctx", DEFAULTS["ctx"])),
         "-b", str(num("batch", DEFAULTS["batch"])),
         "-ub", str(num("ubatch", DEFAULTS["ubatch"])),
@@ -1039,14 +1101,14 @@ def _build_args(model_path: Path, p: Dict[str, Any], layers: int = 0) -> List[st
         "-np", str(num("parallel", DEFAULTS["parallel"])),
         "--timeout", str(num("timeout", DEFAULTS["timeout"])),
     ]
-    # 缓存预设：统一 KV 缓存 / 禁用提示缓存与检查点；空 = 不传参
+    # 缓存预设：统一 KV / 连续批处理提速 / 关闭统一 KV
     kv_preset = str(p.get("kv_preset", DEFAULTS["kv_preset"]) or "").strip()
     if kv_preset == "kv_unified":
         args.append("--kv-unified")
     elif kv_preset == "disable_reuse":
-        args += ["--cache-ram", "0", "--ctx-checkpoints", "0"]
-    elif kv_preset == "kv_unified_disable_reuse":
         args += ["--kv-unified", "--cache-ram", "0", "--ctx-checkpoints", "0"]
+    elif kv_preset == "no_kv_unified":
+        args.append("--no-kv-unified")
     # MoE 模型：把前 N 个专家层权重留在 CPU（0 = 不启用）
     n_cpu_moe = num("n_cpu_moe", 0)
     if n_cpu_moe > 0:
@@ -1080,21 +1142,20 @@ def _build_args(model_path: Path, p: Dict[str, Any], layers: int = 0) -> List[st
     kv = str(p.get("kv_quant", DEFAULTS["kv_quant"]) or "").strip().lower()
     if kv:
         args += ["--cache-type-k", kv, "--cache-type-v", kv]
-    # mmproj：显式指定 / auto 检测 / 显式 --no-mmproj（防自动加载同目录投影）
+    # mmproj：显式指定时传参，auto 检测在 launch 中处理
     mmproj = p.get("mmproj", "") or ""
     if mmproj:
         args += ["--mmproj", str(mmproj)]
         if p.get("no_mmproj_offload", DEFAULTS["no_mmproj_offload"]):
             args.append("--no-mmproj-offload")
-    elif not p.get("mmproj_auto", DEFAULTS["mmproj_auto"]):
-        args.append("--no-mmproj")
-    # MTP 投机解码：不传参 = 不启用；同目录有 mtp 草稿模型时附加 --model-draft
+    # MTP 投机解码：模型含内嵌 NextN 层或有 mtp 草稿模型时才启用
     spec = str(p.get("spec_draft_n", DEFAULTS["spec_draft_n"]) or "").strip()
     if spec in ("1", "2", "3", "4", "5"):
-        args += ["--spec-type", "draft-mtp", "--spec-draft-n-max", spec]
         draft = _find_draft_model(model_path)
-        if draft:
-            args += ["--model-draft", str(draft)]
+        if nextn > 0 or draft:
+            args += ["--spec-type", "draft-mtp", "--spec-draft-n-max", spec]
+            if draft:
+                args += ["--model-draft", str(draft)]
     extra = p.get("extra_args", "") or ""
     # argv 列表（可嵌套）；非列表按空格拆分（手改配置）
     if isinstance(extra, (list, tuple)):
@@ -1235,16 +1296,24 @@ def launch(model_path: str, params: Dict[str, Any], log_fn=None,
         merged = dict(DEFAULTS)
         merged.update({k: v for k, v in (params or {}).items() if v is not None})
 
+        # 统一使用扫描条目的规范路径，避免配置查找/记录因大小写或分隔符 miss
+        info = next((m for m in scan_models() if Path(m["path"]) == mp), {})
+        if info.get("path") and Path(info["path"]).is_file():
+            mp = Path(info["path"])
+
         # mmproj：前端「多模态」选择框显式指定即加载；未指定时按 mmproj_auto 自动检测
         if not merged.get("mmproj") and merged.get("mmproj_auto", DEFAULTS["mmproj_auto"]):
             auto = _pick_mmproj(mp, scan_mmprojs(mp))
             if auto:
                 merged["mmproj"] = auto
 
-        # ngl=999 改写需要层数：优先 scan 缓存，未命中再读 GGUF 头
-        layers = next((m["layers"] for m in scan_models() if m["path"] == str(mp)), 0) \
-            or _model_layers(mp)
-        args = _build_args(mp, merged, layers)
+        # ngl 满层改写 all / ctx 截断需要层数：优先 scan 缓存，未命中再读 GGUF 头
+        layers = info.get("layers", 0) or _model_layers(mp)
+        # ctx 不超过模型训练上下文
+        ctx_train = safe_int(info.get("ctx"), 0)
+        if ctx_train > 0:
+            merged["ctx"] = min(safe_int(merged.get("ctx"), DEFAULTS["ctx"]), ctx_train)
+        args = _build_args(mp, merged, layers, info.get("nextn", 0))
         cmd = [str(exe)] + args
 
         # 端口占用预检，避免健康检查白等

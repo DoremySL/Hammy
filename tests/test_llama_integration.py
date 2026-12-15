@@ -63,7 +63,7 @@ class TestAiOverride(unittest.TestCase):
             "model": "model",
             "api_key": "not-needed",
             "base_url": "http://127.0.0.1:8080/v1",
-            "ai_workers": 1,
+            "ai_workers": 4,
         })
 
     def test_workers_follow_parallel(self):

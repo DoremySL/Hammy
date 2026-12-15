@@ -1183,6 +1183,18 @@ const HF_SOURCES = {
   },
 };
 
+const HF_RECS = [
+  { title: 'Gemma4 E4B', desc: '6GB 显存可用',
+    repo: 'unsloth/gemma-4-E4B-it-qat-GGUF',
+    files: ['gemma-4-E4B-it-qat-UD-Q4_K_XL.gguf', 'mmproj-F16.gguf'] },
+  { title: 'Qwen3.5 9B', desc: '8GB 显存可用',
+    repo: 'unsloth/Qwen3.5-9B-GGUF',
+    files: ['Qwen3.5-9B-UD-IQ3_XXS.gguf', 'mmproj-F16.gguf'] },
+  { title: 'Gemma4 12B', desc: '12GB 显存可用',
+    repo: 'unsloth/gemma-4-12B-it-qat-GGUF',
+    files: ['gemma-4-12B-it-qat-UD-Q4_K_XL.gguf', 'mmproj-F16.gguf'] },
+];
+
 let _hfData = null;
 const _hfDlApi = _makeModelDownloader({
   kind: 'llama', dialogCls: 'hf-dialog',
@@ -1252,6 +1264,21 @@ function _hfRenderSearch(box) {
       </div>
       <button class="btn primary" id="hfSearchBtn">搜索</button>
     </div>
+    <div class="hf-recs" id="hfRecs">
+      <div class="hf-recs-title">推荐模型</div>
+      <div class="wm-list">
+        ${HF_RECS.map((r, i) => `
+        <div class="wm-row">
+          <div class="wm-main">
+            <div class="wm-name">${esc(r.title)}<span class="hf-rec-desc">· ${esc(r.desc)}</span></div>
+          </div>
+          <div class="wm-right">
+            <button class="ws-btn primary hf-rec-btn" type="button" data-idx="${i}"
+                    data-tip="下载" aria-label="下载 ${esc(r.title)}">${icon('download')}</button>
+          </div>
+        </div>`).join('')}
+      </div>
+    </div>
     <div class="hf-results" id="hfResults">
     </div>`;
 
@@ -1260,7 +1287,11 @@ function _hfRenderSearch(box) {
   const srcDD = $('#hfSrcSel');
 
   const PAGE_SIZE = 20;
-  const page = { kw: '', sort: '', cursor: '', exhausted: false, loading: false, seq: 0 };
+  const page = { kw: '', sort: '', cursor: '', exhausted: false, loading: false, seq: 0, searched: false };
+  const setRecs = visible => {
+    const el = $('#hfRecs');
+    if (el) el.style.display = visible ? '' : 'none';
+  };
 
   const renderModels = list => list.map(m => {
     const rid = m.id || m.modelId || '?';
@@ -1275,6 +1306,10 @@ function _hfRenderSearch(box) {
   const cacheSearch = () => {
     const res = $('#hfResults');
     if (!_hfData || !res) return;
+    if (!page.searched) {
+      delete _hfData.search[src];
+      return;
+    }
     _hfData.search[src] = { kw: page.kw, sort: page.sort, html: res.innerHTML,
                             cursor: page.cursor, exhausted: page.exhausted };
   };
@@ -1290,6 +1325,8 @@ function _hfRenderSearch(box) {
     const sort = getDropdownValue($('#hfSortSel')) || 'trendingScore';
     const res = $('#hfResults');
     if (!kw && src === 'hf') { res.innerHTML = '<div class="hf-hint">请输入搜索关键词</div>'; return; }
+    page.searched = true;
+    setRecs(false);
     page.kw = kw; page.sort = sort; page.cursor = ''; page.exhausted = false;
     const seq = ++page.seq;
     page.loading = true;
@@ -1354,6 +1391,17 @@ function _hfRenderSearch(box) {
   $('#hfSearchInput').addEventListener('keydown', e => {
     if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) doSearch();
   });
+  $('#hfSearchInput').addEventListener('input', e => {
+    if (!e.target.value.trim()) {
+      page.searched = false;
+      delete _hfData.search[src];
+      setRecs(true);
+    }
+  });
+  box.querySelectorAll('.hf-rec-btn').forEach(btn => btn.addEventListener('click', () => {
+    const rec = HF_RECS[Number(btn.dataset.idx)];
+    if (rec) _hfDlApi.start(box, rec.title, apiCall('model_download', 'ms', rec.repo, rec.files));
+  }));
   $('#hfResults').addEventListener('scroll', () => {
     const el = $('#hfResults');
     if (el.scrollTop + el.clientHeight >= el.scrollHeight - 60) loadMore();
@@ -1371,6 +1419,7 @@ function _hfRenderSearch(box) {
 
   const cached = _hfData.search[src];
   if (cached) {
+    page.searched = true;
     $('#hfSearchInput').value = cached.kw;
     if (meta.sorts.some(([v]) => v === cached.sort)) setDropdownValue(sortDD, cached.sort);
     page.kw = cached.kw; page.sort = cached.sort;
@@ -1380,6 +1429,7 @@ function _hfRenderSearch(box) {
   } else {
     $('#hfResults').replaceChildren();
   }
+  setRecs(!page.searched);
 }
 
 async function _hfOpenFiles(box, repoId) {
@@ -1860,7 +1910,7 @@ function renderLlamaTab(llamaStatus) {
       </div>
     </div>`;
 
-  const mcfg = (llamaStatus.model_configs || {})[curModelData ? curModelData.path : ''] || {};
+  const mcfg = _modelCfg(llamaStatus.model_configs || {}, curModelData ? curModelData.path : '');
   const pv = (k, fb) => _cfgGet(mcfg, cfg, k, fb);
 
   const curMmprojs = (curModelData && curModelData.mmprojs) || [];
@@ -1879,7 +1929,7 @@ function renderLlamaTab(llamaStatus) {
   const ctxMax = (curModelData && curModelData.ctx > 0) ? curModelData.ctx : 65536;
   const nglMax = (curModelData && curModelData.layers > 0) ? curModelData.layers : 999;
   const ctxInit = _clampInt(pv('ctx', d.ctx), 512, ctxMax, d.ctx);
-  const nglInit = _clampInt(pv('ngl', d.ngl), 0, nglMax, d.ngl);
+  const nglInit = _nglSelectVal(pv('ngl', d.ngl), nglMax);
   const moeShow = !!(curModelData && curModelData.moe);
   const moeMax = moeShow ? Math.max(1, parseInt(curModelData.layers, 10) || 128) : 128;
   const moeInit = moeShow ? _clampInt(pv('n_cpu_moe', 0), 0, moeMax, 0) : 0;
@@ -1964,12 +2014,12 @@ function renderLlamaTab(llamaStatus) {
           <input type="number" id="llama-parallel" value="${pv('parallel', d.parallel)}"/>
         </div>
         <div class="field">
-          <label data-tip="KV 缓存量化类型：q8_0 可在几乎无损的情况下显著降低显存占用">KV 量化 <code>--cache-type</code></label>
+          <label data-tip="KV 缓存量化类型：大部分模型可设置为 q8_0降低显存占用且不损失质量">KV 量化 <code>--cache-type</code></label>
           <div class="dd dd-block" id="llama-kv">${_kvDdInner(_kvSelectVal(pv('kv_quant', d.kv_quant || '')))}</div>
         </div>
         <div class="field">
-          <label data-tip="统一KV缓存：降低显存占用，大幅提高并发时显存利用率，但会降低预填充速度
-禁用提示缓存与检查点：只建议进行连续批处理任务时开启，降低内存占用提高预填充速度">缓存预设</label>
+          <label data-tip="统一KV缓存：降低显存占用，大幅提高并发时显存利用率
+连续批处理提速：加速批量预填充，但会失去前缀复用，影响两轮增强、多轮对话">缓存预设</label>
           <div class="dd dd-block" id="llama-kv-preset">${_kvPresetDdInner(_kvPresetSelectVal(pv('kv_preset', d.kv_preset || '')))}</div>
         </div>
       </div>
@@ -1983,8 +2033,8 @@ function renderLlamaTab(llamaStatus) {
           <div class="dd dd-block" id="llama-mmproj">${_mmprojDdInner(mmprojSelVal, curMmprojs, mmprojVal)}</div>
         </div>
         <div class="field">
-          <label data-tip="--spec-type draft-mtp：提高推理生成速度，与并发使用效果差，批量处理时建议关闭；如需其他 MTP 请填写下方额外启动参数">多令牌预测 <code>MTP</code></label>
-          <div class="dd dd-block" id="llama-spec">${_specDdInner(_specSelectVal(pv('spec_draft_n', d.spec_draft_n || '')))}</div>
+          <label data-tip="提高生成速度，与并发使用效果差，批量处理时建议关闭">多令牌预测 <code>MTP</code></label>
+          <div class="dd dd-block" id="llama-spec">${_specDdHtml(curModelData, pv('spec_draft_n', d.spec_draft_n || ''))}</div>
         </div>
       </div>
     </div>
@@ -2014,11 +2064,11 @@ function renderLlamaTab(llamaStatus) {
       <div class="group" style="margin-top:12px">
         <div class="grid-3">
           <div class="field">
-            <label data-tip="CPU 推理线程数，一般设为物理核心数">推理线程数 <code>-t</code></label>
+            <label data-tip="CPU 推理线程数，-1 = 自动（物理核心数）">推理线程数 <code>-t</code></label>
             <input type="number" id="llama-threads" value="${pv('threads', d.threads)}"/>
           </div>
           <div class="field">
-            <label data-tip="批处理线程数：prompt 处理阶段使用的线程数">批处理线程数 <code>-tb</code></label>
+            <label data-tip="批处理线程数：prompt 处理阶段使用的线程数，-1 = 同推理线程数">批处理线程数 <code>-tb</code></label>
             <input type="number" id="llama-tb" value="${pv('threads_batch', d.threads_batch)}"/>
           </div>
           <div class="field">
@@ -2070,13 +2120,14 @@ function renderLlamaTab(llamaStatus) {
 
 function _restoreLlamaEdits(e, llamaStatus) {
   if (!e) return;
-  const cur = ((llamaStatus && llamaStatus.models) || []).find(m => m.path === e.model) || null;
+  const cur = ((llamaStatus && llamaStatus.models) || []).find(m => _samePath(m.path, e.model)) || null;
   const modelDD = $('#llama-model-dd');
   if (e.model && modelDD) {
     setDropdownValue(modelDD, e.model);
     _applyModelLimits(cur);
     _renderMmprojDd(e.mmproj_auto ? (e.no_mmproj_offload ? '__auto_cpu__' : '__auto__') : (e.mmproj || ''),
                     (cur && cur.mmprojs) || [], e.mmproj);
+    _renderSpecDd(cur, e.spec_draft_n);
   }
   const set = (id, v) => { const el = $(id); if (el && v != null) el.value = v; };
   set('#llama-host', e.host); set('#llama-port', e.port); set('#llama-alias', e.alias);
@@ -2102,6 +2153,10 @@ function _restoreLlamaEdits(e, llamaStatus) {
 function _clampInt(v, min, max, fallback) {
   const n = parseInt(v, 10);
   return Number.isFinite(n) ? Math.min(max, Math.max(min, n)) : fallback;
+}
+
+function _nglSelectVal(v, maxN) {
+  return String(v).trim().toLowerCase() === 'all' ? maxN : _clampInt(v, 0, maxN, maxN);
 }
 
 function _setValDisplay(el, v) {
@@ -2274,7 +2329,7 @@ function addLlamaXarg() {
   }
 }
 
-const _EMPTY_OK_KEYS = new Set(['kv_quant', 'load_mode', 'mmproj', 'kv_preset',
+const _EMPTY_OK_KEYS = new Set(['kv_quant', 'load_mode', 'mmproj',
                                 'image_min_tokens', 'image_max_tokens', 'spec_draft_n']);
 function _cfgGet(mcfg, cfg, k, fb) {
   const ok = v => v !== undefined && v !== null && (_EMPTY_OK_KEYS.has(k) || v !== '');
@@ -2282,9 +2337,21 @@ function _cfgGet(mcfg, cfg, k, fb) {
   return ok(v) ? v : fb;
 }
 
+function _samePath(a, b) {
+  const norm = p => String(p || '').replace(/\//g, '\\').toLowerCase();
+  return norm(a) === norm(b);
+}
+
+function _modelCfg(mcfgs, path) {
+  if (!mcfgs) return {};
+  if (mcfgs[path]) return mcfgs[path];
+  const key = Object.keys(mcfgs).find(k => _samePath(k, path));
+  return (key && mcfgs[key]) || {};
+}
+
 function _selectModelData(cfg, models) {
-  return models.find(m => m.path === cfg.model)
-    || models.find(m => m.path === cfg.last_model)
+  return models.find(m => _samePath(m.path, cfg.model))
+    || models.find(m => _samePath(m.path, cfg.last_model))
     || models[0] || null;
 }
 
@@ -2314,7 +2381,7 @@ function _applyModelLimits(model) {
 
 function _applyModelParams(path, cfg, mcfgs, defaults) {
   const d = defaults || {};
-  const mcfg = (path && mcfgs && mcfgs[path]) || {};
+  const mcfg = _modelCfg(mcfgs, path);
   const pv = (k, fb) => _cfgGet(mcfg, cfg, k, fb);
   const setVal = (id, v) => {
     const el = $(id);
@@ -2355,7 +2422,7 @@ function _applyModelParams(path, cfg, mcfgs, defaults) {
     setVal('#llama-moe-cache', _clampInt(pv('moe_cache_mib', 0), 0, 999999, 0));
   }
   _setSliderVal('#llama-ctx-range', '#llama-ctx', '#llama-ctx-val', _clampInt(pv('ctx', d.ctx), 512, 999999, d.ctx));
-  _setSliderVal('#llama-ngl-range', '#llama-ngl', '#llama-ngl-val', _clampInt(pv('ngl', d.ngl), 0, 99999, d.ngl));
+  _setSliderVal('#llama-ngl-range', '#llama-ngl', '#llama-ngl-val', _nglSelectVal(pv('ngl', d.ngl), 99999));
 }
 
 function buildDdInner(opts, selVal) {
@@ -2368,18 +2435,18 @@ function buildDdInner(opts, selVal) {
     </div>`;
 }
 
-const KV_TYPES = ['f32', 'f16', 'q8_0', 'q4_0', 'q4_1', 'iq4_nl', 'q5_0', 'q5_1'];
+const KV_TYPES = ['f32', 'f16', 'bf16', 'f8_e4m3', 'q8_0', 'q4_0', 'q4_1', 'iq4_nl', 'q5_0', 'q5_1'];
 function _kvSelectVal(v) {
   const s = String(v || '').trim().toLowerCase();
-  return (s === '' || KV_TYPES.includes(s)) ? s : 'q8_0';
+  return (s === '' || KV_TYPES.includes(s)) ? s : '';
 }
-const KV_OPT_LABELS = [['', '不启用'], ['f32', 'F32'], ['f16', 'F16'], ['q8_0', 'Q8_0'], ['q4_0', 'Q4_0'], ['q4_1', 'Q4_1'], ['iq4_nl', 'Q4_NL'], ['q5_0', 'Q5_0'], ['q5_1', 'Q5_1']];
+const KV_OPT_LABELS = [['', '不启用'], ['f32', 'F32'], ['f16', 'F16'], ['bf16', 'BF16'], ['f8_e4m3', 'F8_E4M3'], ['q8_0', 'Q8_0'], ['q4_0', 'Q4_0'], ['q4_1', 'Q4_1'], ['iq4_nl', 'Q4_NL'], ['q5_0', 'Q5_0'], ['q5_1', 'Q5_1']];
 const _kvDdInner = sel => buildDdInner(KV_OPT_LABELS, sel);
 
-const KV_PRESET_OPT_LABELS = [['', '默认'], ['kv_unified', '统一KV缓存--kv-unified'], ['disable_reuse', '禁用提示缓存与检查点'], ['kv_unified_disable_reuse', '统一KV+禁用缓存与检查点']];
+const KV_PRESET_OPT_LABELS = [['kv_unified', '统一KV缓存--kv-unified'], ['no_kv_unified', '关闭统一KV缓存--no-kv-unified'], ['disable_reuse', '连续批处理提速']];
 function _kvPresetSelectVal(v) {
   const s = String(v || '').trim();
-  return KV_PRESET_OPT_LABELS.some(([val]) => val === s) ? s : '';
+  return KV_PRESET_OPT_LABELS.some(([val]) => val === s) ? s : 'kv_unified';
 }
 const _kvPresetDdInner = sel => buildDdInner(KV_PRESET_OPT_LABELS, sel);
 
@@ -2408,6 +2475,22 @@ function _specSelectVal(v) {
   return SPEC_DRAFT_OPTS.some(([val]) => val === s) ? s : '';
 }
 const _specDdInner = sel => buildDdInner(SPEC_DRAFT_OPTS, sel);
+const _mtpAvail = m => !!(m && (m.nextn > 0 || m.mtp_draft));
+
+function _specDdHtml(m, sel) {
+  return _mtpAvail(m)
+    ? _specDdInner(_specSelectVal(sel))
+    : buildDdInner([['', '不启用（模型无 MTP）']], '');
+}
+
+function _renderSpecDd(m, sel) {
+  const dd = $('#llama-spec');
+  if (!dd) return;
+  const fresh = dd.cloneNode(false);
+  fresh.innerHTML = _specDdHtml(m, sel);
+  dd.replaceWith(fresh);
+  initDropdown(fresh, () => scheduleLlamaSave(true));
+}
 
 const IMG_TOKEN_STR = ['96', '192', '256', '384', '512', '960'];
 const _IMG_TOKEN_OPTS = [['', '自动']].concat(IMG_TOKEN_STR.map(t => [t, t]));
@@ -2535,11 +2618,11 @@ function _bindLlamaTabEvents(llamaStatus) {
   const modelDD = $('#llama-model-dd');
   if (modelDD) {
     initDropdown(modelDD, (path) => {
+      const m = (llamaStatus.models || []).find(x => x.path === path);
+      const mcfg = _modelCfg(llamaStatus.model_configs || {}, path || '');
+      const pvV = (k, fb) => _cfgGet(mcfg, cfg, k, fb);
       if ($('#llama-mmproj')) {
-        const m = (llamaStatus.models || []).find(x => x.path === path);
         const list = (m && m.mmprojs) || [];
-        const mcfg = (llamaStatus.model_configs || {})[path || ''] || {};
-        const pvV = (k, fb) => _cfgGet(mcfg, cfg, k, fb);
         const mVal = pvV('mmproj', '');
         const mAuto = pvV('mmproj_auto', true) !== false;
         const mCpu = pvV('no_mmproj_offload', false) === true;
@@ -2547,7 +2630,8 @@ function _bindLlamaTabEvents(llamaStatus) {
         _renderMmprojDd(selVal, list, mVal);
         if (list.length) toast(`已切换模型，检测到 ${list.length} 个投影文件`, 'info');
       }
-      _applyModelLimits((llamaStatus.models || []).find(x => x.path === path) || null);
+      _renderSpecDd(m, pvV('spec_draft_n', defaults.spec_draft_n || ''));
+      _applyModelLimits(m || null);
       _applyModelParams(path, cfg, llamaStatus.model_configs || {}, defaults);
       scheduleLlamaSave(true);
     });

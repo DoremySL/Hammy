@@ -24,12 +24,12 @@ pub enum GgufValue {
     Bool(bool),
     /// string（t=8，`errors="replace"` 对位 `from_utf8_lossy`）
     Str(String),
-    /// array（t=9，仅取 int/string 元素，其余中断保留已取部分）
+    /// array（t=9，支持全部标量元素类型）
     Array(Vec<GgufValue>),
 }
 
-/// GGUF 头部读取上限（Python `max_bytes: int = 8 << 20`）。
-const MAX_HEAD_BYTES: usize = 8 << 20;
+/// GGUF 头部读取上限（Python `max_bytes: int = 16 << 20`）。
+const MAX_HEAD_BYTES: usize = 16 << 20;
 
 /// Python 对位 `_read_gguf_meta`（非法头 → 空 map；截断容忍返回已解析部分）。
 pub fn read_gguf_meta(path: &Path) -> BTreeMap<String, GgufValue> {
@@ -196,25 +196,14 @@ fn parse_kv_value(c: &mut Cursor, t: u32) -> Result<GgufValue, KvFail> {
 }
 
 fn parse_array(c: &mut Cursor) -> Result<GgufValue, KvFail> {
-    // Python: 元素类型 u32 + 计数 u64，KV 数组仅认 int/string
     let at = c.rd_u32().ok_or(KvFail::Truncated)?;
     let cnt = c.rd_u64().ok_or(KvFail::Truncated)?;
     let mut arr = Vec::new();
     for _ in 0..cnt {
-        if matches!(at, 0 | 1 | 2 | 3 | 4 | 5 | 10 | 11) {
-            match parse_int(c, at) {
-                Some(v) => arr.push(v),
-                None => return Err(KvFail::Truncated),
-            }
-        } else if at == 8 {
-            let Some(n) = c.rd_u64() else {
-                return Err(KvFail::Truncated);
-            };
-            arr.push(GgufValue::Str(
-                String::from_utf8_lossy(c.take_clamped(n as usize)).into_owned(),
-            ));
-        } else {
-            break; // 其余元素类型（含嵌套数组）：停止取元素，保留已取部分
+        match parse_kv_value(c, at) {
+            Ok(v) => arr.push(v),
+            Err(KvFail::Truncated) => return Err(KvFail::Truncated),
+            Err(KvFail::UnknownType) => break,
         }
     }
     Ok(GgufValue::Array(arr))
@@ -228,6 +217,7 @@ pub struct ModelInfo {
     pub ctx: i64,
     pub layers: i64,
     pub experts: i64,
+    pub nextn: i64,
     pub moe: bool,
 }
 
@@ -256,10 +246,18 @@ pub fn extract_model_info(meta: &BTreeMap<String, GgufValue>) -> ModelInfo {
         meta,
         &[&format!("{prefix}expert_count"), "llama.expert_count"],
     );
+    let nextn = g(
+        meta,
+        &[
+            &format!("{prefix}nextn_predict_layers"),
+            "llama.nextn_predict_layers",
+        ],
+    );
     ModelInfo {
         ctx,
         layers,
         experts,
+        nextn,
         moe: experts > 1, // MoE 判定标准为专家数 > 1
     }
 }
@@ -338,15 +336,23 @@ pub fn is_mtp_name(name: &str) -> bool {
 }
 
 static RE_SHARD: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"-(\d+)-of-\d+\.gguf$").expect("static regex"));
+    LazyLock::new(|| Regex::new(r"(?i)^(.+)-(\d+)-of-\d+\.gguf$").expect("static regex"));
+
+/// 分片文件名 → (模型前缀, 分片序号)；非分片返回 None。
+fn shard_info(name: &str) -> Option<(&str, u64)> {
+    RE_SHARD.captures(name).map(|m| {
+        // 巨大数字串解析失败按非首片处理
+        let idx = m
+            .get(2)
+            .map(|x| x.as_str().parse::<u64>().unwrap_or(u64::MAX))
+            .unwrap_or(u64::MAX);
+        (m.get(1).map(|x| x.as_str()).unwrap_or(""), idx)
+    })
+}
 
 /// Python 对位 `_is_first_shard`（仅第 1 片含元数据，扫描跳过其余片）。
 pub fn is_first_shard(name: &str) -> bool {
-    match RE_SHARD.captures(name) {
-        None => true,
-        // 巨大数字串 Python 解析为大整数 != 1；Rust 溢出解析失败同样按 != 1
-        Some(m) => m[1].parse::<u64>().map(|n| n == 1).unwrap_or(false),
-    }
+    shard_info(name).map_or(true, |(_, idx)| idx == 1)
 }
 
 /// Python 对位 `_path_in_dir`（分隔符双向归一，杜绝前缀误判）。
@@ -360,7 +366,7 @@ pub fn path_in_dir(p: &str, d: &str) -> bool {
     p == d || p.starts_with(&format!("{d}/"))
 }
 
-/// Python 对位 `scan_mmprojs`：模型同目录（含子目录）的 mmproj 投影文件。
+/// Python 对位 `scan_mmprojs`：模型目录（含子目录）及上一级目录的 mmproj 投影文件。
 pub fn scan_mmprojs(model_path: &Path) -> Vec<String> {
     // Python: d = Path(model_path).parent（裸文件名 → "." → 当前目录）
     let d = match model_path.parent() {
@@ -373,21 +379,91 @@ pub fn scan_mmprojs(model_path: &Path) -> Vec<String> {
     }
     let base_key = normalize_dir_key(d);
     let base = PathBuf::from(&base_key);
-    let mut out: Vec<String> = Vec::new();
+    let mut out: HashSet<String> = HashSet::new();
     for entry in WalkDir::new(&base).min_depth(1) {
         let Ok(e) = entry else { continue };
         let name = e.file_name().to_string_lossy();
         if !is_gguf_name(&name) || !is_mmproj_name(&name) {
             continue;
         }
-        out.push(join_dir_key(&base_key, &rel_path_str(&base, e.path())));
+        out.insert(join_dir_key(&base_key, &rel_path_str(&base, e.path())));
     }
+    // Python: d.parent.glob("*.gguf")，仅上一级目录的直属文件
+    if let Some(parent) = d.parent().filter(|p| !p.as_os_str().is_empty()) {
+        if let Ok(rd) = fs::read_dir(parent) {
+            for e in rd.flatten() {
+                let name = e.file_name().to_string_lossy().into_owned();
+                if is_gguf_name(&name) && is_mmproj_name(&name) && e.path().is_file() {
+                    out.insert(normalize_dir_key(&e.path()));
+                }
+            }
+        }
+    }
+    let mut out: Vec<String> = out.into_iter().collect();
     out.sort();
     out
 }
 
 static RE_TOKEN_SPLIT: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"[^a-zA-Z0-9]+").expect("static regex"));
+
+/// Python 对位 `_find_draft_model`：模型目录子树或上一级目录内 mtp 开头的 .gguf，取体积最小。
+pub fn find_draft_model(model_path: &Path) -> Option<PathBuf> {
+    let dir = match model_path.parent() {
+        Some(p) if p.as_os_str().is_empty() => PathBuf::from("."),
+        Some(p) => p.to_path_buf(),
+        None => return None,
+    };
+    let mut candidates: Vec<(u64, String, PathBuf)> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut add = |p: PathBuf| {
+        let key = p.to_string_lossy().to_string();
+        if !seen.insert(key.clone()) {
+            return;
+        }
+        if let Ok(st) = p.metadata() {
+            candidates.push((st.len(), key, p));
+        }
+    };
+    let is_mtp_file = |p: &Path| {
+        p.is_file()
+            && p.extension()
+                .map(|x| x.eq_ignore_ascii_case("gguf"))
+                .unwrap_or(false)
+            && p.file_name()
+                .map(|n| n.to_string_lossy().to_lowercase().starts_with("mtp"))
+                .unwrap_or(false)
+    };
+    let mut stack = vec![dir.clone()];
+    while let Some(d) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&d) else {
+            continue;
+        };
+        let mut entries: Vec<_> = rd.flatten().collect();
+        entries.sort_by_key(|e| e.file_name());
+        for e in entries {
+            let p = e.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else if is_mtp_file(&p) {
+                add(p);
+            }
+        }
+    }
+    if let Some(parent) = dir.parent().filter(|p| !p.as_os_str().is_empty()) {
+        if let Ok(rd) = std::fs::read_dir(parent) {
+            for e in rd.flatten() {
+                let p = e.path();
+                if is_mtp_file(&p) {
+                    add(p);
+                }
+            }
+        }
+    }
+    // Python min((size, str(p), p))：体积优先，平局按路径字符串序
+    candidates.sort();
+    candidates.into_iter().next().map(|(_, _, p)| p)
+}
 
 /// Python 对位 `_pick_mmproj`（词集交集打分；平局取 sorted 后第一个）。
 pub fn pick_mmproj(model_path: &str, mmprojs: &[String]) -> String {
@@ -447,10 +523,12 @@ pub struct ModelEntry {
     pub size_mb: f64,
     pub mmprojs: Vec<String>,
     pub pick_mmproj: String,
+    pub mtp_draft: String,
     pub moe: bool,
     pub expert_count: i64,
     pub ctx: i64,
     pub layers: i64,
+    pub nextn: i64,
 }
 
 /// 磁盘缓存文件 `llama_scan_cache.json`：`{"dirs": {dir: {fingerprint, models}}}`。
@@ -564,7 +642,7 @@ fn dir_fingerprint(
     fp
 }
 
-/// Python 对位 `_scan_full`（排除 mmproj/mtp/非首分片，聚合同目录 mmproj）。
+/// Python 对位 `_scan_full`（排除 mmproj/mtp/非首分片，合片统计大小，聚合 mmproj）。
 pub fn scan_full(base: &Path) -> Vec<ModelEntry> {
     let base_key = normalize_dir_key(base);
     let base_norm = PathBuf::from(&base_key);
@@ -587,33 +665,75 @@ pub fn scan_full(base: &Path) -> Vec<ModelEntry> {
         .map(|(p, _)| p.clone())
         .collect();
     mmprojs_all.sort();
+    // 分片按 (所属目录, 前缀) 归组，用于合片统计大小
+    let mut shards: HashMap<(String, String), Vec<String>> = HashMap::new();
+    for (pstr, name) in &all_gguf {
+        if let Some((prefix, _)) = shard_info(name) {
+            shards
+                .entry((parent_dir_str(pstr), prefix.to_string()))
+                .or_default()
+                .push(pstr.clone());
+        }
+    }
     let mut out = Vec::new();
+    let mut draft_cache: HashMap<String, Option<PathBuf>> = HashMap::new();
     for (pstr, name) in &all_gguf {
         if is_mmproj_name(name) || is_mtp_name(name) || !is_first_shard(name) {
             continue;
         }
-        let size_mb = match fs::metadata(pstr) {
-            Ok(md) => py_round1(md.len() as f64 / (1024.0 * 1024.0)),
-            Err(_) => py_round1(0.0), // Python OSError → 0
+        let (files, display_name) = match shard_info(name) {
+            Some((prefix, _)) => {
+                let key = (parent_dir_str(pstr), prefix.to_string());
+                (
+                    shards
+                        .get(&key)
+                        .cloned()
+                        .unwrap_or_else(|| vec![pstr.clone()]),
+                    format!("{prefix}.gguf"),
+                )
+            }
+            None => (vec![pstr.clone()], name.clone()),
         };
+        let mut size_mb = 0.0;
+        for f in &files {
+            if let Ok(md) = fs::metadata(f) {
+                size_mb += md.len() as f64 / (1024.0 * 1024.0);
+            }
+        }
         let info = extract_model_info(&read_gguf_meta(Path::new(pstr)));
         let pdir = parent_dir_str(pstr); // Python str(p.parent)
+        let pdir_key = path_sort_key(&pdir);
+        let pparent_key = path_sort_key(&parent_dir_str(&pdir));
         let mmprojs: Vec<String> = mmprojs_all
             .iter()
-            .filter(|m| path_in_dir(m, &pdir))
+            .filter(|m| {
+                path_in_dir(m, &pdir) || {
+                    let mdir_key = path_sort_key(&parent_dir_str(m));
+                    mdir_key == pdir_key || mdir_key == pparent_key
+                }
+            })
             .cloned()
             .collect();
         let pick_mmproj = pick_mmproj(pstr, &mmprojs);
+        let draft = if draft_cache.contains_key(&pdir) {
+            draft_cache[&pdir].clone()
+        } else {
+            let d = find_draft_model(Path::new(pstr));
+            draft_cache.insert(pdir.clone(), d.clone());
+            d
+        };
         out.push(ModelEntry {
-            name: name.clone(),
+            name: display_name,
             path: pstr.clone(),
-            size_mb,
+            size_mb: py_round1(size_mb),
             mmprojs,
             pick_mmproj,
+            mtp_draft: draft.map(|p| normalize_dir_key(&p)).unwrap_or_default(),
             moe: info.moe,
             expert_count: info.experts,
             ctx: info.ctx,
             layers: info.layers,
+            nextn: info.nextn,
         });
     }
     out
@@ -645,6 +765,11 @@ fn path_sort_key(p: &str) -> Vec<String> {
         .filter(|s| !s.is_empty())
         .map(str::to_lowercase)
         .collect()
+}
+
+/// Windows 路径相等（分隔符归一 + Unicode 小写，逐段比较）。
+pub fn same_path(a: &str, b: &str) -> bool {
+    path_sort_key(a) == path_sort_key(b)
 }
 
 /// Python `str(p.relative_to(base))`：Windows 相对路径以 `\` 连接。
@@ -869,7 +994,7 @@ mod tests {
     use std::thread;
     use std::time::Duration;
 
-    use GgufValue::{Array, Int, Str};
+    use GgufValue::{Array, Bool, Int, Str};
 
     // ── 测试辅助（Python 测试文件顶部构造函数直译）──
 
@@ -949,6 +1074,7 @@ mod tests {
                 ctx: 131072,
                 layers: 80,
                 experts: 64,
+                nextn: 0,
                 moe: true
             }
         );
@@ -1028,6 +1154,7 @@ mod tests {
                 ctx: 0,
                 layers: 0,
                 experts: 0,
+                nextn: 0,
                 moe: false
             }
         );
@@ -1169,7 +1296,7 @@ mod tests {
         let got: BTreeMap<String, ModelEntry> =
             models.iter().map(|m| (m.name.clone(), m.clone())).collect();
         let mut expect = std::collections::BTreeSet::new();
-        expect.insert("model-00001-of-00002.gguf".to_string());
+        expect.insert("model.gguf".to_string());
         expect.insert("plain.gguf".to_string());
         assert_eq!(
             got.keys()
@@ -1177,7 +1304,7 @@ mod tests {
                 .collect::<std::collections::BTreeSet<_>>(),
             expect
         );
-        let first = &got["model-00001-of-00002.gguf"];
+        let first = &got["model.gguf"];
         assert_eq!(first.ctx, 32768);
         assert_eq!(first.layers, 64);
         assert!(first.moe);
@@ -1278,6 +1405,30 @@ mod tests {
         let m = read_gguf_meta(&p);
         assert_eq!(get(&m, "llama.expert_count"), &Int(4));
         assert_eq!(get(&m, "test.array"), &Array(vec![Int(1), Int(2)]));
+    }
+
+    /// 回归：数组元素为 bool/f32/f64 时也能解析（Qwen4 recurrent_layers 为 array<bool>）。
+    #[test]
+    fn test_array_bool_elements() {
+        let mut array_payload = u32_payload(7); // 元素类型 bool
+        array_payload.extend_from_slice(&u64_payload(3));
+        array_payload.extend_from_slice(&[1u8, 0, 1]);
+        let data = gguf_bytes(
+            &[
+                ("test.bools", 9, array_payload),
+                ("llama.block_count", 4, u32_payload(41)),
+            ],
+            3,
+        );
+        let td = tempfile::tempdir().unwrap();
+        let p = td.path().join("qwen4.gguf");
+        fs::write(&p, data).unwrap();
+        let m = read_gguf_meta(&p);
+        assert_eq!(
+            get(&m, "test.bools"),
+            &Array(vec![Bool(true), Bool(false), Bool(true)])
+        );
+        assert_eq!(get(&m, "llama.block_count"), &Int(41));
     }
 
     /// Python 测试直译：TestReadGgufMeta::test_non_gguf_magic
@@ -1599,9 +1750,10 @@ mod tests {
         assert_eq!(models.len(), 1);
         let m = &models[0];
         assert!(m.path.ends_with("sub\\model.gguf"));
-        assert_eq!(m.mmprojs.len(), 1);
-        assert!(m.mmprojs[0].ends_with("sub\\mmproj-a.gguf"));
-        assert!(m.pick_mmproj.ends_with("sub\\mmproj-a.gguf"));
+        assert_eq!(m.mmprojs.len(), 2);
+        assert!(m.mmprojs.iter().any(|p| p.ends_with("sub\\mmproj-a.gguf")));
+        assert!(m.mmprojs.iter().any(|p| p.ends_with("mmproj-top.gguf")));
+        assert!(m.pick_mmproj.ends_with("mmproj-top.gguf"));
     }
 
     #[test]

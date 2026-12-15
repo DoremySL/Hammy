@@ -54,10 +54,12 @@ pub fn ai_override() -> Option<Value> {
         .or_else(|| llama.get("model").and_then(Value::as_str))
         .unwrap_or("")
         .to_string();
-    let model_cfg = config_store::load_llama_model_configs()
-        .get(&last_model)
-        .cloned()
-        .unwrap_or(Value::Null);
+    let model_cfg = crate::services::llama_cpp::model_cfg_by_path(
+        &config_store::load_llama_model_configs(),
+        &last_model,
+    )
+    .cloned()
+    .unwrap_or(Value::Null);
     let host = {
         // Python 对位 model_cfg.get("host") or llama.get("host") or "127.0.0.1"
         let pick = |src: &Value| -> String {
@@ -79,7 +81,7 @@ pub fn ai_override() -> Option<Value> {
     let port: i64 = pick_port(&model_cfg)
         .or_else(|| pick_port(&llama))
         .unwrap_or(8080);
-    // Python 对位 max(1, int(model_cfg.get("parallel") or llama.get("parallel") or 1))
+    // Python 对位 max(1, int(model_cfg.get("parallel") or llama.get("parallel") or DEFAULTS["parallel"]))
     let model_par = model_cfg.get("parallel");
     let chosen = if py_flag(model_par) {
         model_par
@@ -88,8 +90,16 @@ pub fn ai_override() -> Option<Value> {
     } else {
         None
     };
-    // int() 失败回落 1（Python except (TypeError, ValueError)）
-    let workers = chosen.map(|v| py_int(v, 1)).unwrap_or(1).max(1);
+    // int() 失败回落默认 parallel（Python except (TypeError, ValueError)）
+    let default_workers = crate::services::llama_cpp::defaults()
+        .get("parallel")
+        .map(|v| py_int(v, 4))
+        .unwrap_or(4)
+        .max(1);
+    let workers = chosen
+        .map(|v| py_int(v, default_workers))
+        .unwrap_or(default_workers)
+        .max(1);
     Some(serde_json::json!({
         "model": DEFAULT_MODEL,
         "api_key": DEFAULT_API_KEY,

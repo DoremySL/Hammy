@@ -164,12 +164,9 @@ class TestBuildArgsMoeCache(unittest.TestCase):
 class TestBuildArgsKvQuant(unittest.TestCase):
     """_build_args：KV 量化小写传参；空 = 不启用（不传入参数）。"""
 
-    def test_default_q8(self):
+    def test_default_off(self):
         args = llama_cpp._build_args(Path("m.gguf"), {})
-        i = args.index("--cache-type-k")
-        self.assertEqual(args[i + 1], "q8_0")  # 默认 q8_0，小写
-        self.assertEqual(args[i + 2], "--cache-type-v")
-        self.assertEqual(args[i + 3], "q8_0")
+        self.assertNotIn("--cache-type-k", args)  # 默认不启用
 
     def test_empty_omitted(self):
         args = llama_cpp._build_args(Path("m.gguf"), {"kv_quant": ""})
@@ -185,13 +182,14 @@ class TestBuildArgsKvQuant(unittest.TestCase):
         i = args.index("--cache-type-k")
         self.assertEqual(args[i + 1], "iq4_nl")
 
-    def test_kv_preset_off_by_default(self):
-        # 默认（空预设）→ 不传 --kv-unified
+    def test_kv_preset_default_unified(self):
+        # 默认统一 KV → 传 --kv-unified
         args = llama_cpp._build_args(Path("m.gguf"), {})
-        self.assertNotIn("--kv-unified", args)
-        # 预设 kv_unified → 传 --kv-unified
-        args = llama_cpp._build_args(Path("m.gguf"), {"kv_preset": "kv_unified"})
         self.assertIn("--kv-unified", args)
+        # 关闭统一 KV → 传 --no-kv-unified
+        args = llama_cpp._build_args(Path("m.gguf"), {"kv_preset": "no_kv_unified"})
+        self.assertIn("--no-kv-unified", args)
+        self.assertNotIn("--kv-unified", args)
 
     def test_load_mode_default_none(self):
         # 默认 none（DEFAULTS）→ 传 --load-mode none
@@ -311,14 +309,14 @@ class TestLaunchMmprojAuto(unittest.TestCase):
         self.assertEqual(cmd[i + 1], "C:/models/mmproj-qwen2.5vl.gguf")
 
     def test_no_auto_detect_when_disabled(self):
-        # mmproj_auto=False（前端「不使用」）→ 不自动检测，显式 --no-mmproj 防新版自动加载
+        # mmproj_auto=False（前端「不使用」）→ 不自动检测，也不传任何 mmproj 参数
         with mock.patch("gui_app.llama_cpp.scan_mmprojs") as sc, \
              mock.patch("gui_app.llama_cpp._pick_mmproj") as pk:
             cmd = self._launch_cmd({"mmproj_auto": False})
         sc.assert_not_called()
         pk.assert_not_called()
         self.assertNotIn("--mmproj", cmd)
-        self.assertIn("--no-mmproj", cmd)
+        self.assertNotIn("--no-mmproj", cmd)
 
     def test_explicit_mmproj_wins(self):
         # 显式指定投影文件 → 跳过自动检测，用显式路径

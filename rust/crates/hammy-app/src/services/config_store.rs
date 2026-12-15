@@ -18,7 +18,7 @@ fn _default_config() -> Value {
             "model": "model",
             "base_url": "http://localhost:8080/v1",
             "api_key": "not-needed",
-            "max_tokens": 3000,
+            "max_tokens": 10240,
             "temperature": 0.6,
             "top_p": 0.8,
             "retry_times": 2,

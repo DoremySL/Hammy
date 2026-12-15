@@ -138,7 +138,7 @@ fn test_load_config_fills_missing_and_keeps_user_values() {
     assert_eq!(cfg["theme"], json!("dark"));
     // 缺失段/键补全
     assert_eq!(cfg["ai"]["base_url"], json!("http://localhost:8080/v1"));
-    assert_eq!(cfg["ai"]["max_tokens"], json!(3000));
+    assert_eq!(cfg["ai"]["max_tokens"], json!(10240));
     assert_eq!(cfg["video"]["sampling_points"], json!(11));
     assert_eq!(cfg["active_prompt_id"], json!("default"));
     assert_eq!(cfg["nfo_auto_export"], json!(false));

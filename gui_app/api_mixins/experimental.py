@@ -1006,12 +1006,12 @@ class ExperimentalMixin:
 
     def get_llama_status(self) -> Dict[str, Any]:
         """获取 llama.cpp 安装/运行状态与模型列表。"""
-        from ..llama_cpp import get_status, DEFAULTS, ensure_model_configs
+        from ..llama_cpp import get_status, DEFAULTS, ensure_model_configs, _model_cfg_for
         st = get_status()
         ensure_model_configs(st.get("models") or [])
         llama_cfg = load_llama_config()
         target = str(llama_cfg.get("last_model") or llama_cfg.get("model") or "")
-        mcfg = load_llama_model_configs().get(target, {}) or {}
+        mcfg = _model_cfg_for(target, load_llama_model_configs())[1]
         st["config"] = {
             **DEFAULTS,
             **llama_cfg,
@@ -1092,10 +1092,10 @@ class ExperimentalMixin:
 
     def _llama_autostart_params(self, target: str) -> Dict[str, Any]:
         """自动启动参数：全局运行参数 + 目标模型 per-model 配置叠加（剔除非运行键）。"""
-        from ..llama_cpp import _GLOBAL_ONLY_KEYS
+        from ..llama_cpp import _GLOBAL_ONLY_KEYS, _model_cfg_for
         llama = load_llama_config() or {}
         params = {k: v for k, v in llama.items() if k not in _GLOBAL_ONLY_KEYS}
-        mcfg = load_llama_model_configs().get(target, {})
+        mcfg = _model_cfg_for(target, load_llama_model_configs())[1]
         params.update({k: v for k, v in mcfg.items() if v is not None})
         return params
 
@@ -1153,7 +1153,7 @@ class ExperimentalMixin:
     def llama_launch_plan(self) -> Optional[Dict[str, Any]]:
         """预解析集成启动目标/参数/覆盖值；配置构建与实际启动共用同一份。"""
         from ..llama_integration import DEFAULT_API_KEY, DEFAULT_MODEL
-        from ..llama_cpp import _local_host, get_status
+        from ..llama_cpp import _local_host, get_status, DEFAULTS
         if not load_llama_config().get("enabled", False):
             return None
         st = get_status()
@@ -1169,9 +1169,9 @@ class ExperimentalMixin:
         except (TypeError, ValueError):
             port = 8080
         try:
-            parallel = max(1, int(params.get("parallel") or 1))
+            parallel = max(1, int(params.get("parallel") or DEFAULTS["parallel"]))
         except (TypeError, ValueError):
-            parallel = 1
+            parallel = DEFAULTS["parallel"]
         host = _local_host(str(params.get("host") or "127.0.0.1"))
         return {"target": target, "params": params,
                 "already_running": bool(st.get("running")),

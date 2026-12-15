@@ -198,7 +198,7 @@ class TestEnsureModelConfigs(unittest.TestCase):
         self.assertEqual(set(mcfgs), {"C:/a.gguf", "C:/b.gguf"})
         for p in ("C:/a.gguf", "C:/b.gguf"):
             e = mcfgs[p]
-            self.assertEqual(e["ctx"], llama_cpp.DEFAULTS["ctx"])  # 上下文窗口初始默认（与全局默认同源）
+            self.assertEqual(e["ctx"], 8192)  # 不超过模型训练上下文（默认 40960）
             self.assertEqual(e["ngl"], 100)      # 其余继承当前全局参数
             self.assertEqual(e["host"], "0.0.0.0")
             self.assertNotIn("n_cpu_moe", e)     # 非 MoE 不写 --n-cpu-moe
@@ -813,7 +813,7 @@ class TestGetLlamaStatusConfig(unittest.TestCase):
         self.assertEqual(c["host"], "0.0.0.0")
         self.assertEqual(c["port"], 9999)
         # 未覆盖键由 DEFAULTS 兜底（前端读取的完整结构）
-        self.assertEqual(c["ngl"], 999)
+        self.assertEqual(c["ngl"], "all")
         self.assertEqual(c["load_mode"], "none")
         self.assertEqual(c["models_dir"], "C:/models")
         # 偏好键齐全

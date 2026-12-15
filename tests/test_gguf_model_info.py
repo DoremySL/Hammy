@@ -55,7 +55,8 @@ class TestExtractModelInfo(unittest.TestCase):
                 "qwen2.context_length": 131072, "qwen2.block_count": 80,
                 "qwen2.expert_count": 64}
         info = llama_cpp._extract_model_info(meta)
-        self.assertEqual(info, {"ctx": 131072, "layers": 80, "experts": 64, "moe": True})
+        self.assertEqual(info, {"ctx": 131072, "layers": 80, "experts": 64,
+                                "nextn": 0, "moe": True})
 
     def test_arch_prefix_fallback_llama(self):
         # 架构前缀键缺失时回退 llama.*
@@ -101,7 +102,8 @@ class TestExtractModelInfo(unittest.TestCase):
 
     def test_empty_meta(self):
         info = llama_cpp._extract_model_info({})
-        self.assertEqual(info, {"ctx": 0, "layers": 0, "experts": 0, "moe": False})
+        self.assertEqual(info, {"ctx": 0, "layers": 0, "experts": 0,
+                                "nextn": 0, "moe": False})
 
     def test_unparseable_value(self):
         meta = {"general.architecture": "llama", "llama.context_length": "很多"}
@@ -195,11 +197,11 @@ class TestScanModelsShards(unittest.TestCase):
             ]))
             models = llama_cpp.scan_models(Path(td))
         by_name = {m["name"]: m for m in models}
-        self.assertEqual(set(by_name), {"model-00001-of-00002.gguf", "plain.gguf"})
-        self.assertEqual(by_name["model-00001-of-00002.gguf"]["ctx"], 32768)
-        self.assertEqual(by_name["model-00001-of-00002.gguf"]["layers"], 64)
-        self.assertTrue(by_name["model-00001-of-00002.gguf"]["moe"])
-        self.assertEqual(by_name["model-00001-of-00002.gguf"]["expert_count"], 8)
+        self.assertEqual(set(by_name), {"model.gguf", "plain.gguf"})
+        self.assertEqual(by_name["model.gguf"]["ctx"], 32768)
+        self.assertEqual(by_name["model.gguf"]["layers"], 64)
+        self.assertTrue(by_name["model.gguf"]["moe"])
+        self.assertEqual(by_name["model.gguf"]["expert_count"], 8)
 
     def test_missing_keys_default_zero(self):
         with tempfile.TemporaryDirectory() as td:
