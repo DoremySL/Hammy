@@ -15,7 +15,7 @@ FLAT_SPAN = 2        # 纯色判定：峰值灰度左右各取几个桶
 FLAT_COVER = 0.99    # 纯色判定：这些桶的像素占比 ≥ 此值 → 纯色帧
 BAR_RATIO = 0.99     # 行/列黑像素占比 ≥ 此值计为黑边
 BAR_MAX_TRIM = 0.45  # 每条边最多裁掉的比例
-JPEG_QUALITY = 88    # 重编码质量（无裁剪时原图直接复用，不经此路径）
+JPEG_QUALITY = 95    # 重编码质量（无裁剪时原图直接复用，不经此路径）
 
 # ── 同点位去重阈值 ──
 _DEDUP_DHASH_MAX = 20   # dhash 粗筛阈值（/64）
@@ -74,7 +74,8 @@ def preprocess_frame_signature(jpeg: bytes) -> Optional[Tuple[bytes, int, bytes]
         content = g.crop((left, top, right, bottom))
         buf = io.BytesIO()
         try:
-            im.crop((left, top, right, bottom)).save(buf, "JPEG", quality=JPEG_QUALITY)
+            im.crop((left, top, right, bottom)).save(
+                buf, "JPEG", quality=JPEG_QUALITY, subsampling=0)
         except Exception:
             return None
         out = buf.getvalue()

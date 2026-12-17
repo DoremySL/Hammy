@@ -384,6 +384,7 @@ def _extract_single_frame(video_path: str, ts: float, vf: str,
         "-i", video_path,
         "-vframes", "1",
         "-vf", vf,
+        "-pix_fmt", "yuvj444p",
         "-q:v", "2",
         "-f", "image2", "pipe:1",
     ]
@@ -403,7 +404,7 @@ def _extract_single_frame(video_path: str, ts: float, vf: str,
 def _default_frame_vf(config: Config) -> str:
     """默认抽帧滤镜：等比缩到长边不超过 frame_max_side。"""
     return (f"scale=min({config.frame_max_side}\\,iw):min({config.frame_max_side}\\,ih)"
-            f":force_original_aspect_ratio=decrease")
+            f":force_original_aspect_ratio=decrease:flags=lanczos")
 
 
 def _extract_frame(video_path: str, ts: float, point_index: int, config: Config,
@@ -489,7 +490,8 @@ def _extract_frames_concat(video_path: str, samples: List[Tuple[float, int]], co
             "-fps_mode", "passthrough",
             # showinfo 须在 setpts 前：读取重基前原始 pts 供段序恢复
             "-vf", (frame_vf or _default_frame_vf(config)) + ",showinfo" + _CONCAT_PTS_FIX,
-            "-q:v", "2", "-f", "image2pipe", "-vcodec", "mjpeg", "pipe:1",
+            "-pix_fmt", "yuvj444p", "-q:v", "2",
+            "-f", "image2pipe", "-vcodec", "mjpeg", "pipe:1",
         ]
         rc, stdout, stderr = run_subprocess_with_cancel(cmd, _EXTRACT_CONCAT_TIMEOUT_SEC, stop_event)
         if rc != 0 or not stdout:
@@ -647,7 +649,7 @@ def _extract_frames_select(video_path: str, samples: List[Tuple[float, int]],
     cmd += [
         "-i", to_long_path(video_path),
         "-vf", f"select='{expr}'," + (frame_vf or _default_frame_vf(config)),
-        "-fps_mode", "passthrough", "-q:v", "2",
+        "-fps_mode", "passthrough", "-pix_fmt", "yuvj444p", "-q:v", "2",
         "-f", "image2pipe", "-vcodec", "mjpeg", "pipe:1",
     ]
     rc, stdout, stderr = run_subprocess_with_cancel(cmd, _EXTRACT_SLOW_TIMEOUT_SEC, stop_event)

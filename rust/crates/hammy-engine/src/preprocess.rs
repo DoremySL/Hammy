@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::io::Cursor;
 
 use base64::Engine;
-use jpeg_encoder::ColorType;
+use jpeg_encoder::{ColorType, SamplingFactor};
 use log::debug;
 use zune_jpeg::JpegDecoder;
 
@@ -23,7 +23,7 @@ pub const BAR_RATIO: f64 = 0.99;
 /// 每条边最多裁掉的比例
 pub const BAR_MAX_TRIM: f64 = 0.45;
 /// 重编码质量（无裁剪时原图直接复用，不经此路径）
-pub const JPEG_QUALITY: u8 = 88;
+pub const JPEG_QUALITY: u8 = 95;
 /// 同点位去重：dhash 汉明距离上限 / NCC 下限
 const _DEDUP_DHASH_MAX: u32 = 20;
 const _DEDUP_NCC_MIN: f64 = 0.80;
@@ -128,7 +128,8 @@ pub fn preprocess_frame_signature(jpeg: &[u8]) -> Option<(Vec<u8>, u64, Vec<u8>)
             return None;
         }
         let mut buf = Cursor::new(Vec::new());
-        let enc = jpeg_encoder::Encoder::new(&mut buf, JPEG_QUALITY);
+        let mut enc = jpeg_encoder::Encoder::new(&mut buf, JPEG_QUALITY);
+        enc.set_sampling_factor(SamplingFactor::F_1_1);
         if is_luma {
             // PIL 对 L 模式原样保存为灰度 JPEG
             let mut crop = Vec::with_capacity(cw * ch);

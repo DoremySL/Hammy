@@ -54,27 +54,27 @@ def get_models_dir() -> Path:
 
 
 # 稳定版构建信息（升级时同步更新）
-STABLE_VERSION = "v1.1.1"
-STABLE_BUILD_TAG = "b12977"
+STABLE_VERSION = "v1.2.0"
+STABLE_BUILD_TAG = "b13368"
 _STABLE_BASE = f"https://github.com/ggml-org/llama.cpp/releases/download/{STABLE_BUILD_TAG}/"
 # 稳定版直链清单（失效时回退 API）
 _STABLE_BUILDS = [
     {"type": "cuda", "ver": "13.5",
      "precompiled_url": _STABLE_BASE + f"llama-{STABLE_BUILD_TAG}-bin-win-cuda-13.5-x64.zip",
-     "precompiled_size": 234761095,
+     "precompiled_size": 229711961,
      "cudart_url": _STABLE_BASE + "cudart-llama-bin-win-cuda-13.5-x64.zip",
      "cudart_size": 426314199},
     {"type": "cuda", "ver": "12.4",
      "precompiled_url": _STABLE_BASE + f"llama-{STABLE_BUILD_TAG}-bin-win-cuda-12.4-x64.zip",
-     "precompiled_size": 375547503,
+     "precompiled_size": 389543210,
      "cudart_url": _STABLE_BASE + "cudart-llama-bin-win-cuda-12.4-x64.zip",
      "cudart_size": 391443627},
     {"type": "vulkan", "ver": "",
      "precompiled_url": _STABLE_BASE + f"llama-{STABLE_BUILD_TAG}-bin-win-vulkan-x64.zip",
-     "precompiled_size": 38599391, "cudart_url": "", "cudart_size": 0},
+     "precompiled_size": 30696248, "cudart_url": "", "cudart_size": 0},
     {"type": "cpu", "ver": "",
      "precompiled_url": _STABLE_BASE + f"llama-{STABLE_BUILD_TAG}-bin-win-cpu-x64.zip",
-     "precompiled_size": 25598865, "cudart_url": "", "cudart_size": 0},
+     "precompiled_size": 27446602, "cudart_url": "", "cudart_size": 0},
 ]
 GITHUB_TAG_API = "https://api.github.com/repos/ggml-org/llama.cpp/releases/tags/"
 # 预发布版取列表首个
@@ -1194,7 +1194,7 @@ def install(build_sel: str, log_fn=None, proxy: str = "",
             return {"ok": False, "error": "解压后未找到 llama-server.exe，目录结构可能异常"}
         models_dir = get_models_dir()
         models_dir.mkdir(parents=True, exist_ok=True)
-        log_fn(f"[完成] 安装完成：llama.cpp（{tag}）已就绪，模型请放入 {models_dir}")
+        log_fn(f"[完成] 安装完成：llama.cpp（{tag}）已就绪，请进入本地推理页面下载模型或将模型放入 {models_dir}")
         _auto_enable()
         return {"ok": True,
                 "message": f"llama.cpp（{tag}）安装完成",

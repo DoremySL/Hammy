@@ -637,6 +637,8 @@ fn _extract_single_frame(
         "1".into(),
         "-vf".into(),
         vf.to_string(),
+        "-pix_fmt".into(),
+        "yuvj444p".into(),
         "-q:v".into(),
         "2".into(),
         "-f".into(),
@@ -678,7 +680,7 @@ fn _extract_single_frame(
 /// 默认抽帧滤镜：等比缩到长边不超过 frame_max_side。
 fn _default_frame_vf(config: &Config) -> String {
     format!(
-        "scale=min({}\\,iw):min({}\\,ih):force_original_aspect_ratio=decrease",
+        "scale=min({}\\,iw):min({}\\,ih):force_original_aspect_ratio=decrease:flags=lanczos",
         config.frame_max_side, config.frame_max_side
     )
 }
@@ -869,6 +871,8 @@ fn _extract_frames_concat(
                 .unwrap_or_else(|| _default_frame_vf(config)),
             _CONCAT_PTS_FIX
         ),
+        "-pix_fmt".into(),
+        "yuvj444p".into(),
         "-q:v".into(),
         "2".into(),
         "-f".into(),
@@ -1211,6 +1215,8 @@ fn _extract_frames_select(
         vf,
         "-fps_mode".into(),
         "passthrough".into(),
+        "-pix_fmt".into(),
+        "yuvj444p".into(),
         "-q:v".into(),
         "2".into(),
         "-f".into(),
@@ -1929,7 +1935,9 @@ mod tests {
                 "-vframes".into(),
                 "1".into(),
                 "-vf".into(),
-                "scale=min(672\\,iw):min(672\\,ih):force_original_aspect_ratio=decrease".into(),
+                "scale=min(672\\,iw):min(672\\,ih):force_original_aspect_ratio=decrease:flags=lanczos".into(),
+                "-pix_fmt".into(),
+                "yuvj444p".into(),
                 "-q:v".into(),
                 "2".into(),
                 "-f".into(),

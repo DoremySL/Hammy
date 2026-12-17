@@ -105,8 +105,8 @@ pub fn get_models_dir() -> PathBuf {
 }
 
 /// 稳定版构建信息（升级时同步更新）。
-pub const STABLE_VERSION: &str = "v1.1.1";
-pub const STABLE_BUILD_TAG: &str = "b12977";
+pub const STABLE_VERSION: &str = "v1.2.0";
+pub const STABLE_BUILD_TAG: &str = "b13368";
 /// Python: `GITHUB_TAG_API`——按 tag 取稳定构建 release。
 pub const GITHUB_TAG_API: &str = "https://api.github.com/repos/ggml-org/llama.cpp/releases/tags/";
 /// Python: `GITHUB_API`（per_page=5：预发布版走列表取首个，通常为最新 b 号构建）
@@ -276,27 +276,27 @@ fn stable_builds() -> Vec<Value> {
         json!({
             "type": "cuda", "ver": "13.5", "key": "cuda-13.5",
             "precompiled_url": stable_asset(&format!("llama-{STABLE_BUILD_TAG}-bin-win-cuda-13.5-x64.zip")),
-            "precompiled_size": 234761095_i64,
+            "precompiled_size": 229711961_i64,
             "cudart_url": stable_asset("cudart-llama-bin-win-cuda-13.5-x64.zip"),
             "cudart_size": 426314199_i64,
         }),
         json!({
             "type": "cuda", "ver": "12.4", "key": "cuda-12.4",
             "precompiled_url": stable_asset(&format!("llama-{STABLE_BUILD_TAG}-bin-win-cuda-12.4-x64.zip")),
-            "precompiled_size": 375547503_i64,
+            "precompiled_size": 389543210_i64,
             "cudart_url": stable_asset("cudart-llama-bin-win-cuda-12.4-x64.zip"),
             "cudart_size": 391443627_i64,
         }),
         json!({
             "type": "vulkan", "ver": "", "key": "vulkan",
             "precompiled_url": stable_asset(&format!("llama-{STABLE_BUILD_TAG}-bin-win-vulkan-x64.zip")),
-            "precompiled_size": 38599391_i64,
+            "precompiled_size": 30696248_i64,
             "cudart_url": "", "cudart_size": 0_i64,
         }),
         json!({
             "type": "cpu", "ver": "", "key": "cpu",
             "precompiled_url": stable_asset(&format!("llama-{STABLE_BUILD_TAG}-bin-win-cpu-x64.zip")),
-            "precompiled_size": 25598865_i64,
+            "precompiled_size": 27446602_i64,
             "cudart_url": "", "cudart_size": 0_i64,
         }),
     ]
@@ -1797,7 +1797,7 @@ pub fn install(
             return json!({"ok": false, "error": format!("安装失败: {e}")});
         }
         log(&format!(
-            "[完成] 安装完成：llama.cpp（{tag}）已就绪，模型请放入 {}",
+            "[完成] 安装完成：llama.cpp（{tag}）已就绪，请进入本地推理页面下载模型或将模型放入 {}",
             py_path_str(&models_dir)
         ));
         auto_enable();
