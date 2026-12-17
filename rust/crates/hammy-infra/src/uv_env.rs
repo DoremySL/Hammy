@@ -473,7 +473,7 @@ fn log_via(log_fn: Option<&dyn Fn(&str)>, msg: &str) {
     }
 }
 
-/// 诊断日志（Python `_debug_log` 对位：stderr 常写，GUI debug 级推送由调用方注入）。
+/// 诊断日志（Python `debug_log` 对位：stderr 常写，GUI debug 级推送由调用方注入）。
 fn dbg_log(dbg_fn: Option<&dyn Fn(&str)>, msg: &str) {
     debug!("{msg}");
     if let Some(f) = dbg_fn {

@@ -980,6 +980,9 @@
   .mirror-rec-badge{font-size:9.5px;font-weight:700;padding:1px 6px;border-radius:var(--r-xs);
     background:var(--accent);color:#fff;letter-spacing:.3px}
   .mirror-opt.recommended{border-color:var(--accent)}
+  .mirror-opt.disabled{opacity:.55;cursor:not-allowed;pointer-events:none}
+  .mirror-retry-row{display:flex;align-items:center;justify-content:center;gap:8px;
+    font-size:11.5px;color:var(--muted);text-align:center}
   .mirror-url-input{width:100%;box-sizing:border-box;padding:8px 10px;border:1px solid var(--border-strong);
     border-radius:var(--r-md);background:var(--panel-2);color:var(--text);font-size:13px;outline:none}
   .mirror-url-input:focus{border-color:var(--accent);background:var(--panel)}

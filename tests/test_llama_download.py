@@ -74,6 +74,7 @@ class TestDownloadUrlsParallelStall(unittest.TestCase):
 
 class _InstallEnv:
     """install 测试环境：临时 LLAMA_DIR + 伪造 release / 构建 / 配置写入。"""
+    PROBE_RANK = ()
 
     def _fake_build(self):
         return {"type": "cuda", "ver": "13", "key": "cuda-13",
@@ -89,11 +90,14 @@ class _InstallEnv:
         p1 = mock.patch.object(llama_cpp, "LLAMA_DIR", llama_dir)
         p2 = mock.patch("gui_app.llama_cpp.get_latest_release_assets",
                         return_value={"ok": True, "channels": [
-                            {"id": "stable", "tag": "b123", "builds": [self._fake_build()]}]})
-        p3 = mock.patch("gui_app.llama_cpp._parse_build_sel",
-                        return_value=self._fake_build())
-        p1.start(); p2.start(); p3.start()
-        self.addCleanup(p1.stop); self.addCleanup(p2.stop); self.addCleanup(p3.stop)
+                            {"id": "pre", "tag": "b123", "builds": [self._fake_build()]}]})
+        p3 = mock.patch.object(llama_cpp, "_STABLE_BUILDS", [self._fake_build()])
+        p4 = mock.patch("gui_app.llama_cpp._fetch_stable_build_from_api", return_value=None)
+        p5 = mock.patch.object(llama_cpp, "_rank_proxies",
+                               return_value=list(self.PROBE_RANK))
+        p1.start(); p2.start(); p3.start(); p4.start(); p5.start()
+        self.addCleanup(p1.stop); self.addCleanup(p2.stop)
+        self.addCleanup(p3.stop); self.addCleanup(p4.stop); self.addCleanup(p5.stop)
         return llama_dir
 
     def _capture_llama_config(self):
@@ -200,7 +204,7 @@ class TestInstallPartialKeep(unittest.TestCase, _InstallEnv):
 
     def test_install_unknown_channel_fails(self):
         self._patch_env()
-        r = llama_cpp.install("cuda-13", channel="pre")
+        r = llama_cpp.install("cuda-13", channel="beta")
         self.assertFalse(r["ok"])
         self.assertIn("未找到版本渠道", r["error"])
 
@@ -213,7 +217,7 @@ class TestInstallPartialKeep(unittest.TestCase, _InstallEnv):
         with mock.patch.object(llama_cpp, "LLAMA_DIR", llama_dir), \
              mock.patch("gui_app.llama_cpp.get_latest_release_assets",
                         side_effect=OSError("network unreachable")):
-            r = llama_cpp.install("cuda-13", log_fn=logs.append)
+            r = llama_cpp.install("cuda-13", log_fn=logs.append, channel="pre")
         self.assertFalse(r["ok"])
         self.assertIn("获取 release 失败", r["error"])
         self.assertTrue(any("请稍后再试" in s for s in logs), logs)
@@ -313,7 +317,7 @@ class TestReleaseCache(unittest.TestCase):
         self.addCleanup(setattr, llama_cpp, "_release_fetching", False)
 
     def _gpu(self):
-        return mock.patch.object(llama_cpp, "detect_gpu",
+        return mock.patch.object(llama_cpp, "detect_gpu_cached",
                                  return_value={"cuda_max": "", "gpu_name": "x"})
 
     def test_waiter_rejects_stale_cache_and_refetches(self):
@@ -359,7 +363,7 @@ class TestReleaseCache(unittest.TestCase):
             rb = llama_cpp.get_latest_release_assets()
             ta.join()
         self.assertIs(result["r"], rb)
-        self.assertEqual(len(calls), 2)  # 一轮 = 列表 + 稳定 tag 两个请求，等待者不重复抓取
+        self.assertEqual(len(calls), 1)  # 一轮 = 一次列表请求，等待者不重复抓取
 
     def test_cache_timestamp_set_after_fetch(self):
         # TTL 从抓取完成时刻起算：抓取耗时超过 TTL 后缓存仍有效
@@ -375,11 +379,11 @@ class TestReleaseCache(unittest.TestCase):
             r1 = llama_cpp.get_latest_release_assets()
             r2 = llama_cpp.get_latest_release_assets()
         self.assertIs(r2, r1)  # 若时间戳写于抓取前，age 0.7s > TTL 0.2s 会 miss 重抓
-        self.assertEqual(len(calls), 2)  # 一轮 = 列表 + 稳定 tag 两个请求
+        self.assertEqual(len(calls), 1)  # 一轮 = 一次列表请求
 
 
 class TestReleaseChannels(unittest.TestCase):
-    """get_latest_release_assets：稳定版（latest 端点）/预发布版（列表）双渠道解析。"""
+    """预发布渠道从 release 列表解析；稳定渠道来自静态清单。"""
 
     def setUp(self):
         llama_cpp._cached_release = None
@@ -389,35 +393,30 @@ class TestReleaseChannels(unittest.TestCase):
         self.addCleanup(setattr, llama_cpp, "_cached_release_at", 0.0)
         self.addCleanup(setattr, llama_cpp, "_release_fetching", False)
 
-    def _run(self, rels, stable_rel=None):
-        """stable_rel：按 tag 拉取的稳定构建 release；None/抛错 = 稳定渠道不可用。"""
-        def fake_fetch(url, cancel_event=None):
-            if "releases/tags/" in url:
-                if stable_rel is None:
-                    raise OSError("network down")
-                return stable_rel
-            return rels
-        with mock.patch.object(llama_cpp, "_fetch_json", side_effect=fake_fetch), \
-             mock.patch.object(llama_cpp, "detect_gpu",
+    def _run(self, rels):
+        with mock.patch.object(llama_cpp, "_fetch_json", side_effect=lambda *a, **k: rels), \
+             mock.patch.object(llama_cpp, "detect_gpu_cached",
                                return_value={"cuda_max": "", "gpu_name": "x"}):
             return llama_cpp.get_latest_release_assets()
 
-    def test_stable_first_even_if_pre_newer(self):
-        r = self._run([_fake_release("b2000", prerelease=True)],
-                      stable_rel=_fake_release("b12359"))
-        self.assertEqual([c["id"] for c in r["channels"]], ["stable", "pre"])
+    def test_pre_channel_parsed_from_list(self):
+        r = self._run([_fake_release("b2000", prerelease=True)])
+        self.assertEqual([c["id"] for c in r["channels"]], ["pre"])
+        self.assertEqual(r["channels"][0]["tag"], "b2000")
+
+    def test_stable_channel_static_without_fetch(self):
+        with mock.patch.object(llama_cpp, "_fetch_json",
+                               side_effect=AssertionError("不应请求 GitHub")), \
+             mock.patch.object(llama_cpp, "detect_gpu_cached",
+                               return_value={"cuda_max": "", "gpu_name": "x"}):
+            r = llama_cpp.get_stable_release_assets()
+        self.assertEqual([c["id"] for c in r["channels"]], ["stable"])
         self.assertEqual(r["channels"][0]["tag"],
                          f"{llama_cpp.STABLE_VERSION} · {llama_cpp.STABLE_BUILD_TAG}")
-        self.assertEqual(r["channels"][1]["tag"], "b2000")
-
-    def test_pre_only_when_no_stable(self):
-        r = self._run([_fake_release("b2000", prerelease=True)], stable_rel=None)
-        self.assertEqual([c["id"] for c in r["channels"]], ["pre"])
 
     def test_no_usable_release_raises(self):
         with self.assertRaises(RuntimeError):
-            self._run([{"tag_name": "x", "assets": []}],
-                      stable_rel={"tag_name": "y", "assets": []})
+            self._run([{"tag_name": "x", "assets": []}])
 
 
 class TestParallelDownloadBehavior(unittest.TestCase):
@@ -535,9 +534,10 @@ class TestParallelDownloadBehavior(unittest.TestCase):
 
 
 class TestInstallAutoSources(unittest.TestCase, _InstallEnv):
-    """自动模式：GitHub 直连失败两次后按序换内置加速源、只补失败的包；手动加速站只试一轮。"""
+    """自动模式：直连失败后按测速排序尝试内置加速源、只补失败的包；手动加速站只试一轮。"""
 
     ACC = tuple(f"https://acc{i}" for i in range(1, 6))
+    PROBE_RANK = ACC
 
     def setUp(self):
         p = mock.patch.object(llama_cpp, "_AUTO_PROXIES", self.ACC)
@@ -576,22 +576,21 @@ class TestInstallAutoSources(unittest.TestCase, _InstallEnv):
         self.assertTrue(r["ok"])
         self.assertEqual(self.calls, [(["http://x/pre.zip", "http://x/cudart.zip"], True)])
 
-    def test_direct_fails_twice_then_first_accelerator(self):
+    def test_direct_fails_then_first_accelerator(self):
         r, logs = self._install(failed_urls={"http://x/pre.zip", "http://x/cudart.zip"})
         self.assertTrue(r["ok"])
         batches = [batch for batch, _ in self.calls]
-        self.assertEqual(batches, [["http://x/pre.zip", "http://x/cudart.zip"]] * 2
+        self.assertEqual(batches, [["http://x/pre.zip", "http://x/cudart.zip"]]
                          + [[f"https://acc1/http://x/{n}.zip" for n in ("pre", "cudart")]])
         self.assertTrue(all(fail_fast for _, fail_fast in self.calls))
-        self.assertTrue(any("GitHub 直连失败，重试一次" in s for s in logs), logs)
-        self.assertTrue(any("改用加速源 https://acc1" in s for s in logs), logs)
+        self.assertFalse(any("GitHub 直连失败" in s for s in logs), logs)
+        self.assertFalse(any("改用加速源" in s for s in logs), logs)
 
     def test_only_failed_archive_is_retried(self):
         r, _ = self._install(failed_urls={"http://x/cudart.zip", "https://acc1/http://x/cudart.zip"})
         self.assertTrue(r["ok"])
         self.assertEqual([batch for batch, _ in self.calls], [
             ["http://x/pre.zip", "http://x/cudart.zip"],
-            ["http://x/cudart.zip"],
             ["https://acc1/http://x/cudart.zip"],
             ["https://acc2/http://x/cudart.zip"],
         ])
@@ -603,7 +602,7 @@ class TestInstallAutoSources(unittest.TestCase, _InstallEnv):
         self.assertFalse(r["ok"])
         self.assertIn("下载失败", r["error"])
         tried = [batch[0].rpartition("http://x/")[0].rstrip("/") for batch, _ in self.calls]
-        self.assertEqual(tried, ["", "", *self.ACC])
+        self.assertEqual(tried, ["", *self.ACC])
         self.assertTrue(any("内置加速源均下载失败" in s for s in logs), logs)
 
     def test_non_source_error_stops_switching(self):

@@ -73,7 +73,7 @@ RC_CANCEL = -2
 log = make_logger("installer")
 
 
-def _debug_log() -> Callable[[str], None]:
+def debug_log() -> Callable[[str], None]:
     """debug_log 开启时日志同时推送前端。"""
     if not load_config().get("debug_log"):
         return log
@@ -113,6 +113,9 @@ _CUDA_CANDIDATES: List[Tuple[str, str]] = sorted(
 
 
 # ── 镜像 / GPU 检测 ──
+_GPU_CACHE: Optional[Dict[str, Any]] = None
+
+
 def detect_gpu() -> Dict[str, Any]:
     """检测 NVIDIA GPU：型号 / 驱动版本 / 驱动支持的 CUDA 上限 + 推荐档位 + 显存。"""
     result = {
@@ -147,6 +150,14 @@ def detect_gpu() -> Dict[str, Any]:
     except Exception:
         pass
     return result
+
+
+def detect_gpu_cached() -> Dict[str, Any]:
+    """GPU 检测结果进程内缓存。"""
+    global _GPU_CACHE
+    if _GPU_CACHE is None:
+        _GPU_CACHE = detect_gpu()
+    return dict(_GPU_CACHE)
 
 
 def _query_cuda_version() -> str:
@@ -734,7 +745,7 @@ def _race_wheel(sources: List[_WheelSource], package: str,
                 log_fn: Optional[Callable[[str], None]],
                 finish_to: Optional[Path] = None) -> Optional[str]:
     """各源并发测速选最快；finish_to 给定时用胜者源下载完整 wheel。返回胜出索引 URL。"""
-    dbg = _debug_log()
+    dbg = debug_log()
     for attempt in range(2):
         if stop_event is not None and stop_event.is_set():
             return None

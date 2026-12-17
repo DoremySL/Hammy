@@ -1047,9 +1047,7 @@ def download_urls_parallel(items: List[Dict[str, Any]], dest_root: str,
     if err:
         return {"ok": False, "error": err, "downloaded": 0, "failed": pre_failed,
                 "cancelled": False, "dir": os.path.abspath(dest_root)}
-    total = sum(e["size"] for e in entries)
-    log_fn(f"开始下载（共 {len(entries)} 个文件"
-           + (f" {fmt_size(total)}" if total else "") + "）")
+    log_fn(f"正在下载 {len(entries)} 个文件")
     r = _download_entries(entries, dest_root, log_fn, progress_cb,
                           cancel_event, cleanup_on_cancel=False, concurrent=True,
                           fail_fast=fail_fast)

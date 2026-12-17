@@ -1182,7 +1182,7 @@ impl Downloader {
         timeout: u64,
     ) -> Result<HttpResponse, HttpSeamError> {
         self.http
-            .urlopen_total(req, timeout, Duration::from_secs(600))
+            .urlopen_total(req, timeout, Duration::from_secs(timeout.max(1)))
     }
 
     /// GET 请求并解析 JSON。Python 对位 `get_json`。
@@ -2806,15 +2806,7 @@ impl Downloader {
                 error: Some(err),
             });
         }
-        log(&format!(
-            "开始下载（共 {} 个文件{}）",
-            entries.len(),
-            if total > 0 {
-                format!(" {}", eng_utils::fmt_size(total as f64))
-            } else {
-                String::new()
-            }
-        ));
+        log(&format!("正在下载 {} 个文件", entries.len()));
         let mut r = self.download_entries(
             &entries,
             dest_root,

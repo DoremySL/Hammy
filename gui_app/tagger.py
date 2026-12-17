@@ -93,7 +93,7 @@ def _server_script() -> Path:
 
 def get_mirrors_info() -> Dict[str, Any]:
     """返回 tagger 安装弹窗数据（GPU 检测与推荐后端）。"""
-    gpu = installer.detect_gpu()
+    gpu = installer.detect_gpu_cached()
     issue = installer.trt_gpu_issue(gpu)
     return {
         "gpu": gpu,
@@ -300,7 +300,7 @@ def install_dependencies(
         _log(f"━━ 步骤 {step}/{steps.total}：检测 UV 并创建虚拟环境 ━━", log_fn)
     else:
         _log(f"━━ 步骤 {step}/{steps.total}：检测显卡与驱动 ━━", log_fn)
-        gpu = installer.detect_gpu()
+        gpu = installer.detect_gpu_cached()
         issue = installer.trt_gpu_issue(gpu)
         if issue:
             return {"ok": False, "error": issue}

@@ -358,6 +358,7 @@ fn dispatch(
         }
         // ── llama.cpp 本地推理（experimental.py llama 段对位） ──
         "get_llama_status" => Ok(services::llama_cpp::get_llama_status()),
+        "get_llama_stable" => Ok(services::llama_cpp::get_stable_release_assets()),
         "get_llama_releases" => {
             let force = args.first().and_then(Value::as_bool).unwrap_or(false);
             Ok(services::llama_cpp::get_llama_releases(force))
@@ -420,12 +421,13 @@ fn dispatch(
             Ok(services::transcribe::set_transcribe_enabled(enabled))
         }
         "install_transcribe" => {
-            // Python 默认：model="whisper-turbo"
-            let model = args
-                .first()
-                .and_then(Value::as_str)
-                .unwrap_or(services::transcribe::DEFAULT_MODEL);
-            Ok(services::transcribe::install_transcribe(model))
+            // Python 默认：model="sensevoice", inject_model="sensevoice"
+            let model = args.first().and_then(Value::as_str).unwrap_or("sensevoice");
+            let inject_model = args.get(1).and_then(Value::as_str).unwrap_or("sensevoice");
+            Ok(services::transcribe::install_transcribe(
+                model,
+                inject_model,
+            ))
         }
         "download_transcribe_model" => {
             let model_key = arg_str(args, 0, "model_key")?;

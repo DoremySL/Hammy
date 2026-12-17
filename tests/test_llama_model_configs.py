@@ -198,7 +198,7 @@ class TestEnsureModelConfigs(unittest.TestCase):
         self.assertEqual(set(mcfgs), {"C:/a.gguf", "C:/b.gguf"})
         for p in ("C:/a.gguf", "C:/b.gguf"):
             e = mcfgs[p]
-            self.assertEqual(e["ctx"], 8192)  # 不超过模型训练上下文（默认 40960）
+            self.assertEqual(e["ctx"], 8192)  # 不超过模型训练上下文（默认 32768）
             self.assertEqual(e["ngl"], 100)      # 其余继承当前全局参数
             self.assertEqual(e["host"], "0.0.0.0")
             self.assertNotIn("n_cpu_moe", e)     # 非 MoE 不写 --n-cpu-moe

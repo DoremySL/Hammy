@@ -1,8 +1,8 @@
 //! GPU 检测与 CUDA 档位推荐（Python gui_app/installer.py 检测部分对位）。
 
 use std::process::{Command, Stdio};
-use std::sync::LazyLock;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, Instant};
 
 #[cfg(windows)]
 use hammy_engine::env::CREATE_NO_WINDOW;
@@ -124,6 +124,16 @@ pub fn detect_gpu() -> GpuInfo {
     detect_gpu_with(&RealNvidiaSmiRunner)
 }
 
+static GPU_CACHE: LazyLock<Mutex<Option<GpuInfo>>> = LazyLock::new(|| Mutex::new(None));
+
+/// Python 对位 `detect_gpu_cached`：进程生命周期缓存 GPU 检测结果。
+pub fn detect_gpu_cached() -> GpuInfo {
+    let mut cache = GPU_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    cache
+        .get_or_insert_with(|| detect_gpu_with(&RealNvidiaSmiRunner))
+        .clone()
+}
+
 /// [`detect_gpu`] 的测试 seam 版（对位 Python mock Popen）。
 pub fn detect_gpu_with(runner: &dyn NvidiaSmiRunner) -> GpuInfo {
     let mut result = GpuInfo::default();
@@ -230,34 +240,6 @@ pub fn pick_cuda_version(cuda_max: &str, candidates: &[(&str, &str)]) -> Option<
 /// Python 对位 `_recommend_cuda`：`pick_cuda_version(...) or "cpu"`。
 pub fn recommend_cuda(cuda_max: &str) -> String {
     pick_cuda_version(cuda_max, CUDA_CANDIDATES).unwrap_or_else(|| "cpu".to_string())
-}
-
-// ═══ TTL 缓存 ═══════════════════════════════════════════════════
-
-/// TTL 缓存（Python `_GPU_CACHE` 对位；测试可用局部实例）。
-#[derive(Debug, Default)]
-pub struct GpuTtlCache {
-    data: Option<GpuInfo>,
-    t: f64,
-}
-
-impl GpuTtlCache {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Python `detect_gpu_cached` 主体（`now - t > ttl` 严格大于才重测）。
-    pub fn get_or_detect(&mut self, runner: &dyn NvidiaSmiRunner, ttl: f64) -> GpuInfo {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs_f64())
-            .unwrap_or(0.0);
-        if self.data.is_none() || now - self.t > ttl {
-            self.data = Some(detect_gpu_with(runner));
-            self.t = now;
-        }
-        self.data.clone().expect("just populated")
-    }
 }
 
 // ═══ Tensor Core 判定 ═══════════════════════════════════════════
@@ -541,26 +523,6 @@ mod tests {
             ]
         );
         assert_eq!(CUDA_CANDIDATES, &[("cu132", "13.2"), ("cu126", "12.6")]);
-    }
-
-    // ── TTL 缓存 ──
-
-    #[test]
-    fn ttl_cache_reuse_and_expiry() {
-        // 局部实例避免并行测试干扰（Python 侧为模块级全局）
-        let fake = FakeRunner::ok("RTX 4070, 580.88, 12288 MiB", "CUDA Version: 13.3");
-        let mut cache = GpuTtlCache::new();
-        let a = cache.get_or_detect(&fake, 60.0);
-        let b = cache.get_or_detect(&fake, 60.0);
-        assert_eq!(a, b);
-        assert_eq!(fake.calls.load(Ordering::Relaxed), 2); // 一次 detect = 查询列 + 表头
-        cache.get_or_detect(&fake, 0.0);
-        cache.get_or_detect(&fake, 0.0);
-        assert_eq!(fake.calls.load(Ordering::Relaxed), 6);
-        let fake2 = FakeRunner::ok("OTHER, 1.0, 1 MiB", "CUDA Version: 1.0");
-        let c = cache.get_or_detect(&fake2, 60.0);
-        assert_eq!(c, a);
-        assert_eq!(fake2.calls.load(Ordering::Relaxed), 0);
     }
 
     // ── Tensor Core 判定 ──

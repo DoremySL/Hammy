@@ -16,10 +16,13 @@ import urllib.error
 import urllib.request
 import zipfile
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from .env import APP_ROOT
-from .installer import detect_gpu, pick_cuda_version, start_cancel_watcher, InstallSteps, ver_tuple as _ver_tuple
+from .installer import (
+    InstallSteps, debug_log, detect_gpu_cached, pick_cuda_version,
+    start_cancel_watcher, ver_tuple as _ver_tuple,
+)
 from .js_push import js_pusher
 from batch_rename.env import SUBPROCESS_KWARGS
 from batch_rename.subprocess_registry import register_subprocess, unregister_subprocess
@@ -50,16 +53,38 @@ def get_models_dir() -> Path:
         return MODELS_DIR
 
 
-# 稳定版构建指针（升级正式版时同步改这两个常量）
+# 稳定版构建信息（升级时同步更新）
 STABLE_VERSION = "v1.1.1"
 STABLE_BUILD_TAG = "b12977"
+_STABLE_BASE = f"https://github.com/ggml-org/llama.cpp/releases/download/{STABLE_BUILD_TAG}/"
+# 稳定版直链清单（失效时回退 API）
+_STABLE_BUILDS = [
+    {"type": "cuda", "ver": "13.5",
+     "precompiled_url": _STABLE_BASE + f"llama-{STABLE_BUILD_TAG}-bin-win-cuda-13.5-x64.zip",
+     "precompiled_size": 234761095,
+     "cudart_url": _STABLE_BASE + "cudart-llama-bin-win-cuda-13.5-x64.zip",
+     "cudart_size": 426314199},
+    {"type": "cuda", "ver": "12.4",
+     "precompiled_url": _STABLE_BASE + f"llama-{STABLE_BUILD_TAG}-bin-win-cuda-12.4-x64.zip",
+     "precompiled_size": 375547503,
+     "cudart_url": _STABLE_BASE + "cudart-llama-bin-win-cuda-12.4-x64.zip",
+     "cudart_size": 391443627},
+    {"type": "vulkan", "ver": "",
+     "precompiled_url": _STABLE_BASE + f"llama-{STABLE_BUILD_TAG}-bin-win-vulkan-x64.zip",
+     "precompiled_size": 38599391, "cudart_url": "", "cudart_size": 0},
+    {"type": "cpu", "ver": "",
+     "precompiled_url": _STABLE_BASE + f"llama-{STABLE_BUILD_TAG}-bin-win-cpu-x64.zip",
+     "precompiled_size": 25598865, "cudart_url": "", "cudart_size": 0},
+]
 GITHUB_TAG_API = "https://api.github.com/repos/ggml-org/llama.cpp/releases/tags/"
 # 预发布版取列表首个
 GITHUB_API = "https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=5"
-# 自动模式的加速站（GitHub 直连失败两次后按序尝试，不在安装弹窗显示）
+# 自动模式加速站（直连失败后测速选源）
 _AUTO_PROXIES = ("https://ghproxy.felicity.land", "https://cfgh.ikgy.top",
                  "https://ghgo.de5.net", "https://gh.monlor.com", "https://ghproxy.monkeyray.net")
-_AUTO_DIRECT_TRIES = 2
+_PROXY_PROBE_BYTES = 1 << 20
+_PROXY_PROBE_WINDOW = 3.0
+_PROXY_PROBE_TIMEOUT = 5.0
 
 # ── 默认启动参数 ──
 DEFAULTS: Dict[str, Any] = {
@@ -68,7 +93,7 @@ DEFAULTS: Dict[str, Any] = {
     "threads": -1,
     "threads_batch": -1,
     "ngl": "all",
-    "ctx": 40960,
+    "ctx": 32768,
     "batch": 4096,
     "ubatch": 512,
     "npredict": -1,
@@ -97,6 +122,7 @@ DEFAULTS: Dict[str, Any] = {
 _cache_lock = threading.Condition()
 _release_fetching = False
 _cached_release: Optional[Dict[str, Any]] = None
+_cache_gen = 0
 
 _llama_proc: Optional[subprocess.Popen] = None
 _llama_state: Dict[str, Any] = {
@@ -129,9 +155,10 @@ _FETCH_BASE_DELAY = 1.0
 
 
 def _fetch_json(url: str, timeout: float = 20.0,
-                cancel_event: Optional[threading.Event] = None) -> Any:
+                cancel_event: Optional[threading.Event] = None,
+                retries: int = _FETCH_RETRIES) -> Any:
     """抓取并解析 JSON；网络抖动时退避重试。"""
-    for attempt in range(1, _FETCH_RETRIES + 1):
+    for attempt in range(1, retries + 1):
         if cancel_event is not None and cancel_event.is_set():
             raise InstallCancelled()
         try:
@@ -157,14 +184,14 @@ def _fetch_json(url: str, timeout: float = 20.0,
         except InstallCancelled:
             raise
         except urllib.error.HTTPError as e:
-            if (e.code < 500 and e.code != 429) or attempt >= _FETCH_RETRIES:
+            if (e.code < 500 and e.code != 429) or attempt >= retries:
                 raise
         except Exception:
             if cancel_event is not None and cancel_event.is_set():
                 raise InstallCancelled()
-            if attempt >= _FETCH_RETRIES:
+            if attempt >= retries:
                 raise
-        if attempt < _FETCH_RETRIES:
+        if attempt < retries:
             if cancel_event is not None and cancel_event.is_set():
                 raise InstallCancelled()
             time.sleep(_FETCH_BASE_DELAY * attempt)
@@ -184,6 +211,94 @@ def _proxy_url(proxy: str, url: str) -> str:
     if not p or not url.startswith("http"):
         return url
     return f"{p}/{url}"
+
+
+def _rank_proxies(target_url: str, stop_event: Optional[threading.Event] = None,
+                  dbg: Optional[Callable[[str], None]] = None) -> List[str]:
+    """并发测速内置加速站，返回可用站（快→慢）。"""
+    proxies = list(_AUTO_PROXIES)
+    if stop_event is not None and stop_event.is_set():
+        raise InstallCancelled()
+    state = {p: {"n": 0, "done_at": None, "err": ""} for p in proxies}
+    lock = threading.Lock()
+    abort = threading.Event()
+
+    def _set(proxy: str, **kw: Any) -> None:
+        with lock:
+            state[proxy].update(kw)
+
+    def _worker(proxy: str) -> None:
+        head = bytearray()
+        n = 0
+        try:
+            req = urllib.request.Request(
+                _proxy_url(proxy, target_url),
+                headers={
+                    "User-Agent": "video-rename-gui",
+                    "Range": f"bytes=0-{_PROXY_PROBE_BYTES - 1}",
+                })
+            with urllib.request.urlopen(req, timeout=_PROXY_PROBE_TIMEOUT) as resp:
+                stop_watch = start_cancel_watcher(abort, resp.close)
+                try:
+                    while n < _PROXY_PROBE_BYTES and not abort.is_set():
+                        chunk = resp.read(64 * 1024)
+                        if not chunk:
+                            break
+                        if len(head) < 4:
+                            head.extend(chunk[:4 - len(head)])
+                        n += len(chunk)
+                        _set(proxy, n=n)
+                finally:
+                    stop_watch()
+        except Exception as e:
+            if not abort.is_set():
+                _set(proxy, err=str(e)[:100] or "连接失败")
+            return
+        if n > 0 and bytes(head) != b"PK\x03\x04":
+            _set(proxy, err="响应非 zip")
+        elif abort.is_set():
+            return
+        elif n < _PROXY_PROBE_BYTES:
+            _set(proxy, err="响应提前结束")
+        else:
+            _set(proxy, done_at=time.monotonic())
+
+    start = time.monotonic()
+    threads = [threading.Thread(target=_worker, args=(p,), daemon=True,
+                                name="llama-proxy-probe") for p in proxies]
+    for t in threads:
+        t.start()
+    deadline = start + _PROXY_PROBE_WINDOW
+    cancelled = False
+    while time.monotonic() < deadline:
+        if stop_event is not None and stop_event.is_set():
+            cancelled = True
+            break
+        with lock:
+            if all(st["done_at"] is not None or st["err"] for st in state.values()):
+                break
+        time.sleep(0.05)
+    abort.set()
+    end = time.monotonic()
+    if cancelled:
+        raise InstallCancelled()
+    with lock:
+        snap = {p: dict(st) for p, st in state.items()}
+    ok = [(p, st) for p, st in snap.items() if not st["err"] and st["n"] > 0]
+
+    def _speed(st: Dict[str, Any]) -> float:
+        return st["n"] / max((st["done_at"] or end) - start, 1e-6)
+
+    ok.sort(key=lambda item: -_speed(item[1]))
+    ranked = [p for p, _ in ok]
+    if dbg is not None:
+        parts = [f"{p} {_speed(st) / (1 << 20):.2f}MB/s" for p, st in ok]
+        ranked_set = set(ranked)
+        parts += [f"{p} 失败({st['err'] or '超时'})"
+                  for p, st in snap.items() if p not in ranked_set]
+        if parts:
+            dbg("加速源测速: " + ", ".join(parts))
+    return ranked
 
 
 # ── 预编译二进制资源正则（CUDA 版含独立 cudart；Vulkan/CPU 版单个压缩包）──
@@ -214,6 +329,46 @@ def _parse_build_sel(sel: str, builds: List[Dict[str, Any]]) -> Optional[Dict[st
     if not sel or sel == "manual":
         return None
     return next((b for b in builds if _build_key(b) == sel), None)
+
+
+def _stable_builds() -> List[Dict[str, Any]]:
+    """稳定版静态构建清单（补 key）。"""
+    return [{**b, "key": _build_key(b)} for b in _STABLE_BUILDS]
+
+
+def _make_channel(cid: str, name: str, tag: str, builds: List[Dict[str, Any]],
+                  gpu: Dict[str, Any]) -> Dict[str, Any]:
+    """按 GPU 推荐构建并组装渠道字典。"""
+    recommended_key = pick_cuda_version(
+        gpu.get("cuda_max", ""),
+        [(b["key"], b["ver"]) for b in builds if b["type"] == "cuda"],
+    )
+    if recommended_key is None:
+        recommended_key = next((b["key"] for b in builds if b["type"] == "cpu"), None)
+    return {"id": cid, "name": name, "tag": tag,
+            "builds": builds, "recommended_key": recommended_key}
+
+
+def get_stable_release_assets() -> Dict[str, Any]:
+    """返回稳定版静态构建渠道。"""
+    gpu = detect_gpu_cached()
+    channel = _make_channel("stable", "稳定版",
+                            f"{STABLE_VERSION} · {STABLE_BUILD_TAG}", _stable_builds(), gpu)
+    return {"ok": True, "channels": [channel], "gpu": gpu}
+
+
+def _fetch_stable_build_from_api(build_key: str,
+                                 stop_event: Optional[threading.Event] = None,
+                                 proxy: str = "") -> Optional[Dict[str, Any]]:
+    """从 GitHub API 取稳定版同 key 构建（直链失效回退）。"""
+    url = GITHUB_TAG_API + STABLE_BUILD_TAG
+    if proxy:
+        url = _proxy_url(proxy, url)
+    parsed = _parse_release_assets(
+        _fetch_json(url, timeout=8.0, cancel_event=stop_event, retries=1))
+    if not parsed:
+        return None
+    return next((b for b in parsed[1] if b["key"] == build_key), None)
 
 
 def _parse_release_assets(data: Any) -> Optional[Tuple[str, List[Dict[str, Any]]]]:
@@ -276,18 +431,20 @@ def _parse_release_assets(data: Any) -> Optional[Tuple[str, List[Dict[str, Any]]
 
 def get_latest_release_assets(force: bool = False,
                               stop_event: Optional[threading.Event] = None) -> Dict[str, Any]:
-    """拉取 release 并解析 win 构建资源（稳定版 + 预发布版双渠道）。"""
-    global _cached_release, _cached_release_at, _release_fetching
+    """拉取最新预发布版构建资源。"""
+    global _cached_release, _cached_release_at, _release_fetching, _cache_gen
     with _cache_lock:
         if not force and _cached_release is not None and (time.time() - _cached_release_at) < _CACHE_TTL:
             return _cached_release
 
+        gen = _cache_gen
         while _release_fetching:
             if stop_event is not None and stop_event.is_set():
                 raise InstallCancelled()
             _cache_lock.wait(0.25)
-            # 只复用未过期缓存：抓取失败时等待者自行重试，而不是拿陈旧数据当结果
-            if _cached_release is not None and (time.time() - _cached_release_at) < _CACHE_TTL:
+            if _cache_gen != gen:
+                return _cached_release
+            if not force and _cached_release is not None and (time.time() - _cached_release_at) < _CACHE_TTL:
                 return _cached_release
         _release_fetching = True
 
@@ -297,43 +454,19 @@ def get_latest_release_assets(force: bool = False,
             raise RuntimeError("GitHub 返回格式异常，未获取到 release 列表")
         pre = next((f for f in (_parse_release_assets(rel) for rel in releases
                                 if isinstance(rel, dict)) if f is not None), None)
-        stable = None
-        try:
-            stable = _parse_release_assets(
-                _fetch_json(GITHUB_TAG_API + STABLE_BUILD_TAG, cancel_event=stop_event))
-        except Exception:
-            pass  # 稳定构建获取失败时仅提供预发布渠道
-        if stable is None and pre is None:
+        if pre is None:
             raise RuntimeError("最近 release 中没有可用 win 构建资产")
 
-        gpu = detect_gpu()
-
-        def _channel(cid: str, name: str, found) -> Dict[str, Any]:
-            tag, builds = found
-            recommended_key = pick_cuda_version(
-                gpu.get("cuda_max", ""),
-                [(b["key"], b["ver"]) for b in builds if b["type"] == "cuda"],
-            )
-            if recommended_key is None:
-                recommended_key = next((b["key"] for b in builds if b["type"] == "cpu"), None)
-            return {"id": cid, "name": name, "tag": tag,
-                    "builds": builds, "recommended_key": recommended_key}
-
-        channels = []
-        if stable is not None:
-            channels.append(_channel("stable", "稳定版",
-                                     (f"{STABLE_VERSION} · {STABLE_BUILD_TAG}", stable[1])))
-        if pre is not None:
-            channels.append(_channel("pre", "预发布版", pre))
-
+        gpu = detect_gpu_cached()
         result: Dict[str, Any] = {
             "ok": True,
-            "channels": channels,
+            "channels": [_make_channel("pre", "预发布版", pre[0], pre[1], gpu)],
             "gpu": gpu,
         }
         with _cache_lock:
             _cached_release = result
             _cached_release_at = time.time()  # 抓取完成时刻起算 TTL
+            _cache_gen += 1
         return result
     finally:
         with _cache_lock:
@@ -831,9 +964,9 @@ def _extract_model_info(meta: Dict[str, Any]) -> Dict[str, Any]:
 def install(build_sel: str, log_fn=None, proxy: str = "",
             stop_event: Optional[threading.Event] = None,
             channel: str = "stable") -> Dict[str, Any]:
-    """安装 llama.cpp：支持 manual / cuda-<ver> / vulkan / cpu。channel ∈ stable/pre。
+    """安装 llama.cpp：支持 manual / cuda-<ver> / vulkan / cpu；channel ∈ stable/pre。
 
-    proxy 为空 = 自动（GitHub 直连失败两次后依次换内置加速源），否则固定使用该加速站。"""
+    proxy 为空时自动选源，否则固定使用该代理。"""
     log_fn = log_fn or _stderr_log
     proxy = _norm_proxy(proxy)
 
@@ -870,26 +1003,37 @@ def install(build_sel: str, log_fn=None, proxy: str = "",
         pid = _llama_proc.pid if _llama_proc is not None else None
     if busy:
         return {"ok": False, "error": f"llama-server 正在运行（PID {pid}），请先停止服务再安装/更新"}
-
-    steps = InstallSteps(3)
-    steps.push(1)
-    try:
-        _check_cancel()
-        release = get_latest_release_assets(stop_event=stop_event)
-    except InstallCancelled:
-        return {"ok": False, "cancelled": True, "error": "安装已取消"}
-    except Exception as e:
-        _log_network_fallback(log_fn)
-        return {"ok": False, "error": f"获取 release 失败: {e}"}
-    if not release.get("ok"):
-        return {"ok": False, "error": release.get("error", "获取 release 失败")}
-    ch = next((c for c in release.get("channels", []) if c.get("id") == channel), None)
-    if ch is None:
+    if channel not in ("stable", "pre"):
         return {"ok": False, "error": f"未找到版本渠道: {channel}"}
+
+    if channel == "stable":
+        steps = InstallSteps(2)
+        dl_step, extract_step = 1, 2
+        ch = {"tag": f"{STABLE_VERSION} · {STABLE_BUILD_TAG}", "builds": _stable_builds()}
+    else:
+        steps = InstallSteps(3)
+        dl_step, extract_step = 2, 3
+        steps.push(1)
+        try:
+            _check_cancel()
+            release = get_latest_release_assets(stop_event=stop_event)
+        except InstallCancelled:
+            return {"ok": False, "cancelled": True, "error": "安装已取消"}
+        except Exception as e:
+            _log_network_fallback(log_fn)
+            return {"ok": False, "error": f"获取 release 失败: {e}"}
+        if not release.get("ok"):
+            return {"ok": False, "error": release.get("error", "获取 release 失败")}
+        ch = next((c for c in release.get("channels", []) if c.get("id") == channel), None)
+        if ch is None:
+            return {"ok": False, "error": f"未找到版本渠道: {channel}"}
     build = _parse_build_sel(build_sel, ch["builds"])
     if build is None:
         return {"ok": False, "error": f"未找到构建: {build_sel}"}
-
+    try:
+        _check_cancel()
+    except InstallCancelled:
+        return {"ok": False, "cancelled": True, "error": "安装已取消"}
     LLAMA_DIR.mkdir(parents=True, exist_ok=True)
 
     key = build["key"]
@@ -913,17 +1057,18 @@ def install(build_sel: str, log_fn=None, proxy: str = "",
                           "label": "cudart"})
         total_bytes = sum(e["size"] for e in items)
         dl_lock = threading.Lock()
-        dl_state = {"pending": total_bytes, "log_pct": -1}
+        dl_state = {"done_base": 0, "total": total_bytes, "log_pct": -1}
 
         def _dl_progress(ev: Dict[str, Any]):
             if ev.get("type") != "progress" or not ev.get("total") or ev.get("pct") is None:
                 return
             # 全局进度：已完成包 + 本轮已下载字节
             with dl_lock:
-                if total_bytes:
-                    done = total_bytes - dl_state["pending"] + int(ev.get("done") or 0)
-                    done = max(0, min(done, total_bytes))
-                    pct, total = done / total_bytes, total_bytes
+                total = dl_state["total"]
+                if total:
+                    done = dl_state["done_base"] + int(ev.get("done") or 0)
+                    done = max(0, min(done, total))
+                    pct, total = done / total, total
                 else:
                     done, total, pct = int(ev.get("done") or 0), ev["total"], ev["pct"]
                 cur = int(pct * 100)
@@ -934,44 +1079,94 @@ def install(build_sel: str, log_fn=None, proxy: str = "",
                 log_fn(f"  下载中 {cur}%"
                        f"（{done // (1024 * 1024)}"
                        f"/{total // (1024 * 1024)} MB）")
-            steps.push(2, pct)
+            steps.push(dl_step, pct)
 
-        steps.push(2)
+        steps.push(dl_step)
         from . import models_downloader
+        dbg = debug_log()
+
+        def _download_log(msg: str) -> None:
+            (dbg if "速度过低" in msg else log_fn)(msg)
+
         r: Dict[str, Any] = {}
         pending = items
 
-        def _try_source(src: str, passes: int) -> bool:
-            """用 src 下载 pending（最多 passes 轮，每轮只补失败的包）；全部成功返回 True。"""
+        def _try_source(src: str) -> bool:
+            """用指定下载源补齐 pending 包。"""
             nonlocal r, pending
-            for n in range(passes):
-                pending_bytes = sum(e["size"] for e in pending)
+            r = models_downloader.download_urls_parallel(
+                [{**e, "url": _proxy_url(src, e["url"])} for e in pending],
+                str(LLAMA_DIR), log_fn=_download_log, progress_cb=_dl_progress,
+                cancel_event=stop_event, fail_fast=not proxy)
+            if r.get("cancelled"):
+                raise InstallCancelled()
+            if r.get("ok"):
+                return True
+            failed = {f["file"] for f in r.get("failed") or []}
+            if not failed:
+                pending = []
+                return False
+            done = [e for e in pending if e["label"] not in failed]
+            pending = [e for e in pending if e["label"] in failed]
+            if done:
                 with dl_lock:
-                    dl_state["pending"] = pending_bytes
-                r = models_downloader.download_urls_parallel(
-                    [{**e, "url": _proxy_url(src, e["url"])} for e in pending],
-                    str(LLAMA_DIR), log_fn=log_fn, progress_cb=_dl_progress,
-                    cancel_event=stop_event, fail_fast=not proxy)
-                if r.get("cancelled"):
-                    raise InstallCancelled()
-                if r.get("ok"):
-                    return True
-                failed = {f["file"] for f in r.get("failed") or []}
-                pending = [e for e in pending if e["label"] in failed]
-                if not pending:     # 磁盘空间不足等与源无关的错误：没有可补下的包
-                    return False
-                if n + 1 < passes:
-                    log_fn("GitHub 直连失败，重试一次…")
+                    dl_state["done_base"] += sum(int(e["size"] or 0) for e in done)
             return False
 
-        # (加速站, 轮数)，空串 = GitHub 直连
-        plan = [(proxy, 1)] if proxy else [("", _AUTO_DIRECT_TRIES), *((p, 1) for p in _AUTO_PROXIES)]
-        for i, (src, passes) in enumerate(plan):
-            if _try_source(src, passes) or not pending:
-                break
-            if i + 1 < len(plan):
-                log_fn(f"{'GitHub 直连' if not src else f'加速源 {src}'}下载失败，"
-                       f"改用加速源 {plan[i + 1][0]}…")
+        ranked_proxies: Optional[List[str]] = None
+
+        def _run_sources() -> bool:
+            nonlocal ranked_proxies
+            if proxy:
+                _try_source(proxy)
+                return bool(r.get("ok"))
+            if _try_source(""):
+                return True
+            if not pending:
+                return False
+            if ranked_proxies is None:
+                ranked_proxies = _rank_proxies(pending[0]["url"], stop_event, dbg)
+            if ranked_proxies:
+                dbg(f"GitHub 直连下载失败，改用加速源 {ranked_proxies[0]}…")
+            else:
+                dbg("加速源测速均失败，跳过加速源")
+            for i, src in enumerate(ranked_proxies):
+                if _try_source(src):
+                    return True
+                if not pending:
+                    return False
+                if i + 1 < len(ranked_proxies):
+                    dbg(f"加速源 {src}下载失败，改用加速源 {ranked_proxies[i + 1]}…")
+            return bool(r.get("ok"))
+
+        if not _run_sources() and channel == "stable" and pending:
+            log_fn("稳定版内置地址下载失败，正在查询构建列表确认资产地址…")
+            try:
+                fb = _fetch_stable_build_from_api(build["key"], stop_event, proxy)
+            except InstallCancelled:
+                raise
+            except Exception as e:
+                log_fn(f"获取稳定版构建列表失败: {e}")
+                fb = None
+            if fb is not None:
+                fallback = {
+                    "预编译": (fb.get("precompiled_url") or "", int(fb.get("precompiled_size") or 0)),
+                    "cudart": (fb.get("cudart_url") or "", int(fb.get("cudart_size") or 0)),
+                }
+                if all(fallback[e["label"]][0] for e in pending):
+                    changed = [e for e in pending
+                               if fallback[e["label"]] != (e["url"], e["size"])]
+                    if changed:
+                        log_fn(f"稳定版内置地址失效，改用构建列表中的 {STABLE_BUILD_TAG} 资产重试…")
+                        for e in changed:
+                            (LLAMA_DIR / e["filename"]).unlink(missing_ok=True)
+                        for e in pending:
+                            e["url"], e["size"] = fallback[e["label"]]
+                        with dl_lock:
+                            dl_state["total"] = dl_state["done_base"] + sum(e["size"] for e in pending)
+                            dl_state["log_pct"] = -1
+                        ranked_proxies = None  # 新地址重新测速
+                        _run_sources()
         if not r.get("ok"):
             errs = "；".join(dict.fromkeys(str(f["error"]) for f in r.get("failed") or []))
             _log_network_fallback(log_fn)
@@ -985,7 +1180,7 @@ def install(build_sel: str, log_fn=None, proxy: str = "",
             return {"ok": False, "error": f"下载失败: {errs or r.get('error') or '未知错误'}"}
 
         _check_cancel()
-        steps.push(3)
+        steps.push(extract_step)
         with zipfile.ZipFile(pre_zip) as z:
             z.extractall(LLAMA_DIR)
         if build.get("cudart_url"):
@@ -1284,7 +1479,7 @@ def launch(model_path: str, params: Dict[str, Any], log_fn=None,
         if not chosen:
             models = scan_models(force=True)
             if len(models) == 0:
-                return {"ok": False, "error": "models/ 中未找到 .gguf 模型，请先放入模型文件"}
+                return {"ok": False, "error": "models/ 中未找到 .gguf 模型，请先在本地推理界面下载或手动放入模型文件"}
             if len(models) == 1:
                 chosen = models[0]["path"]
             else:

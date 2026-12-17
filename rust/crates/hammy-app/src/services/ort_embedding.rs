@@ -1448,7 +1448,7 @@ pub fn get_rag_vec_status(exp: Option<&Value>) -> Value {
 
 /// 向量检索安装选项：运行设备（按 GPU 检测推荐）。
 pub fn get_rag_vec_mirrors() -> Value {
-    let gpu = hammy_infra::gpu::detect_gpu();
+    let gpu = hammy_infra::gpu::detect_gpu_cached();
     let mut info = serde_json::Map::new();
     info.insert(
         "gpu".to_string(),

@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use serde_json::{json, Map, Value};
 
 use hammy_engine::similarity::{AtomicCancel, CancelFlag};
-use hammy_engine::utils::{force_rmtree, to_long_path};
+use hammy_engine::utils::{fmt_size, force_rmtree, to_long_path};
 use hammy_infra::downloader::{
     DownloadError, DownloadManager, Downloader, LogFn, ProgressEvent, ProgressFn,
 };
@@ -18,8 +18,10 @@ use hammy_infra::uv_env::{
 
 use crate::services::config_store::{load_transcribe_config, update_transcribe_config};
 use crate::services::env::{app_root, ffmpeg_exe};
-use crate::services::installer::{ensure_module_venv, install_progress, EventPush, InstallSteps};
-use crate::services::py_compat::{as_dyn_log, install_cancelled, tail_chars, truthy, value_to_str};
+use crate::services::installer::{ensure_module_venv, EventPush, InstallSteps};
+use crate::services::py_compat::{
+    as_dyn_log, display_basename, install_cancelled, tail_chars, truthy, value_to_str,
+};
 use crate::services::workspace_store::Mutate;
 
 // ═══ 路径常量 → 函数（Python :24-28 模块常量对位） ══════════════
@@ -398,6 +400,7 @@ pub fn install_dependencies(
     downloader: &Downloader,
     dl_mgr: &DownloadManager,
     model: &str,
+    inject_model: Option<&str>,
     log_fn: Option<LogFn>,
     stop: Option<&dyn CancelFlag>,
     events: Option<EventPush>,
@@ -407,12 +410,18 @@ pub fn install_dependencies(
             f(msg);
         }
     };
+    let inject = inject_model.unwrap_or(model);
+    let mut selected: Vec<&str> = Vec::new();
+    for key in [model, inject] {
+        if !selected.contains(&key) {
+            selected.push(key);
+        }
+    }
+    if let Some(bad) = selected.iter().copied().find(|k| model_meta(k).is_none()) {
+        return json!({"ok": false, "error": format!("未知模型: {bad}")});
+    }
     if let Err(e) = std::fs::create_dir_all(to_long_path(transcribe_dir())) {
         return json!({"ok": false, "error": format!("创建目录失败: {e}")});
-    }
-    // Python 对位: 未知模型直接报错，不回退默认
-    if model_meta(model).is_none() {
-        return json!({"ok": false, "error": format!("未知模型: {model}")});
     }
     let steps = InstallSteps::new(4, events);
     let dyn_log = as_dyn_log(&log_fn);
@@ -502,23 +511,75 @@ pub fn install_dependencies(
             return json!({"ok": false, "error": "Silero VAD 模型下载失败"});
         }
     }
-    if is_model_installed(model) {
-        log("━━ 步骤 4/4：模型已存在，跳过下载 ━━");
-    } else {
-        let meta = model_meta(model).expect("上方已校验");
+    let mut todo: Vec<&str> = Vec::new();
+    for &key in &selected {
+        let meta = model_meta(key).expect("上方已校验");
+        if is_model_installed(key) {
+            log(&format!("  {} 已存在，跳过下载", meta.title));
+        } else {
+            todo.push(key);
+        }
+    }
+    let todo_len = todo.len();
+    for (slot, key) in todo.iter().enumerate() {
+        let meta = model_meta(key).expect("上方已校验");
         log(&format!("━━ 步骤 4/4：下载模型（{}）━━", meta.title));
         log(&format!("  ── {}（{}）──", meta.title, meta.size_label));
-        let progress_cb = install_progress(
-            steps.clone(),
-            log_fn.clone(),
-            4,
-            Arc::new(Mutex::new(-1_i64)),
-        );
+        let last_pct = Arc::new(Mutex::new(-1_i64));
+        let progress_cb: ProgressFn = {
+            let steps = steps.clone();
+            let log_p = log_fn.clone();
+            let last_pct = Arc::clone(&last_pct);
+            Arc::new(move |ev: &ProgressEvent| match ev {
+                ProgressEvent::Progress {
+                    file,
+                    done,
+                    total: Some(total),
+                    pct: Some(pct),
+                    idx,
+                    count,
+                    ..
+                } if *total > 0 => {
+                    let mark = ((*pct * 100.0) / 5.0).floor() as i64;
+                    let should_log = {
+                        let mut last = last_pct.lock().unwrap_or_else(|e| e.into_inner());
+                        if mark > *last {
+                            *last = mark;
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if should_log {
+                        if let Some(f) = &log_p {
+                            f(&format!(
+                                "  {} {}%（{}/{}）",
+                                display_basename(file),
+                                (*pct * 100.0) as i64,
+                                fmt_size(*done as f64),
+                                fmt_size(*total as f64),
+                            ));
+                        }
+                    }
+                    let idx = idx.unwrap_or(1).max(1) as f64;
+                    let count = count.unwrap_or(1).max(1) as f64;
+                    let frac = (idx - 1.0 + *pct) / count;
+                    steps.push(4, (slot as f64 + frac) / todo_len as f64);
+                }
+                ProgressEvent::FileDone { idx, count, .. }
+                | ProgressEvent::FileSkip { idx, count, .. } => {
+                    let idx = idx.unwrap_or(0) as f64;
+                    let count = count.unwrap_or(1).max(1) as f64;
+                    steps.push(4, (slot as f64 + idx / count) / todo_len as f64);
+                }
+                _ => {}
+            })
+        };
         // Python: cleanup_on_cancel 固定 True
         let dl = download_model(
             downloader,
             dl_mgr,
-            model,
+            key,
             log_fn.clone(),
             Some(progress_cb),
             stop,
@@ -546,16 +607,24 @@ pub fn install_dependencies(
             return json!({"ok": false, "error": format!("模型下载失败: {err}")});
         }
     }
-    // Python: update_transcribe_config(lambda c: c.update(model=model, inject_model=model))
+    // Python: update_transcribe_config(lambda c: c.update(model=model, inject_model=inject_model))
     match update_transcribe_config(|c| {
         c.insert("model".to_string(), json!(model));
-        c.insert("inject_model".to_string(), json!(model));
+        c.insert("inject_model".to_string(), json!(inject));
         Mutate::Modified
     }) {
-        Ok(_) => log(&format!(
-            "当前模型已设为: {}",
-            model_meta(model).map(|m| m.title).unwrap_or(""),
-        )),
+        Ok(_) => {
+            log(&format!(
+                "当前模型已设为: {}",
+                model_meta(model).map(|m| m.title).unwrap_or(""),
+            ));
+            if inject != model {
+                log(&format!(
+                    "辅助重命名模型已设为: {}",
+                    model_meta(inject).map(|m| m.title).unwrap_or(""),
+                ));
+            }
+        }
         Err(e) => log(&format!("设置当前模型失败，继续安装: {e}")),
     }
     log("━━ 全部完成 ━━");
@@ -1351,7 +1420,7 @@ pub fn set_transcribe_enabled(enabled: bool) -> Value {
 }
 
 /// 安装语音转录依赖（成功后自动清 UV 缓存）；Python `install_transcribe` 对位。
-pub fn install_transcribe(model: &str) -> Value {
+pub fn install_transcribe(model: &str, inject_model: &str) -> Value {
     let Some(_g) = crate::services::gates::try_install_lock() else {
         return json!({"ok": false, "error": "已有模块正在安装，请等待完成后再试"});
     };
@@ -1363,6 +1432,7 @@ pub fn install_transcribe(model: &str) -> Value {
         &Downloader::new(),
         crate::services::gates::download_controls(),
         model,
+        Some(inject_model),
         Some(Arc::new(transcribe_log())),
         Some(stop_ref),
         EVENT_PUSH.read().unwrap().clone(),

@@ -177,9 +177,9 @@ class ExperimentalMixin:
 
     def get_rag_vec_mirrors(self) -> Dict[str, Any]:
         """向量检索安装选项：运行设备（按 GPU 检测推荐）。"""
-        from ..installer import detect_gpu
+        from ..installer import detect_gpu_cached
         info: Dict[str, Any] = {}
-        gpu = detect_gpu()
+        gpu = detect_gpu_cached()
         info["gpu"] = gpu
         has_gpu = bool(gpu.get("has_nvidia"))
         # onnxruntime-gpu 需 CUDA 13 驱动（≥580）
@@ -624,14 +624,15 @@ class ExperimentalMixin:
         update_transcribe_config(lambda c: c.update(enabled=enabled))
         return {"ok": True, "enabled": enabled}
 
-    def install_transcribe(self, model: str = "whisper-turbo") -> Dict[str, Any]:
-        """安装语音转写依赖并下载所选模型。"""
+    def install_transcribe(self, model: str = "sensevoice",
+                           inject_model: str = "sensevoice") -> Dict[str, Any]:
+        """安装语音转写依赖并下载模型。"""
         from ..transcribe_cpp import install_dependencies
 
         with _install_slot() as ok:
             if not ok:
                 return {"ok": False, "error": "已有模块正在安装，请等待完成后再试"}
-            r = install_dependencies(model=model,
+            r = install_dependencies(model=model, inject_model=inject_model,
                                      log_fn=_push_log,
                                      stop_event=_install_stop_event)
             if r.get("ok"):
@@ -1023,8 +1024,13 @@ class ExperimentalMixin:
         st["enabled"] = bool(llama_cfg.get("enabled", False))
         return st
 
+    def get_llama_stable(self) -> Dict[str, Any]:
+        """获取稳定版静态构建列表。"""
+        from ..llama_cpp import get_stable_release_assets
+        return get_stable_release_assets()
+
     def get_llama_releases(self, force: bool = False) -> Dict[str, Any]:
-        """获取最新 release 的构建列表（含推荐版本）。force 忽略缓存。"""
+        """获取最新预发布版构建列表（含推荐版本）。force 忽略缓存。"""
         from ..llama_cpp import get_latest_release_assets
         try:
             return get_latest_release_assets(force=force)

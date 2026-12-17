@@ -2,7 +2,19 @@
    设置 Modal - 扩展功能页
    ════════════════════════════════════════════════════════════ */
 
+let _llamaStablePromise = null;
+function _prefetchLlamaStable() {
+  if (!_llamaStablePromise) {
+    _llamaStablePromise = apiCall('get_llama_stable').catch(() => null).then(r => {
+      if (!r || !r.ok) _llamaStablePromise = null;
+      return r;
+    });
+  }
+  return _llamaStablePromise;
+}
+
 async function renderExperimentalTabWrapper() {
+  _prefetchLlamaStable();
   const body = $('#modal-body');
   await renderTabWithLoading(body,
     async () => {
@@ -253,14 +265,22 @@ function _bindManageButtons(uvStatus, llamaStatus, pStatus, wStatus, rvStatus) {
       { value: 'whisper-turbo', name: 'whisper-turbo', desc: '均衡 | 支持主流语言' },
       { value: 'moss', name: 'MOSS-Diarize', desc: '质量 | 支持主流语言' },
     ];
+    const modelOpts = [
+      { value: 'same', name: '与辅助重命名模型一致', checked: true },
+      { value: 'whisper-turbo', name: 'whisper-turbo', desc: '支持字幕导出' },
+      { value: 'moss', name: 'MOSS-Diarize', desc: '支持字幕导出' },
+    ];
     const sel = await showMirrorSelectDialog({
       modelSections: [
         { title: '辅助重命名模型', name: 'inject-model', models: injectOpts },
+        { title: '右键转写模型', name: 'transcribe-model', models: modelOpts },
       ],
     });
     if (sel) {
-      const model = sel.sel['inject-model'] || 'sensevoice';
-      startTranscribeInstall(model);
+      const injectModel = sel.sel['inject-model'] || 'sensevoice';
+      const picked = sel.sel['transcribe-model'];
+      const model = (!picked || picked === 'same') ? injectModel : picked;
+      startTranscribeInstall(model, injectModel);
     }
   });
 
@@ -332,8 +352,9 @@ function mirrorSection({ title, hint = '', name, items }) {
   const opts = items.map(it => {
     const rec = !!it.recommended;
     const checked = it.checked === undefined ? rec : !!it.checked;
-    return `<label class="mirror-opt${rec ? ' recommended' : ''}${checked ? ' selected' : ''}">
-      <input type="radio" name="${esc(name)}" value="${esc(it.value)}" ${checked ? 'checked' : ''}/>
+    const disabled = !!it.disabled;
+    return `<label class="mirror-opt${rec ? ' recommended' : ''}${checked ? ' selected' : ''}${disabled ? ' disabled' : ''}">
+      <input type="radio" name="${esc(name)}" value="${esc(it.value)}" ${checked ? 'checked' : ''}${disabled ? ' disabled' : ''}/>
       <span class="mirror-opt-name">${esc(it.name)}${rec ? '<span class="mirror-rec-badge">推荐</span>' : ''}</span>
       <small class="mirror-opt-url">${esc(it.desc || '')}</small>
     </label>`;
@@ -350,6 +371,7 @@ function mirrorSection({ title, hint = '', name, items }) {
 
 function openMirrorDialog(html) {
   const box = $('#modelDialog');
+  if (box.open) return null;
   box.classList.add('mirror-dialog');
   box.innerHTML = html;
   box.showModal();
@@ -386,7 +408,7 @@ async function showMirrorSelectDialog(opts) {
   const sections = [];
   if (devices.length) {
     sections.push(mirrorSection({
-      title: '运行设备', hint: '安装时选定，切换需重装', name: 'device',
+      title: '运行设备', name: 'device',
       items: devices.map(d => ({ value: d.id, name: d.name, desc: d.desc || '', recommended: !!d.recommended })),
     }));
   }
@@ -394,7 +416,8 @@ async function showMirrorSelectDialog(opts) {
     sections.push(mirrorSection({
       title: ms.title, hint: ms.hint || '', name: ms.name,
       items: ms.models.map(m => ({ value: m.value ?? m.key, name: m.name ?? m.title,
-                                   desc: m.desc || '', recommended: !!m.recommended })),
+                                   desc: m.desc || '', recommended: !!m.recommended,
+                                   checked: m.checked })),
     }));
   });
 
@@ -404,12 +427,13 @@ async function showMirrorSelectDialog(opts) {
       <button class="btn" id="mirrorCancel">取消</button>
       <button class="btn primary" id="mirrorOk">开始安装</button>
     </div>`);
+  if (!dlg) return null;
   bindMirrorRadios(dlg.box);
 
   return new Promise(resolve => {
     dlg.box.addEventListener('close', () => resolve(null), { once: true });
-    $('#mirrorCancel').addEventListener('click', () => { resolve(null); dlg.close(); });
-    $('#mirrorOk').addEventListener('click', () => {
+    dlg.box.querySelector('#mirrorCancel').addEventListener('click', () => { resolve(null); dlg.close(); });
+    dlg.box.querySelector('#mirrorOk').addEventListener('click', () => {
       const device = dlg.box.querySelector('input[name="device"]:checked');
       const sel = {};
       (opts.modelSections || []).forEach(ms => {
@@ -449,7 +473,7 @@ async function showTaggerInstallDialog() {
                       desc: '无需显卡，速度极慢不推荐', recommended: false });
 
   const backendSection = mirrorSection({
-    title: '运行后端', hint: '安装时选定，切换需重装', name: 'tagger-backend',
+    title: '运行后端', name: 'tagger-backend',
     items: backendItems,
   });
 
@@ -459,12 +483,13 @@ async function showTaggerInstallDialog() {
       <button class="btn" id="mirrorCancel">取消</button>
       <button class="btn primary" id="mirrorOk">开始安装</button>
     </div>`);
+  if (!dlg) return null;
   bindMirrorRadios(dlg.box);
 
   return new Promise(resolve => {
     dlg.box.addEventListener('close', () => resolve(null), { once: true });
-    $('#mirrorCancel').addEventListener('click', () => { resolve(null); dlg.close(); });
-    $('#mirrorOk').addEventListener('click', () => {
+    dlg.box.querySelector('#mirrorCancel').addEventListener('click', () => { resolve(null); dlg.close(); });
+    dlg.box.querySelector('#mirrorOk').addEventListener('click', () => {
       const sel = dlg.box.querySelector('input[name="tagger-backend"]:checked');
       resolve({ backend: sel ? sel.value : recommended });
       dlg.close();
@@ -880,13 +905,13 @@ function _bindTranscribeEvents() {
   });
 }
 
-async function startTranscribeInstall(model) {
+async function startTranscribeInstall(model, injectModel) {
   await runInstallTask(
-    () => apiCall('install_transcribe', model || 'whisper-turbo'),
+    () => apiCall('install_transcribe', model, injectModel),
     async () => {
       await apiCall('set_transcribe_enabled', true);
       state.transcribeEnabled = true;
-      state.transcribeModel = model || 'whisper-turbo';
+      state.transcribeModel = model;
       toast('语音转写安装完成，已自动启用', 'ok');
     });
 }
@@ -1515,6 +1540,7 @@ const LLAMA_DEFAULT_PROXY = 'https://gh-proxy.com/';
 
 async function showLlamaCudaDialog() {
   const dlg = openMirrorDialog('');
+  if (!dlg) return;
   const box = dlg.box;
 
   let cleaned = false;
@@ -1525,10 +1551,13 @@ async function showLlamaCudaDialog() {
   }
   box.addEventListener('close', () => { cleaned = true; }, { once: true });
 
-  let method = 'auto';
-  let releases = null;
+  let stable = null;
+  let pre = null;
+  let preLoading = false;
+  let preErr = '';
   let channel = 'stable';
-  let fetchErr = '';
+  const selected = { stable: null, pre: null };
+  let stableErr = '';
 
   function checkedMethod() {
     const r = box.querySelector('input[name="llama-method"]:checked');
@@ -1571,75 +1600,84 @@ async function showLlamaCudaDialog() {
 
     bindMirrorRadios(box, onMethodChange);
 
-    $('#llamaCancel').onclick = cleanup;
-    $('#llamaOk').onclick = onOk;
+    box.querySelector('#llamaCancel').onclick = cleanup;
+    box.querySelector('#llamaOk').onclick = onOk;
   }
 
   function onMethodChange() {
-    method = checkedMethod();
-    const proxyInput = $('#llama-proxy-input');
-    const buildWrap = $('#llama-build-wrap');
+    const method = checkedMethod();
+    const proxyInput = box.querySelector('#llama-proxy-input');
+    const buildWrap = box.querySelector('#llama-build-wrap');
     if (!buildWrap) return;
     if (proxyInput) proxyInput.style.display = method === 'proxy' ? '' : 'none';
     if (method === 'manual') {
       buildWrap.style.display = 'none';
-      $('#llamaOk').textContent = '手动安装';
+      box.querySelector('#llamaOk').textContent = '手动安装';
     } else {
       buildWrap.style.display = '';
-      $('#llamaOk').textContent = '开始安装';
+      box.querySelector('#llamaOk').textContent = '开始安装';
     }
   }
 
-  async function fetchBuilds() {
-    fetchErr = '';
+  async function loadStable() {
+    stableErr = '';
     renderBuildLoading();
-    let r;
-    try { r = await apiCall('get_llama_releases', true); }
-    catch (e) { r = null; }
+    const r = await _prefetchLlamaStable();
     if (cleaned) return;
-    if (!r || !r.ok) {
-      fetchErr = (r && r.error) || '网络请求异常';
+    const ch = r && r.ok ? (r.channels || []).find(c => c.id === 'stable') : null;
+    if (!ch) {
+      stableErr = (r && r.error) || '获取稳定版构建失败';
       renderBuildError();
       return;
     }
-    if (!(r.channels || []).length) {
-      fetchErr = '未找到可用的构建';
-      renderBuildError();
-      return;
-    }
-    if (!r.channels.some(c => c.id === channel)) channel = r.channels[0].id;
-    releases = r;
+    stable = { gpu: r.gpu || {}, channel: ch };
     renderBuildList();
   }
 
+  async function fetchPre() {
+    if (preLoading) return;
+    preLoading = true;
+    preErr = '';
+    if (stable) renderBuildList();
+    let r = null;
+    let err = '';
+    try { r = await apiCall('get_llama_releases', true); }
+    catch (e) { err = '网络请求异常'; }
+    if (cleaned) return;
+    preLoading = false;
+    const ch = r && r.ok ? (r.channels || []).find(c => c.id === 'pre') : null;
+    if (!ch) preErr = err || (r && r.error) || '未找到可用的预发布构建';
+    else pre = ch;
+    if (stable) renderBuildList();
+  }
+
   function renderBuildLoading() {
-    const wrap = $('#llama-build-wrap');
+    const wrap = box.querySelector('#llama-build-wrap');
     if (!wrap) return;
     wrap.innerHTML = `
       <div class="mirror-loading">
         <div class="spinner"></div>
-        <div class="load-hint">正在从官方 GitHub 获取构建列表…</div>
+        <div class="load-hint">正在准备稳定版构建列表…</div>
       </div>`;
   }
 
   function renderBuildError() {
-    const wrap = $('#llama-build-wrap');
+    const wrap = box.querySelector('#llama-build-wrap');
     if (!wrap) return;
     wrap.innerHTML = `
       <div class="mirror-error">
-        <div class="err-msg">获取构建列表失败: ${esc(fetchErr)}</div>
+        <div class="err-msg">获取稳定版构建列表失败: ${esc(stableErr)}</div>
         <div class="load-hint">失败时请稍后再试，或改选「手动安装」</div>
         <button class="btn" id="llama-retry">重试</button>
       </div>`;
-    $('#llama-retry').onclick = () => fetchBuilds();
+    box.querySelector('#llama-retry').onclick = () => loadStable();
   }
 
   function renderBuildList() {
-    const wrap = $('#llama-build-wrap');
+    const wrap = box.querySelector('#llama-build-wrap');
     if (!wrap) return;
-    const gpu = releases.gpu || {};
-    const chans = releases.channels || [];
-    const cur = chans.find(c => c.id === channel) || chans[0];
+    const gpu = (stable && stable.gpu) || {};
+    const cur = channel === 'pre' && pre ? pre : stable.channel;
     function buildLabel(b) {
       if (!b) return '';
       if (b.type === 'cuda') return 'CUDA ' + b.ver;
@@ -1648,41 +1686,47 @@ async function showLlamaCudaDialog() {
       return b.type + (b.ver ? ' ' + b.ver : '');
     }
     const rec = cur.builds.find(b => b.key === cur.recommended_key);
-    const noNvidia = !gpu.has_nvidia;
-    const autoKey = noNvidia ? ((cur.builds.find(b => b.type === 'cpu') || {}).key || null) : null;
+    const curKey = selected[channel] || cur.recommended_key;
     const gpuBanner = gpuBannerHtml(gpu,
       cur.recommended_key ? `推荐 ${buildLabel(rec)}` : '',
       '请尝试选择CPU版本或 Vulkan 版「多数核显独显通用」');
+    const preDesc = pre ? `llama.cpp ${pre.tag || ''}` : (preLoading ? '正在获取构建列表…' : '获取失败');
+    const channelItems = [
+      { value: 'stable', name: '稳定版', desc: `llama.cpp ${stable.channel.tag || ''}`,
+        recommended: true, checked: channel !== 'pre' },
+      { value: 'pre', name: '预发布版', desc: preDesc,
+        disabled: !pre, checked: channel === 'pre' && !!pre },
+    ];
+    const headHint = pre ? '' : (preLoading ? '预发布版获取中…' : '预发布版获取失败');
+    const retryRow = (!pre && !preLoading)
+      ? `<div class="mirror-retry-row"><span>预发布版获取失败: ${esc(preErr)}</span>
+           <button class="btn" id="llama-retry-pre">重试</button></div>`
+      : '';
     wrap.innerHTML = `
       ${gpuBanner}
+      ${mirrorSection({ title: '版本渠道', hint: headHint, name: 'llama-channel', items: channelItems })}
+      ${retryRow}
       ${mirrorSection({
-        title: '版本渠道', name: 'llama-channel',
-        items: chans.map(c => ({
-          value: c.id, name: c.name, desc: `llama.cpp ${c.tag || ''}`,
-          recommended: c.id === 'stable', checked: c.id === cur.id,
+        title: '可用构建', name: 'llama-build',
+        items: cur.builds.map(b => ({
+          value: b.key, name: buildLabel(b), desc: `llama.cpp ${cur.tag || ''}`,
+          recommended: b.key === cur.recommended_key, checked: b.key === curKey,
         })),
-      })}
-      <div id="llama-build-list"></div>`;
+      })}`;
     bindMirrorRadios(wrap, radio => {
       if (radio.name === 'llama-channel' && radio.value !== channel) {
         channel = radio.value;
         renderBuildList();
+      } else if (radio.name === 'llama-build') {
+        selected[channel] = radio.value;
       }
     });
-    $('#llama-build-list').innerHTML = mirrorSection({
-      title: '可用构建', name: 'llama-build',
-      items: cur.builds.map(b => {
-        const isRec = b.key === cur.recommended_key;
-        return { value: b.key, name: buildLabel(b), desc: `llama.cpp ${cur.tag || ''}`,
-                 recommended: isRec,
-                 checked: (isRec && gpu.has_nvidia) || b.key === autoKey };
-      }),
-    });
-    bindMirrorRadios($('#llama-build-list'));
+    const retryPre = box.querySelector('#llama-retry-pre');
+    if (retryPre) retryPre.onclick = () => fetchPre();
   }
 
   function onOk() {
-    method = checkedMethod();
+    const method = checkedMethod();
     if (method === 'manual') {
       cleanup();
       startLlamaInstall('manual', '');
@@ -1696,7 +1740,8 @@ async function showLlamaCudaDialog() {
   }
 
   renderShell();
-  fetchBuilds();
+  loadStable();
+  fetchPre();
 }
 
 async function startLlamaInstall(cudaVer, proxy, channel) {

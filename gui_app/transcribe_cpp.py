@@ -207,11 +207,16 @@ def _download_model(model_key: str,
 
 def install_dependencies(model: str = DEFAULT_MODEL,
                          log_fn: Optional[Callable[[str], None]] = None,
-                         stop_event: Optional[threading.Event] = None) -> Dict[str, Any]:
-    """安装 transcribe.cpp 全部依赖并下载所选模型。"""
+                         stop_event: Optional[threading.Event] = None,
+                         inject_model: Optional[str] = None) -> Dict[str, Any]:
+    """安装 transcribe.cpp 依赖并下载模型。"""
+    if inject_model is None:
+        inject_model = model
+    selected = list(dict.fromkeys((model, inject_model)))
+    bad = next((k for k in selected if k not in TRANSCRIBE_MODELS), None)
+    if bad:
+        return {"ok": False, "error": f"未知模型: {bad}"}
     TRANSCRIBE_DIR.mkdir(parents=True, exist_ok=True)
-    if model not in TRANSCRIBE_MODELS:
-        return {"ok": False, "error": f"未知模型: {model}"}
     steps = InstallSteps(4)
 
     def _cancelled() -> Optional[Dict[str, Any]]:
@@ -272,28 +277,34 @@ def install_dependencies(model: str = DEFAULT_MODEL,
             if r:
                 return r
             return {"ok": False, "error": "Silero VAD 模型下载失败"}
-    if is_model_installed(model):
-        _log("━━ 步骤 4/4：模型已存在，跳过下载 ━━", log_fn)
-    else:
-        meta = TRANSCRIBE_MODELS[model]
+    todo = []
+    for key in selected:
+        if is_model_installed(key):
+            _log(f"  {TRANSCRIBE_MODELS[key]['title']} 已存在，跳过下载", log_fn)
+        else:
+            todo.append(key)
+    for slot, key in enumerate(todo):
+        meta = TRANSCRIBE_MODELS[key]
         _log(f"━━ 步骤 4/4：下载模型（{meta['title']}）━━", log_fn)
         _log(f"  ── {meta['title']}（{meta['size_label']}）──", log_fn)
         last_pct10 = {"v": -1}
 
-        def _install_progress(ev: Dict[str, Any]):
-            if ev.get("type") == "progress" and ev.get("total") and ev.get("pct") is not None:
+        def _install_progress(ev: Dict[str, Any], slot: int = slot):
+            typ = ev.get("type")
+            if typ == "progress" and ev.get("total") and ev.get("pct") is not None:
                 pct10 = int(ev["pct"] * 100 // 5)
                 if pct10 > last_pct10["v"]:
                     last_pct10["v"] = pct10
                     _log(f"  {Path(ev['file']).name} {int(ev['pct'] * 100)}%"
                          f"（{fmt_size(ev['done'])}/{fmt_size(ev['total'])}）", log_fn)
                 frac = ((ev.get("idx", 1) - 1) + ev["pct"]) / max(1, ev.get("count", 1))
-                steps.push(4, frac)
-            elif ev.get("type") in ("file_done", "file_skip"):
+            elif typ in ("file_done", "file_skip"):
                 frac = ev.get("idx", 0) / max(1, ev.get("count", 1))
-                steps.push(4, frac)
+            else:
+                return
+            steps.push(4, (slot + frac) / len(todo))
 
-        dl = _download_model(model, log_fn=log_fn, progress_cb=_install_progress,
+        dl = _download_model(key, log_fn=log_fn, progress_cb=_install_progress,
                              cancel_event=stop_event, cleanup_on_cancel=True)
         r = _cancelled()
         if r:
@@ -304,8 +315,10 @@ def install_dependencies(model: str = DEFAULT_MODEL,
             return {"ok": False, "error": f"模型下载失败: {dl.get('error') or '未知错误'}"}
     try:
         from .config_store import update_transcribe_config
-        update_transcribe_config(lambda c: c.update(model=model, inject_model=model))
+        update_transcribe_config(lambda c: c.update(model=model, inject_model=inject_model))
         _log(f"当前模型已设为: {TRANSCRIBE_MODELS[model]['title']}", log_fn)
+        if inject_model != model:
+            _log(f"辅助重命名模型已设为: {TRANSCRIBE_MODELS[inject_model]['title']}", log_fn)
     except Exception as e:
         _log(f"设置当前模型失败，继续安装: {e}", log_fn)
     _log("━━ 全部完成 ━━", log_fn)

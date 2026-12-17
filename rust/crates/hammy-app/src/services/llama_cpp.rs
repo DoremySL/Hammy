@@ -1,10 +1,11 @@
 //! llama_cpp — llama.cpp 安装/启动器（Python gui_app/llama_cpp.py 全量对位）。
 
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
@@ -14,7 +15,9 @@ use serde_json::{json, Map, Value};
 use hammy_engine::similarity::AtomicCancel;
 use hammy_engine::similarity::CancelFlag;
 use hammy_engine::subprocess::{register_subprocess, unregister_subprocess, RegistryKey};
-use hammy_infra::downloader::{DownloadResult, LogFn};
+use hammy_infra::downloader::{
+    DownloadResult, Downloader, HttpRequest, LogFn, ProgressEvent, ProgressFn,
+};
 use hammy_infra::gguf::{path_in_dir, same_path};
 
 use crate::services::config_store;
@@ -101,14 +104,14 @@ pub fn get_models_dir() -> PathBuf {
         .unwrap_or_else(default_models_dir)
 }
 
-/// Python 稳定版渠道（win 构建挂在对应 b 号构建上；升级正式版时同步改两个常量）。
+/// 稳定版构建信息（升级时同步更新）。
 pub const STABLE_VERSION: &str = "v1.1.1";
 pub const STABLE_BUILD_TAG: &str = "b12977";
 /// Python: `GITHUB_TAG_API`——按 tag 取稳定构建 release。
 pub const GITHUB_TAG_API: &str = "https://api.github.com/repos/ggml-org/llama.cpp/releases/tags/";
 /// Python: `GITHUB_API`（per_page=5：预发布版走列表取首个，通常为最新 b 号构建）
 pub const GITHUB_API: &str = "https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=5";
-/// 自动模式的加速站（GitHub 直连失败两次后按序尝试，不在安装弹窗显示）
+/// 自动模式加速站（直连失败后测速选源）。
 pub const AUTO_PROXIES: [&str; 5] = [
     "https://ghproxy.felicity.land",
     "https://cfgh.ikgy.top",
@@ -116,8 +119,9 @@ pub const AUTO_PROXIES: [&str; 5] = [
     "https://gh.monlor.com",
     "https://ghproxy.monkeyray.net",
 ];
-/// 自动模式 GitHub 直连的轮数
-const AUTO_DIRECT_TRIES: usize = 2;
+const PROXY_PROBE_BYTES: u64 = 1 << 20;
+const PROXY_PROBE_WINDOW: f64 = 3.0;
+const PROXY_PROBE_TIMEOUT: u64 = 5;
 
 /// 默认启动参数（Python `DEFAULTS` 字面量序 = JSON 键序契约）。
 pub fn defaults() -> Value {
@@ -127,7 +131,7 @@ pub fn defaults() -> Value {
         "threads": -1,
         "threads_batch": -1,
         "ngl": "all",
-        "ctx": 40960,
+        "ctx": 32768,
         "batch": 4096,
         "ubatch": 512,
         "npredict": -1,
@@ -182,13 +186,17 @@ fn default_log() -> LogFn {
 
 // ═══ Release 抓取与解析 ══════════════════════════════════════════════
 
-/// 抓取并解析 JSON。Python `llama_cpp._fetch_json` 逐分支对位
-///（3 轮重试、4xx 非 429 立即失败；gzip 魔数兜底解压）。
-pub(crate) fn fetch_json(url: &str, cancel: Option<&dyn CancelFlag>) -> Result<Value, String> {
-    use hammy_infra::downloader::{Downloader, HttpRequest, HttpSeamError};
-    const FETCH_RETRIES: u32 = 3;
+/// 抓取并解析 JSON；网络抖动时退避重试。
+pub(crate) fn fetch_json(
+    url: &str,
+    cancel: Option<&dyn CancelFlag>,
+    timeout: u64,
+    retries: u32,
+) -> Result<Value, String> {
+    use hammy_infra::downloader::HttpSeamError;
+    let retries = retries.max(1);
     let dl = Downloader::new();
-    for attempt in 1..=FETCH_RETRIES {
+    for attempt in 1..=retries {
         if cancel.map(|c| c.is_cancelled()).unwrap_or(false) {
             return Err(CANCELLED_ERR.to_string());
         }
@@ -198,7 +206,7 @@ pub(crate) fn fetch_json(url: &str, cancel: Option<&dyn CancelFlag>) -> Result<V
             headers: vec![("User-Agent".to_string(), "video-rename-gui".to_string())],
             body: None,
         };
-        let outcome: Result<Value, (bool, String)> = match dl.urlopen_once(&req, 20) {
+        let outcome: Result<Value, (bool, String)> = match dl.urlopen_once(&req, timeout) {
             Ok(mut resp) => {
                 let body = match cancel {
                     Some(c) => resp.read_body_cancellable(c),
@@ -223,7 +231,7 @@ pub(crate) fn fetch_json(url: &str, cancel: Option<&dyn CancelFlag>) -> Result<V
                 if cancel.map(|c| c.is_cancelled()).unwrap_or(false) {
                     return Err(CANCELLED_ERR.to_string());
                 }
-                if !retryable || attempt >= FETCH_RETRIES {
+                if !retryable || attempt >= retries {
                     return Err(msg);
                 }
             }
@@ -257,6 +265,276 @@ pub fn proxy_url(proxy: &str, url: &str) -> String {
         return url.to_string();
     }
     format!("{p}/{url}")
+}
+
+fn stable_asset(name: &str) -> String {
+    format!("https://github.com/ggml-org/llama.cpp/releases/download/{STABLE_BUILD_TAG}/{name}")
+}
+
+fn stable_builds() -> Vec<Value> {
+    vec![
+        json!({
+            "type": "cuda", "ver": "13.5", "key": "cuda-13.5",
+            "precompiled_url": stable_asset(&format!("llama-{STABLE_BUILD_TAG}-bin-win-cuda-13.5-x64.zip")),
+            "precompiled_size": 234761095_i64,
+            "cudart_url": stable_asset("cudart-llama-bin-win-cuda-13.5-x64.zip"),
+            "cudart_size": 426314199_i64,
+        }),
+        json!({
+            "type": "cuda", "ver": "12.4", "key": "cuda-12.4",
+            "precompiled_url": stable_asset(&format!("llama-{STABLE_BUILD_TAG}-bin-win-cuda-12.4-x64.zip")),
+            "precompiled_size": 375547503_i64,
+            "cudart_url": stable_asset("cudart-llama-bin-win-cuda-12.4-x64.zip"),
+            "cudart_size": 391443627_i64,
+        }),
+        json!({
+            "type": "vulkan", "ver": "", "key": "vulkan",
+            "precompiled_url": stable_asset(&format!("llama-{STABLE_BUILD_TAG}-bin-win-vulkan-x64.zip")),
+            "precompiled_size": 38599391_i64,
+            "cudart_url": "", "cudart_size": 0_i64,
+        }),
+        json!({
+            "type": "cpu", "ver": "", "key": "cpu",
+            "precompiled_url": stable_asset(&format!("llama-{STABLE_BUILD_TAG}-bin-win-cpu-x64.zip")),
+            "precompiled_size": 25598865_i64,
+            "cudart_url": "", "cudart_size": 0_i64,
+        }),
+    ]
+}
+
+fn make_channel(
+    cid: &str,
+    name: &str,
+    tag: &str,
+    builds: Vec<Value>,
+    gpu: &hammy_infra::gpu::GpuInfo,
+) -> Value {
+    let cuda_candidates: Vec<(&str, &str)> = builds
+        .iter()
+        .filter(|b| b.get("type").and_then(Value::as_str) == Some("cuda"))
+        .map(|b| {
+            (
+                b.get("key").and_then(Value::as_str).unwrap_or(""),
+                b.get("ver").and_then(Value::as_str).unwrap_or(""),
+            )
+        })
+        .collect();
+    let recommended_key = hammy_infra::gpu::pick_cuda_version(&gpu.cuda_max, &cuda_candidates)
+        .or_else(|| {
+            builds
+                .iter()
+                .find(|b| b.get("type").and_then(Value::as_str) == Some("cpu"))
+                .and_then(|b| b.get("key"))
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        });
+    json!({
+        "id": cid,
+        "name": name,
+        "tag": tag,
+        "builds": builds,
+        "recommended_key": recommended_key,
+    })
+}
+
+/// 稳定版静态构建渠道。
+pub fn get_stable_release_assets() -> Value {
+    let gpu = hammy_infra::gpu::detect_gpu_cached();
+    let tag = format!("{STABLE_VERSION} · {STABLE_BUILD_TAG}");
+    let channel = make_channel("stable", "稳定版", &tag, stable_builds(), &gpu);
+    json!({
+        "ok": true,
+        "channels": [channel],
+        "gpu": serde_json::to_value(&gpu).unwrap_or(Value::Null),
+    })
+}
+
+#[derive(Debug, Clone)]
+struct ProbeState {
+    n: u64,
+    done_at: Option<Instant>,
+    err: String,
+}
+
+fn probe_error(e: impl std::fmt::Display) -> String {
+    let s: String = e.to_string().chars().take(100).collect();
+    if s.is_empty() {
+        "连接失败".to_string()
+    } else {
+        s
+    }
+}
+
+/// 并发测速内置加速站，返回可用站（快→慢）。
+fn rank_proxies(
+    target_url: &str,
+    stop: Option<&dyn CancelFlag>,
+    dbg: Option<&LogFn>,
+) -> Result<Vec<String>, String> {
+    let proxies: Vec<String> = AUTO_PROXIES.iter().map(|s| s.to_string()).collect();
+    if stop.map(|s| s.is_cancelled()).unwrap_or(false) {
+        return Err(CANCELLED_ERR.to_string());
+    }
+    let state: Arc<Mutex<HashMap<String, ProbeState>>> = Arc::new(Mutex::new(
+        proxies
+            .iter()
+            .map(|p| {
+                (
+                    p.clone(),
+                    ProbeState {
+                        n: 0,
+                        done_at: None,
+                        err: String::new(),
+                    },
+                )
+            })
+            .collect(),
+    ));
+    let abort = Arc::new(AtomicBool::new(false));
+    let start = Instant::now();
+    let handles: Vec<_> = proxies
+        .iter()
+        .map(|proxy| {
+            let proxy = proxy.clone();
+            let url = proxy_url(&proxy, target_url);
+            let state = Arc::clone(&state);
+            let abort = Arc::clone(&abort);
+            std::thread::spawn(move || {
+                let set = |state: &Arc<Mutex<HashMap<String, ProbeState>>>,
+                           f: &dyn Fn(&mut ProbeState)| {
+                    if let Ok(mut st) = state.lock() {
+                        if let Some(s) = st.get_mut(&proxy) {
+                            f(s);
+                        }
+                    }
+                };
+                let dl = Downloader::new();
+                let req = HttpRequest {
+                    url,
+                    method: "GET".to_string(),
+                    headers: vec![
+                        ("User-Agent".to_string(), "video-rename-gui".to_string()),
+                        (
+                            "Range".to_string(),
+                            format!("bytes=0-{}", PROXY_PROBE_BYTES - 1),
+                        ),
+                    ],
+                    body: None,
+                };
+                let mut resp = match dl.urlopen_once(&req, PROXY_PROBE_TIMEOUT) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        if !abort.load(AtomicOrdering::Acquire) {
+                            let msg = probe_error(&e);
+                            set(&state, &|s| s.err = msg.clone());
+                        }
+                        return;
+                    }
+                };
+                let mut head = Vec::with_capacity(4);
+                let mut buf = vec![0u8; 64 * 1024];
+                let mut n: u64 = 0;
+                loop {
+                    if n >= PROXY_PROBE_BYTES || abort.load(AtomicOrdering::Acquire) {
+                        break;
+                    }
+                    match resp.reader.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(k) => {
+                            if head.len() < 4 {
+                                let need = 4 - head.len();
+                                head.extend_from_slice(&buf[..k.min(need)]);
+                            }
+                            n += k as u64;
+                            set(&state, &|s| s.n = n);
+                        }
+                        Err(e) => {
+                            if !abort.load(AtomicOrdering::Acquire) {
+                                let msg = probe_error(&e);
+                                set(&state, &|s| s.err = msg.clone());
+                            }
+                            return;
+                        }
+                    }
+                }
+                let invalid_head = head.as_slice() != b"PK\x03\x04";
+                if n > 0 && invalid_head {
+                    set(&state, &|s| s.err = "响应非 zip".to_string());
+                } else if abort.load(AtomicOrdering::Acquire) {
+                    return;
+                } else if n < PROXY_PROBE_BYTES {
+                    set(&state, &|s| s.err = "响应提前结束".to_string());
+                } else {
+                    set(&state, &|s| s.done_at = Some(Instant::now()));
+                }
+            })
+        })
+        .collect();
+    let deadline = start + Duration::from_secs_f64(PROXY_PROBE_WINDOW);
+    let mut cancelled = false;
+    while Instant::now() < deadline {
+        if stop.map(|s| s.is_cancelled()).unwrap_or(false) {
+            cancelled = true;
+            break;
+        }
+        let all_done = {
+            let st = state.lock().unwrap_or_else(|e| e.into_inner());
+            st.values()
+                .all(|s| s.done_at.is_some() || !s.err.is_empty())
+        };
+        if all_done {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    abort.store(true, AtomicOrdering::Release);
+    let end = Instant::now();
+    drop(handles);
+    if cancelled {
+        return Err(CANCELLED_ERR.to_string());
+    }
+    let snap = state.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let speed = |st: &ProbeState| -> f64 {
+        let elapsed = (st.done_at.unwrap_or(end))
+            .saturating_duration_since(start)
+            .as_secs_f64()
+            .max(1e-6);
+        st.n as f64 / elapsed
+    };
+    let mut ok: Vec<(String, f64)> = proxies
+        .iter()
+        .filter_map(|p| {
+            let st = snap.get(p)?;
+            if st.err.is_empty() && st.n > 0 {
+                Some((p.clone(), speed(st)))
+            } else {
+                None
+            }
+        })
+        .collect();
+    ok.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    let ranked: Vec<String> = ok.iter().map(|(p, _)| p.clone()).collect();
+    if let Some(d) = dbg {
+        let mut parts: Vec<String> = ok
+            .iter()
+            .map(|(p, s)| format!("{p} {:.2}MB/s", s / (1 << 20) as f64))
+            .collect();
+        for p in &proxies {
+            if ranked.contains(p) {
+                continue;
+            }
+            let err = snap
+                .get(p)
+                .map(|s| s.err.as_str())
+                .filter(|e| !e.is_empty())
+                .unwrap_or("超时");
+            parts.push(format!("{p} 失败({err})"));
+        }
+        if !parts.is_empty() {
+            d(&format!("加速源测速: {}", parts.join(", ")));
+        }
+    }
+    Ok(ranked)
 }
 
 /// 预编译二进制资源正则（CUDA 版含独立 cudart；Vulkan/CPU 版单压缩包）。
@@ -433,6 +711,7 @@ struct ReleaseCache {
     data: Option<Value>,
     at: Option<Instant>,
     fetching: bool,
+    gen: u64,
 }
 
 static RELEASE: OnceLock<Mutex<ReleaseCache>> = OnceLock::new();
@@ -443,36 +722,40 @@ fn release_cache() -> &'static Mutex<ReleaseCache> {
             data: None,
             at: None,
             fetching: false,
+            gen: 0,
         })
     })
 }
 
-/// 拉取最新可用 release 并解析 win 构建资源。Python `get_latest_release_assets`
-/// 对位（0.25s 轮询）。
+/// 拉取最新预发布版构建资源。
 pub fn get_latest_release_assets(
     force: bool,
     stop: Option<&dyn CancelFlag>,
 ) -> Result<Value, String> {
     let cancelled = || -> bool { stop.map(|s| s.is_cancelled()).unwrap_or(false) };
+    let mut seen_gen: Option<u64> = None;
     loop {
         {
             let mut c = release_cache().lock().unwrap_or_else(|e| e.into_inner());
-            if !force {
-                if let (Some(d), Some(at)) = (&c.data, c.at) {
-                    if at.elapsed() < Duration::from_secs(CACHE_TTL_SECS) {
-                        return Ok(d.clone());
+            if force {
+                if let Some(g) = seen_gen {
+                    if c.gen != g {
+                        if let Some(d) = &c.data {
+                            return Ok(d.clone());
+                        }
                     }
+                }
+            } else if let (Some(d), Some(at)) = (&c.data, c.at) {
+                if at.elapsed() < Duration::from_secs(CACHE_TTL_SECS) {
+                    return Ok(d.clone());
                 }
             }
             if c.fetching {
                 if cancelled() {
                     return Err("InstallCancelled".to_string());
                 }
-                // 等待者复用未过期缓存；抓取失败者自行重试
-                if let (Some(d), Some(at)) = (&c.data, c.at) {
-                    if at.elapsed() < Duration::from_secs(CACHE_TTL_SECS) {
-                        return Ok(d.clone());
-                    }
+                if force && seen_gen.is_none() {
+                    seen_gen = Some(c.gen);
                 }
                 drop(c);
                 std::thread::sleep(Duration::from_millis(250));
@@ -485,7 +768,7 @@ pub fn get_latest_release_assets(
             if cancelled() {
                 return Err("InstallCancelled".to_string());
             }
-            let releases = fetch_json(GITHUB_API, stop)?;
+            let releases = fetch_json(GITHUB_API, stop, 20, 3)?;
             let list = releases
                 .as_array()
                 .ok_or("GitHub 返回格式异常，未获取到 release 列表")?;
@@ -500,61 +783,15 @@ pub fn get_latest_release_assets(
                     break;
                 }
             }
-            // 稳定版：按 STABLE_BUILD_TAG 单独取；失败仅提供预发布渠道
-            let stable = fetch_json(&format!("{GITHUB_TAG_API}{STABLE_BUILD_TAG}"), stop)
-                .ok()
-                .and_then(|rel| parse_release_assets(&rel));
-            if stable.is_none() && pre.is_none() {
+            let Some(pre) = pre else {
                 return Err("最近 release 中没有可用 win 构建资产".to_string());
-            }
-
-            let gpu = hammy_infra::gpu::detect_gpu();
-            let channel = |cid: &str, name: &str, found: &(String, Vec<Value>)| -> Value {
-                let (tag, builds) = found;
-                let cuda_candidates: Vec<(&str, &str)> = builds
-                    .iter()
-                    .filter(|b| b.get("type").and_then(Value::as_str) == Some("cuda"))
-                    .map(|b| {
-                        (
-                            b.get("key").and_then(Value::as_str).unwrap_or(""),
-                            b.get("ver").and_then(Value::as_str).unwrap_or(""),
-                        )
-                    })
-                    .collect();
-                let recommended_key =
-                    match hammy_infra::gpu::pick_cuda_version(&gpu.cuda_max, &cuda_candidates) {
-                        Some(k) => Some(k),
-                        None => builds
-                            .iter()
-                            .find(|b| b.get("type").and_then(Value::as_str) == Some("cpu"))
-                            .and_then(|b| b.get("key"))
-                            .and_then(Value::as_str)
-                            .map(|s| s.to_string()),
-                    };
-                json!({
-                    "id": cid,
-                    "name": name,
-                    "tag": tag,
-                    "builds": builds,
-                    "recommended_key": recommended_key,
-                })
             };
-            let mut channels: Vec<Value> = Vec::new();
-            if let Some(stable) = &stable {
-                let tagged = (
-                    format!("{STABLE_VERSION} · {STABLE_BUILD_TAG}"),
-                    stable.1.clone(),
-                );
-                channels.push(channel("stable", "稳定版", &tagged));
-            }
-            if let Some(pre) = &pre {
-                channels.push(channel("pre", "预发布版", pre));
-            }
-
+            let gpu = hammy_infra::gpu::detect_gpu_cached();
+            let channel = make_channel("pre", "预发布版", &pre.0, pre.1, &gpu);
             Ok(json!({
                 "ok": true,
-                "channels": channels,
-                "gpu": serde_json::to_value(gpu).unwrap_or(Value::Null),
+                "channels": [channel],
+                "gpu": serde_json::to_value(&gpu).unwrap_or(Value::Null),
             }))
         })();
 
@@ -563,6 +800,7 @@ pub fn get_latest_release_assets(
         if let Ok(v) = &result {
             c.data = Some(v.clone());
             c.at = Some(Instant::now()); // 抓取完成时刻起算 TTL
+            c.gen = c.gen.wrapping_add(1);
         }
         drop(c);
         return result;
@@ -974,62 +1212,132 @@ enum FallbackErr {
     Failed(String),
 }
 
-/// 按计划换源下载。plan = [(加速站, 轮数)]，空串 = GitHub 直连；每轮只补未完成的包，
-/// 全部完成或来源用尽后返回最后一轮结果。pass 负责实际下载一轮。
-fn download_with_fallback(
-    plan: &[(&str, usize)],
+#[derive(Debug, Default)]
+struct DlProgress {
+    done_base: u64,
+    total: u64,
+    log_pct: i64,
+}
+
+fn fetch_stable_build_from_api(
+    key: &str,
+    stop: Option<&dyn CancelFlag>,
+    proxy: &str,
+) -> Result<Option<Value>, String> {
+    let raw = format!("{GITHUB_TAG_API}{STABLE_BUILD_TAG}");
+    let url = if proxy.is_empty() {
+        raw
+    } else {
+        proxy_url(proxy, &raw)
+    };
+    let data = fetch_json(&url, stop, 8, 1)?;
+    Ok(parse_release_assets(&data)
+        .and_then(|(_, builds)| builds.into_iter().find(|b| build_key(b) == key)))
+}
+
+fn try_source<F>(
+    src: &str,
     pending: &mut Vec<Value>,
-    log: &LogFn,
-    mut pass: impl FnMut(&[Value]) -> Result<DownloadResult, String>,
-) -> Result<DownloadResult, FallbackErr> {
-    let mut last = None;
-    'sources: for (i, &(src, passes)) in plan.iter().enumerate() {
-        for n in 0..passes {
-            let batch: Vec<Value> = pending
-                .iter()
-                .map(|e| {
-                    let mut e = e.clone();
-                    e["url"] = json!(proxy_url(src, e["url"].as_str().unwrap_or("")));
-                    e
-                })
-                .collect();
-            let res = pass(&batch).map_err(FallbackErr::Failed)?;
-            if res.cancelled {
-                return Err(FallbackErr::Cancelled);
-            }
-            if res.ok {
-                return Ok(res);
-            }
-            let failed: Vec<&str> = res.failed.iter().map(|f| f.file.as_str()).collect();
-            pending.retain(|e| failed.contains(&e["label"].as_str().unwrap_or("")));
-            let exhausted = pending.is_empty();
-            last = Some(res);
-            if exhausted {
-                // 磁盘空间不足等与源无关的错误：没有可补下的包
-                break 'sources;
-            }
-            if n + 1 < passes {
-                log("GitHub 直连失败，重试一次…");
+    last: &mut Option<DownloadResult>,
+    dl_state: &Arc<Mutex<DlProgress>>,
+    pass: &mut F,
+) -> Result<bool, FallbackErr>
+where
+    F: FnMut(&[Value]) -> Result<DownloadResult, FallbackErr>,
+{
+    let batch: Vec<Value> = pending
+        .iter()
+        .map(|e| {
+            let mut e = e.clone();
+            e["url"] = json!(proxy_url(src, e["url"].as_str().unwrap_or("")));
+            e
+        })
+        .collect();
+    let res = pass(&batch)?;
+    if res.cancelled {
+        return Err(FallbackErr::Cancelled);
+    }
+    if res.ok {
+        *last = Some(res);
+        return Ok(true);
+    }
+    let failed: Vec<&str> = res.failed.iter().map(|f| f.file.as_str()).collect();
+    if failed.is_empty() {
+        pending.clear();
+        *last = Some(res);
+        return Ok(false);
+    }
+    let done_bytes: u64 = pending
+        .iter()
+        .filter(|e| !failed.contains(&e["label"].as_str().unwrap_or("")))
+        .map(|e| e["size"].as_u64().unwrap_or(0))
+        .sum();
+    pending.retain(|e| failed.contains(&e["label"].as_str().unwrap_or("")));
+    if done_bytes > 0 {
+        dl_state.lock().unwrap_or_else(|e| e.into_inner()).done_base += done_bytes;
+    }
+    *last = Some(res);
+    Ok(false)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_sources<F, P>(
+    proxy: &str,
+    pending: &mut Vec<Value>,
+    ranked_proxies: &mut Option<Vec<String>>,
+    last: &mut Option<DownloadResult>,
+    dl_state: &Arc<Mutex<DlProgress>>,
+    dbg: Option<&LogFn>,
+    pass: &mut F,
+    probe: &mut P,
+) -> Result<bool, FallbackErr>
+where
+    F: FnMut(&[Value]) -> Result<DownloadResult, FallbackErr>,
+    P: FnMut(&str) -> Result<Vec<String>, FallbackErr>,
+{
+    if !proxy.is_empty() {
+        return try_source(proxy, pending, last, dl_state, pass);
+    }
+    if try_source("", pending, last, dl_state, pass)? {
+        return Ok(true);
+    }
+    if pending.is_empty() {
+        return Ok(false);
+    }
+    if ranked_proxies.is_none() {
+        let target = pending[0]["url"].as_str().unwrap_or("").to_string();
+        *ranked_proxies = Some(probe(&target)?);
+    }
+    let ranked = ranked_proxies.as_ref().map(Vec::as_slice).unwrap_or(&[]);
+    if let Some(d) = dbg {
+        if let Some(first) = ranked.first() {
+            d(&format!("GitHub 直连下载失败，改用加速源 {first}…"));
+        } else {
+            d("加速源测速均失败，跳过加速源");
+        }
+    }
+    for (i, src) in ranked.iter().enumerate() {
+        if try_source(src, pending, last, dl_state, pass)? {
+            return Ok(true);
+        }
+        if pending.is_empty() {
+            return Ok(false);
+        }
+        if i + 1 < ranked.len() {
+            if let Some(d) = dbg {
+                d(&format!(
+                    "加速源 {src}下载失败，改用加速源 {}…",
+                    ranked[i + 1]
+                ));
             }
         }
-        let Some(&(next, _)) = plan.get(i + 1) else {
-            break;
-        };
-        log(&format!(
-            "{}下载失败，改用加速源 {next}…",
-            if src.is_empty() {
-                "GitHub 直连".to_string()
-            } else {
-                format!("加速源 {src}")
-            }
-        ));
     }
-    last.ok_or_else(|| FallbackErr::Failed("没有可用下载源".to_string()))
+    Ok(last.as_ref().map(|r| r.ok).unwrap_or(false))
 }
 
 /// 安装 llama.cpp：支持 manual / cuda-<ver> / vulkan / cpu。channel ∈ stable/pre。
 ///
-/// proxy 为空 = 自动（GitHub 直连失败两次后依次换内置加速源），否则固定使用该加速站。
+/// proxy 为空时自动选源，否则固定使用该代理。
 pub fn install(
     build_sel: &str,
     log: Option<LogFn>,
@@ -1103,41 +1411,60 @@ pub fn install(
         }
     }
 
-    // InstallSteps(3)：进度步进（installer 正牌实现）
-    let steps = crate::services::installer::InstallSteps::new(3, push.clone());
-    steps.push(1, 0.0);
-
-    if check_cancel(&stop).is_err() {
-        // Python（A）分支：release 获取阶段取消不写「安装已取消。」日志
-        return cancelled_value();
-    }
-    let release =
-        match get_latest_release_assets(false, stop.as_deref().map(|s| s as &dyn CancelFlag)) {
-            Ok(v) => v,
-            Err(e) => {
-                if is_cancelled_err(&e) {
-                    return cancelled_value();
-                }
-                log_network_fallback(&log);
-                return json!({"ok": false, "error": format!("获取 release 失败: {e}")});
-            }
-        };
-    if release.get("ok").and_then(Value::as_bool) != Some(true) {
-        return json!({
-            "ok": false,
-            "error": release.get("error").cloned().unwrap_or(json!("获取 release 失败"))
-        });
-    }
-    // Python 对位：按渠道取构建列表（stable=稳定版 / pre=预发布版）
-    let ch = release
-        .get("channels")
-        .and_then(Value::as_array)
-        .and_then(|cs| {
-            cs.iter()
-                .find(|c| c.get("id").and_then(Value::as_str) == Some(channel))
-        });
-    let Some(ch) = ch else {
+    if channel != "stable" && channel != "pre" {
         return json!({"ok": false, "error": format!("未找到版本渠道: {channel}")});
+    }
+
+    let (steps, dl_step, extract_step) = if channel == "stable" {
+        (
+            crate::services::installer::InstallSteps::new(2, push.clone()),
+            1usize,
+            2usize,
+        )
+    } else {
+        let steps = crate::services::installer::InstallSteps::new(3, push.clone());
+        steps.push(1, 0.0);
+        (steps, 2usize, 3usize)
+    };
+    let ch: Value = if channel == "stable" {
+        json!({
+            "tag": format!("{STABLE_VERSION} · {STABLE_BUILD_TAG}"),
+            "builds": stable_builds(),
+        })
+    } else {
+        if check_cancel(&stop).is_err() {
+            // Python（A）分支：release 获取阶段取消不写「安装已取消。」日志
+            return cancelled_value();
+        }
+        let release =
+            match get_latest_release_assets(false, stop.as_deref().map(|s| s as &dyn CancelFlag)) {
+                Ok(v) => v,
+                Err(e) => {
+                    if is_cancelled_err(&e) {
+                        return cancelled_value();
+                    }
+                    log_network_fallback(&log);
+                    return json!({"ok": false, "error": format!("获取 release 失败: {e}")});
+                }
+            };
+        if release.get("ok").and_then(Value::as_bool) != Some(true) {
+            return json!({
+                "ok": false,
+                "error": release.get("error").cloned().unwrap_or(json!("获取 release 失败"))
+            });
+        }
+        let found = release
+            .get("channels")
+            .and_then(Value::as_array)
+            .and_then(|cs| {
+                cs.iter()
+                    .find(|c| c.get("id").and_then(Value::as_str) == Some(channel))
+            })
+            .cloned();
+        match found {
+            Some(v) => v,
+            None => return json!({"ok": false, "error": format!("未找到版本渠道: {channel}")}),
+        }
     };
     let ch_tag = ch
         .get("tag")
@@ -1146,26 +1473,21 @@ pub fn install(
         .to_string();
     let empty_builds: Vec<Value> = Vec::new();
     let builds_list = ch["builds"].as_array().unwrap_or(&empty_builds);
-    let Some(build) = parse_build_sel(build_sel, builds_list) else {
+    let Some(build) = parse_build_sel(build_sel, builds_list).cloned() else {
         return json!({"ok": false, "error": format!("未找到构建: {build_sel}")});
     };
+    if check_cancel(&stop).is_err() {
+        return cancelled_value();
+    }
 
     // Python：mkdir 在 try 之外，失败抛异常（install_llama 报「安装过程异常」）
     if let Err(e) = std::fs::create_dir_all(&dir) {
         return json!({"ok": false, "error": format!("安装过程异常: {e}")});
     }
 
-    let key = build_key(build);
+    let key = build_key(&build);
     let pre_zip = dir.join(format!("_pre_{key}.zip"));
     let cu_zip = dir.join(format!("_cudart_{key}.zip"));
-    // (加速站, 轮数)，空串 = GitHub 直连；proxy 为空 = 自动
-    let plan: Vec<(&str, usize)> = if proxy.is_empty() {
-        std::iter::once(("", AUTO_DIRECT_TRIES))
-            .chain(AUTO_PROXIES.iter().map(|p| (*p, 1)))
-            .collect()
-    } else {
-        vec![(proxy.as_str(), 1)]
-    };
     let result = (|| -> Value {
         let btype = build.get("type").and_then(Value::as_str).unwrap_or("");
         let bver = build.get("ver").and_then(Value::as_str).unwrap_or("");
@@ -1202,14 +1524,22 @@ pub fn install(
             }));
         }
         let total_bytes: u64 = items.iter().map(|e| e["size"].as_u64().unwrap_or(0)).sum();
-        // (本轮待下字节, 上次日志百分比)
-        let dl_state = Arc::new(Mutex::new((total_bytes, -1i64)));
+        let dbg: Option<LogFn> = config_store::load_config()
+            .ok()
+            .and_then(|c| c.get("debug_log").and_then(Value::as_bool))
+            .unwrap_or(false)
+            .then(|| Arc::new(|m: &str| push_log(m, "debug")) as LogFn);
+        let dl_state = Arc::new(Mutex::new(DlProgress {
+            done_base: 0,
+            total: total_bytes,
+            log_pct: -1,
+        }));
         let log_dl = Arc::clone(&log);
-        let progress_cb: hammy_infra::downloader::ProgressFn = {
+        let progress_cb: ProgressFn = {
             let dl_state = Arc::clone(&dl_state);
             let steps = steps.clone();
-            Arc::new(move |ev: &hammy_infra::downloader::ProgressEvent| {
-                if let hammy_infra::downloader::ProgressEvent::Progress {
+            Arc::new(move |ev: &ProgressEvent| {
+                if let ProgressEvent::Progress {
                     done, total, pct, ..
                 } = ev
                 {
@@ -1219,20 +1549,18 @@ pub fn install(
                     if *total == 0 {
                         return;
                     }
-                    // 全局进度：已完成包字节 + 本轮已下载字节
                     let (done, total, pct, should_log) = {
                         let mut st = dl_state.lock().unwrap_or_else(|e| e.into_inner());
-                        let (pending, last) = *st;
-                        let (d, t, p) = if total_bytes > 0 {
-                            let d = total_bytes.saturating_sub(pending).saturating_add(*done);
-                            (d, total_bytes, (d as f64 / total_bytes as f64).min(1.0))
+                        let (d, t, p) = if st.total > 0 {
+                            let d = st.done_base.saturating_add(*done).min(st.total);
+                            (d, st.total, (d as f64 / st.total as f64).min(1.0))
                         } else {
                             (*done, *total, *pct)
                         };
                         let cur = (p * 100.0) as i64;
-                        let should_log = cur > last;
+                        let should_log = cur > st.log_pct;
                         if should_log {
-                            st.1 = cur;
+                            st.log_pct = cur;
                         }
                         (d, t, p, should_log)
                     };
@@ -1244,38 +1572,167 @@ pub fn install(
                             total / (1024 * 1024)
                         ));
                     }
-                    steps.push(2, pct);
+                    steps.push(dl_step, pct);
                 }
             })
         };
 
-        steps.push(2, 0.0);
-        let dl = hammy_infra::downloader::Downloader::new();
+        steps.push(dl_step, 0.0);
+        let dl = Downloader::new();
+        let download_log: LogFn = {
+            let base = Arc::clone(&log);
+            let dbg_dl = dbg.clone();
+            Arc::new(move |m: &str| {
+                if m.contains("速度过低") {
+                    if let Some(d) = &dbg_dl {
+                        d(m);
+                    }
+                } else {
+                    base(m);
+                }
+            })
+        };
         let cancel_ref = stop.as_deref().map(|s| s as &dyn CancelFlag);
         let mut pending = items;
-        let pass_state = Arc::clone(&dl_state);
-        let r = match download_with_fallback(&plan, &mut pending, &log, |batch| {
-            let pending_bytes: u64 = batch.iter().map(|e| e["size"].as_u64().unwrap_or(0)).sum();
-            if let Ok(mut st) = pass_state.lock() {
-                st.0 = pending_bytes;
-            }
+        let mut ranked_proxies: Option<Vec<String>> = None;
+        let mut last: Option<DownloadResult> = None;
+        let mut pass = |batch: &[Value]| -> Result<DownloadResult, FallbackErr> {
             dl.download_urls_parallel(
                 batch,
                 &dir,
-                Some(Arc::clone(&log)),
+                Some(Arc::clone(&download_log)),
                 Some(Arc::clone(&progress_cb)),
                 cancel_ref,
                 proxy.is_empty(),
             )
-            .map_err(|e| e.to_string())
-        }) {
-            Ok(r) => r,
+            .map_err(|e| FallbackErr::Failed(e.to_string()))
+        };
+        let mut probe = |target: &str| -> Result<Vec<String>, FallbackErr> {
+            match rank_proxies(target, cancel_ref, dbg.as_ref()) {
+                Ok(v) => Ok(v),
+                Err(e) if is_cancelled_err(&e) => Err(FallbackErr::Cancelled),
+                Err(_) => Ok(Vec::new()),
+            }
+        };
+        let dbg_arg = dbg.as_ref();
+        let ok = match run_sources(
+            &proxy,
+            &mut pending,
+            &mut ranked_proxies,
+            &mut last,
+            &dl_state,
+            dbg_arg,
+            &mut pass,
+            &mut probe,
+        ) {
+            Ok(v) => v,
             Err(FallbackErr::Cancelled) => return cancelled_result(CANCELLED_ERR, &log),
-            // Python：抛异常走外层 except →「安装失败」（不打印网络兜底指引）
             Err(FallbackErr::Failed(e)) => {
                 return json!({"ok": false, "error": format!("安装失败: {e}")});
             }
         };
+        if !ok && channel == "stable" && !pending.is_empty() {
+            log("稳定版内置地址下载失败，正在查询构建列表确认资产地址…");
+            match fetch_stable_build_from_api(&key, cancel_ref, &proxy) {
+                Err(e) if is_cancelled_err(&e) => {
+                    return cancelled_result(CANCELLED_ERR, &log);
+                }
+                Err(e) => log(&format!("获取稳定版构建列表失败: {e}")),
+                Ok(Some(fb)) => {
+                    let fallback_for = |label: &str| -> (String, u64) {
+                        if label == "预编译" {
+                            (
+                                fb.get("precompiled_url")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .to_string(),
+                                fb.get("precompiled_size")
+                                    .and_then(Value::as_u64)
+                                    .unwrap_or(0),
+                            )
+                        } else {
+                            (
+                                fb.get("cudart_url")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .to_string(),
+                                fb.get("cudart_size").and_then(Value::as_u64).unwrap_or(0),
+                            )
+                        }
+                    };
+                    let all_urls = pending
+                        .iter()
+                        .all(|e| !fallback_for(e["label"].as_str().unwrap_or("")).0.is_empty());
+                    if all_urls {
+                        let changed: Vec<usize> = pending
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(i, e)| {
+                                let (url, size) = fallback_for(e["label"].as_str().unwrap_or(""));
+                                if url != e["url"].as_str().unwrap_or("")
+                                    || size != e["size"].as_u64().unwrap_or(0)
+                                {
+                                    Some(i)
+                                } else {
+                                    None
+                                }
+                            })
+                            .collect();
+                        if !changed.is_empty() {
+                            log(&format!(
+                                "稳定版内置地址失效，改用构建列表中的 {STABLE_BUILD_TAG} 资产重试…"
+                            ));
+                            for &i in &changed {
+                                if let Some(name) = pending[i]["filename"].as_str() {
+                                    let _ = std::fs::remove_file(dir.join(name));
+                                }
+                            }
+                            for e in pending.iter_mut() {
+                                let (url, size) = fallback_for(e["label"].as_str().unwrap_or(""));
+                                e["url"] = json!(url);
+                                e["size"] = json!(size);
+                            }
+                            {
+                                let mut st = dl_state.lock().unwrap_or_else(|e| e.into_inner());
+                                st.total = st.done_base
+                                    + pending
+                                        .iter()
+                                        .map(|e| e["size"].as_u64().unwrap_or(0))
+                                        .sum::<u64>();
+                                st.log_pct = -1;
+                            }
+                            ranked_proxies = None; // 新地址重新测速
+                            if let Err(e) = run_sources(
+                                &proxy,
+                                &mut pending,
+                                &mut ranked_proxies,
+                                &mut last,
+                                &dl_state,
+                                dbg_arg,
+                                &mut pass,
+                                &mut probe,
+                            ) {
+                                return match e {
+                                    FallbackErr::Cancelled => cancelled_result(CANCELLED_ERR, &log),
+                                    FallbackErr::Failed(e) => {
+                                        json!({"ok": false, "error": format!("安装失败: {e}")})
+                                    }
+                                };
+                            }
+                        }
+                    }
+                }
+                Ok(None) => {}
+            }
+        }
+        let r = last.unwrap_or(DownloadResult {
+            ok: false,
+            downloaded: 0,
+            failed: Vec::new(),
+            cancelled: false,
+            dir: None,
+            error: Some("没有可用下载源".to_string()),
+        });
         if !r.ok {
             let errs: Vec<String> = r.failed.iter().map(|f| f.error.clone()).collect::<Vec<_>>();
             // Python dict.fromkeys 去重保序
@@ -1311,7 +1768,7 @@ pub fn install(
         if let Err(e) = check_cancel(&stop) {
             return cancelled_result(&e, &log);
         }
-        steps.push(3, 0.0);
+        steps.push(extract_step, 0.0);
         if let Err(e) = extract_zip(&pre_zip, &dir) {
             return json!({"ok": false, "error": format!("安装失败: {e}")});
         }
@@ -1550,7 +2007,7 @@ pub fn build_args(model_path: &Path, p: &Value, layers: i64, nextn: i64) -> Vec<
         "-ngl".into(),
         ngl_arg,
         "-c".into(),
-        num("ctx", 40960).to_string(),
+        num("ctx", 32768).to_string(),
         "-b".into(),
         num("batch", 4096).to_string(),
         "-ub".into(),
@@ -1897,7 +2354,7 @@ pub fn launch(
     if chosen.is_empty() {
         let models = scan_models(None, true);
         if models.is_empty() {
-            return json!({"ok": false, "error": "models/ 中未找到 .gguf 模型，请先放入模型文件"});
+            return json!({"ok": false, "error": "models/ 中未找到 .gguf 模型，请先在本地推理界面下载或手动放入模型文件"});
         }
         if models.len() == 1 {
             chosen = models[0].path.clone();
@@ -2338,7 +2795,7 @@ pub fn get_llama_status() -> Value {
     st
 }
 
-/// 获取最新 release 构建列表（force 忽略缓存）。
+/// 获取最新预发布版构建列表（force 忽略缓存）。
 pub fn get_llama_releases(force: bool) -> Value {
     match get_latest_release_assets(force, None) {
         Ok(v) => v,
@@ -2875,7 +3332,7 @@ mod tests {
                 "-ngl",
                 "all",
                 "-c",
-                "40960",
+                "32768",
                 "-b",
                 "4096",
                 "-ub",
@@ -3053,7 +3510,7 @@ mod tests {
         }];
         let cfgs = ensure_model_configs(&models);
         let entry = &cfgs[r"D:\m\a.gguf"];
-        assert_eq!(entry["ctx"], json!(40960));
+        assert_eq!(entry["ctx"], json!(32768));
         assert!(entry.get("n_cpu_moe").is_none());
 
         assert!(apply_model_configs(&json!({
@@ -3133,11 +3590,11 @@ mod tests {
         );
     }
 
-    // ═══ 换源下载计划（Python TestInstallAutoSources 对位） ══════════════
+    // ═══ 换源下载（Python TestInstallAutoSources 对位） ══════════════
 
     use hammy_infra::downloader::FailedEntry;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
-    /// 每轮下载记录：(URL 列表, fail_fast)。
     type Calls = std::sync::Mutex<Vec<(Vec<String>, bool)>>;
 
     const ACC: [&str; 5] = [
@@ -3148,13 +3605,6 @@ mod tests {
         "https://acc5",
     ];
 
-    /// 自动模式计划：直连 AUTO_DIRECT_TRIES 轮 + 每个加速站 1 轮。
-    fn auto_plan() -> Vec<(&'static str, usize)> {
-        std::iter::once(("", AUTO_DIRECT_TRIES))
-            .chain(ACC.iter().map(|p| (*p, 1)))
-            .collect()
-    }
-
     fn llama_items() -> Vec<Value> {
         vec![
             json!({"url": "http://x/pre.zip", "filename": "_pre.zip", "size": 1, "label": "预编译"}),
@@ -3162,12 +3612,20 @@ mod tests {
         ]
     }
 
-    /// 下载闭包：failed_urls 里的 URL 失败、其余成功；每轮记入 calls。
+    fn capture_logs() -> (Arc<std::sync::Mutex<Vec<String>>>, LogFn) {
+        let logs = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = Arc::clone(&logs);
+        (
+            logs,
+            Arc::new(move |m: &str| sink.lock().unwrap().push(m.to_string())),
+        )
+    }
+
     fn fake_pass<'a>(
         failed_urls: &'a [&'a str],
         fail_fast: bool,
         calls: &'a Calls,
-    ) -> impl FnMut(&[Value]) -> Result<DownloadResult, String> + 'a {
+    ) -> impl FnMut(&[Value]) -> Result<DownloadResult, FallbackErr> + 'a {
         move |batch: &[Value]| {
             let url = |e: &Value| e["url"].as_str().unwrap_or_default().to_string();
             let failed: Vec<FailedEntry> = batch
@@ -3193,62 +3651,68 @@ mod tests {
         }
     }
 
-    /// 跑一遍计划，返回 (结果, 各轮记录, 日志)。
-    fn run_plan(
-        plan: &[(&str, usize)],
+    fn urls(calls: &[(Vec<String>, bool)]) -> Vec<Vec<String>> {
+        calls.iter().map(|(u, _)| u.clone()).collect()
+    }
+
+    fn run_case(
+        proxy: &str,
         failed_urls: &[&str],
         fail_fast: bool,
-    ) -> (DownloadResult, Vec<(Vec<String>, bool)>, Vec<String>) {
-        let (logs, log) = capture_logs();
+    ) -> (DownloadResult, Vec<(Vec<String>, bool)>, Vec<String>, usize) {
         let calls = Calls::default();
         let mut pending = llama_items();
-        let r = download_with_fallback(
-            plan,
+        let mut ranked: Option<Vec<String>> = None;
+        let mut last: Option<DownloadResult> = None;
+        let dl_state = Arc::new(Mutex::new(DlProgress::default()));
+        let probe_calls = Arc::new(AtomicUsize::new(0));
+        let mut pass = fake_pass(failed_urls, fail_fast, &calls);
+        let pc = Arc::clone(&probe_calls);
+        let mut probe = move |_url: &str| -> Result<Vec<String>, FallbackErr> {
+            pc.fetch_add(1, Ordering::Relaxed);
+            Ok(ACC.iter().map(|s| s.to_string()).collect())
+        };
+        let dbg_sink = Arc::new(Mutex::new(Vec::new()));
+        let dbg_ref = Arc::clone(&dbg_sink);
+        let dbg: LogFn = Arc::new(move |m: &str| dbg_ref.lock().unwrap().push(m.to_string()));
+        let ok = run_sources(
+            proxy,
             &mut pending,
-            &log,
-            fake_pass(failed_urls, fail_fast, &calls),
+            &mut ranked,
+            &mut last,
+            &dl_state,
+            Some(&dbg),
+            &mut pass,
+            &mut probe,
         )
         .unwrap();
-        let logs = logs.lock().unwrap().clone();
-        (r, calls.into_inner().unwrap(), logs)
-    }
-
-    /// 收集日志的 LogFn 与其存储。
-    fn capture_logs() -> (Arc<std::sync::Mutex<Vec<String>>>, LogFn) {
-        let logs = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let sink = Arc::clone(&logs);
-        (
-            logs,
-            Arc::new(move |m: &str| sink.lock().unwrap().push(m.to_string())),
-        )
-    }
-
-    fn run_auto(failed_urls: &[&str]) -> (DownloadResult, Vec<(Vec<String>, bool)>, Vec<String>) {
-        run_plan(&auto_plan(), failed_urls, true)
-    }
-
-    fn urls(calls: &[(Vec<String>, bool)]) -> Vec<Vec<String>> {
-        calls.iter().map(|(urls, _)| urls.clone()).collect()
+        let r = last.expect("run_sources sets last");
+        assert_eq!(ok, r.ok);
+        let dbg_msgs = dbg_sink.lock().unwrap().clone();
+        drop(pass);
+        let calls_vec = calls.into_inner().unwrap();
+        (r, calls_vec, dbg_msgs, probe_calls.load(Ordering::Relaxed))
     }
 
     #[test]
     fn fallback_direct_success_single_pass() {
-        let (r, calls, logs) = run_auto(&[]);
+        let (r, calls, dbg, probes) = run_case("", &[], true);
         assert!(r.ok);
         assert_eq!(urls(&calls), [["http://x/pre.zip", "http://x/cudart.zip"]]);
         assert!(calls[0].1);
-        assert!(logs.is_empty());
+        assert!(dbg.is_empty());
+        assert_eq!(probes, 0);
     }
 
     #[test]
-    fn fallback_direct_fails_twice_then_first_accelerator() {
-        let (r, calls, logs) = run_auto(&["http://x/pre.zip", "http://x/cudart.zip"]);
+    fn fallback_direct_fails_then_first_accelerator() {
+        let (r, calls, dbg, probes) =
+            run_case("", &["http://x/pre.zip", "http://x/cudart.zip"], true);
         assert!(r.ok);
         let both = ["http://x/pre.zip", "http://x/cudart.zip"];
         assert_eq!(
             urls(&calls),
             [
-                both,
                 both,
                 [
                     "https://acc1/http://x/pre.zip",
@@ -3257,24 +3721,22 @@ mod tests {
             ]
         );
         assert!(calls.iter().all(|(_, fail_fast)| *fail_fast));
-        assert_eq!(
-            logs,
-            [
-                "GitHub 直连失败，重试一次…",
-                "GitHub 直连下载失败，改用加速源 https://acc1…"
-            ]
-        );
+        assert_eq!(probes, 1);
+        assert_eq!(dbg[0], "GitHub 直连下载失败，改用加速源 https://acc1…");
     }
 
     #[test]
     fn fallback_only_failed_archive_is_retried() {
-        let (r, calls, _) = run_auto(&["http://x/cudart.zip", "https://acc1/http://x/cudart.zip"]);
+        let (r, calls, _, _) = run_case(
+            "",
+            &["http://x/cudart.zip", "https://acc1/http://x/cudart.zip"],
+            true,
+        );
         assert!(r.ok);
         assert_eq!(
             urls(&calls),
             vec![
                 vec!["http://x/pre.zip", "http://x/cudart.zip"],
-                vec!["http://x/cudart.zip"],
                 vec!["https://acc1/http://x/cudart.zip"],
                 vec!["https://acc2/http://x/cudart.zip"],
             ]
@@ -3289,11 +3751,10 @@ mod tests {
             failed.extend(direct.iter().map(|u| format!("{acc}/{u}")));
         }
         let failed: Vec<&str> = failed.iter().map(|s| s.as_str()).collect();
-        let (r, calls, logs) = run_auto(&failed);
+        let (r, calls, dbg, probes) = run_case("", &failed, true);
         assert!(!r.ok);
-        // 每轮首个 URL 去掉文件名即所用来源：直连两次 + 五个加速站各一次
-        let urls = urls(&calls);
-        let tried: Vec<&str> = urls
+        let call_urls = urls(&calls);
+        let tried: Vec<&str> = call_urls
             .iter()
             .map(|batch| {
                 batch[0]
@@ -3307,7 +3768,6 @@ mod tests {
             tried,
             [
                 "",
-                "",
                 "https://acc1",
                 "https://acc2",
                 "https://acc3",
@@ -3315,17 +3775,18 @@ mod tests {
                 "https://acc5"
             ]
         );
-        assert_eq!(logs.len(), 6);
+        assert_eq!(probes, 1);
+        assert_eq!(dbg.len(), 5);
         assert_eq!(
-            logs[5],
+            dbg[4],
             "加速源 https://acc4下载失败，改用加速源 https://acc5…"
         );
     }
 
     #[test]
     fn fallback_manual_proxy_single_pass_without_fail_fast() {
-        let (r, calls, logs) = run_plan(
-            &[("https://p", 1)],
+        let (r, calls, dbg, probes) = run_case(
+            "https://p",
             &[
                 "https://p/http://x/pre.zip",
                 "https://p/http://x/cudart.zip",
@@ -3341,16 +3802,20 @@ mod tests {
             ]]
         );
         assert!(!calls[0].1);
-        assert!(logs.is_empty());
+        assert!(dbg.is_empty());
+        assert_eq!(probes, 0);
     }
 
     #[test]
     fn fallback_non_source_error_stops_switching() {
-        let (logs, log) = capture_logs();
-        let passes = std::sync::Mutex::new(0);
         let mut pending = llama_items();
-        let r = download_with_fallback(&auto_plan(), &mut pending, &log, |_batch| {
-            *passes.lock().unwrap() += 1;
+        let mut ranked: Option<Vec<String>> = None;
+        let mut last: Option<DownloadResult> = None;
+        let dl_state = Arc::new(Mutex::new(DlProgress::default()));
+        let passes = AtomicUsize::new(0);
+        let probe_calls = AtomicUsize::new(0);
+        let mut pass = |_batch: &[Value]| -> Result<DownloadResult, FallbackErr> {
+            passes.fetch_add(1, Ordering::Relaxed);
             Ok(DownloadResult {
                 ok: false,
                 downloaded: 0,
@@ -3359,23 +3824,50 @@ mod tests {
                 dir: None,
                 error: Some("磁盘空间不足：约需 1 GB，剩余 1 MB".to_string()),
             })
-        })
+        };
+        let mut probe = |_url: &str| -> Result<Vec<String>, FallbackErr> {
+            probe_calls.fetch_add(1, Ordering::Relaxed);
+            Ok(ACC.iter().map(|s| s.to_string()).collect())
+        };
+        let ok = run_sources(
+            "",
+            &mut pending,
+            &mut ranked,
+            &mut last,
+            &dl_state,
+            None,
+            &mut pass,
+            &mut probe,
+        )
         .unwrap();
-        assert_eq!(*passes.lock().unwrap(), 1);
-        assert!(r.error.unwrap().contains("磁盘空间不足"));
-        assert!(logs.lock().unwrap().is_empty());
+        assert!(!ok);
+        assert_eq!(passes.load(Ordering::Relaxed), 1);
+        assert_eq!(probe_calls.load(Ordering::Relaxed), 0);
+        assert!(last.unwrap().error.unwrap().contains("磁盘空间不足"));
     }
 
     #[test]
     fn fallback_pass_error_and_cancel_propagate() {
-        let log: LogFn = Arc::new(|_m: &str| {});
         let mut pending = llama_items();
-        let r = download_with_fallback(&auto_plan(), &mut pending, &log, |_batch| {
-            Err("boom".to_string())
-        });
+        let mut ranked: Option<Vec<String>> = None;
+        let mut last: Option<DownloadResult> = None;
+        let dl_state = Arc::new(Mutex::new(DlProgress::default()));
+        let mut probe = |_url: &str| -> Result<Vec<String>, FallbackErr> { Ok(Vec::new()) };
+        let mut pass = |_batch: &[Value]| -> Result<DownloadResult, FallbackErr> {
+            Err(FallbackErr::Failed("boom".to_string()))
+        };
+        let r = run_sources(
+            "",
+            &mut pending,
+            &mut ranked,
+            &mut last,
+            &dl_state,
+            None,
+            &mut pass,
+            &mut probe,
+        );
         assert!(matches!(r, Err(FallbackErr::Failed(ref e)) if e == "boom"));
-        let mut pending = llama_items();
-        let r = download_with_fallback(&auto_plan(), &mut pending, &log, |_batch| {
+        let mut pass = |_batch: &[Value]| -> Result<DownloadResult, FallbackErr> {
             Ok(DownloadResult {
                 ok: false,
                 downloaded: 0,
@@ -3384,7 +3876,17 @@ mod tests {
                 dir: None,
                 error: None,
             })
-        });
+        };
+        let r = run_sources(
+            "",
+            &mut pending,
+            &mut ranked,
+            &mut last,
+            &dl_state,
+            None,
+            &mut pass,
+            &mut probe,
+        );
         assert!(matches!(r, Err(FallbackErr::Cancelled)));
     }
 }

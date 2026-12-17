@@ -21,7 +21,7 @@ use hammy_engine::subprocess::{register_subprocess, unregister_subprocess, RealS
 use hammy_engine::utils::{force_rmtree, safe_float, safe_int, to_long_path};
 use hammy_engine::video::{probe_and_extract_point_keyframes, VideoCtx};
 use hammy_infra::downloader::{DownloadError, DownloadManager, Downloader, LogFn};
-use hammy_infra::gpu::{self, detect_gpu, gpu_has_tensor_core, GpuInfo};
+use hammy_infra::gpu::{self, detect_gpu_cached, gpu_has_tensor_core, GpuInfo};
 use hammy_infra::uv_env::{run_subprocess_streaming, venv_python_path, UvEnv};
 
 use crate::services::config_store::{load_tagger_config, update_tagger_config};
@@ -191,7 +191,7 @@ pub fn trt_gpu_issue(gpu: &GpuInfo) -> Option<String> {
 
 /// Python 对位 `get_mirrors_info`：tagger 安装弹窗数据（键序 gpu → gpu_issue → recommended_backend）。
 pub fn get_mirrors_info() -> Value {
-    let gpu = detect_gpu();
+    let gpu = detect_gpu_cached();
     let issue = trt_gpu_issue(&gpu);
     let recommended = if issue.is_none() { "trt" } else { "webgpu" };
     json!({
@@ -495,7 +495,7 @@ pub fn install_dependencies(
         precision = ONNX_PRECISION.to_string();
     } else {
         log(&format!("━━ 步骤 {step}/{total_steps}：检测显卡与驱动 ━━"));
-        let gpu = detect_gpu();
+        let gpu = detect_gpu_cached();
         if let Some(issue) = trt_gpu_issue(&gpu) {
             return json!({"ok": false, "error": issue});
         }
