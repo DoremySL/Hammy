@@ -1583,7 +1583,7 @@ pub fn install(
             let base = Arc::clone(&log);
             let dbg_dl = dbg.clone();
             Arc::new(move |m: &str| {
-                if m.contains("速度过低") {
+                if m.contains("失败") || m.contains("重试") {
                     if let Some(d) = &dbg_dl {
                         d(m);
                     }

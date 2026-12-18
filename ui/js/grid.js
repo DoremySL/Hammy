@@ -72,7 +72,10 @@ function currentList() {
       const mode = state.searchMode || 'all';
       list = list.filter(v => {
         if (mode === 'tags') {
-          const tags = (v.tags || []).map(t => t.toLowerCase());
+          const tags = [
+            ...(v.tags || []),
+            ...((state.taggerTagNames && state.taggerTagNames[v.id]) || []),
+          ].map(t => String(t).toLowerCase());
           return kws.every(k => tags.includes(k));
         }
         if (mode === 'tagger') {

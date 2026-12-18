@@ -3,27 +3,69 @@
    ════════════════════════════════════════════════════════════ */
 let _detailSeq = 0;
 
-function showDetail(v, quiet) {
-  if (v.status === 'pending' && (state.transcribeEnabled || state.taggerEnabled)) {
-    showPendingDetail(v, quiet);
-    return;
+const PROCESSED_TAGGER_GROUPS = ['ip_tags', 'character_tags']; // Hammy-tagger 分组
+
+function _normTagKey(s) {
+  return String(s || '').trim().toLowerCase();
+}
+
+function _taggerChip(t, group, extraClass, zhOnly) {
+  // data-tagger-tag=英文映射键；data-group=所属段；data-zh=库中文名；data-tip=词条描述
+  const label = zhOnly ? (t.zh || t.name) : (t.zh ? `${t.zh} / ${t.name}` : t.name);
+  const score = zhOnly ? '' :
+    ` <small>${t.score != null ? (t.score * 100).toFixed(0) : '—'}%</small>`;
+  return `<button class="chip${extraClass ? ' ' + extraClass : ''}" data-tagger-tag="${esc(t.name)}" data-group="${group}"${t.zh ? ` data-zh="${esc(t.zh)}"` : ''}${t.desc ? ` data-tip="${esc(t.desc)}"` : ''}>${esc(label)}${score}</button>`;
+}
+
+function _mergeProcessedTags(v, tagger) {
+  const seen = new Set();
+  const out = [];
+  for (const raw of v.tags || []) {
+    const label = String(raw || '').trim();
+    const key = _normTagKey(label);
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    out.push({ llm: label });
   }
-  ++_detailSeq;
-  if (!quiet) switchTab('detail');
+  if (tagger && tagger.ok) {
+    for (const group of PROCESSED_TAGGER_GROUPS) {
+      for (const t of tagger[group] || []) {
+        const name = String(t.name || '').trim();
+        const zh = String(t.zh || '').trim();
+        const keys = [_normTagKey(name), _normTagKey(zh)].filter(Boolean);
+        if (!keys.length || keys.some(k => seen.has(k))) continue;
+        keys.forEach(k => seen.add(k));
+        out.push({ tag: t, group });
+      }
+    }
+  }
+  return out;
+}
+
+function _renderProcessedDetail(v, tagger) {
   const d = $('#detail');
-  const tags = (v.tags || []).map(t =>
-    `<button class="chip" data-tag="${esc(t)}">${esc(t)}</button>`).join('')
-    || '<span class="filemeta">无标签</span>';
+  const chips = _mergeProcessedTags(v, tagger).map(it => it.llm != null
+    ? `<button class="chip" data-tag="${esc(it.llm)}">${esc(it.llm)}</button>`
+    : _taggerChip(it.tag, it.group, 'tagger', true)).join('');
   d.innerHTML = `
     <div class="row">
-      <div class="chips">${tags}</div>
+      <div class="chips">${chips || '<span class="filemeta">无标签</span>'}</div>
     </div>
     <div class="row">
       <div class="plot">${esc(v.plot || '—')}</div>
     </div>`;
-  d.querySelectorAll('.chip').forEach(ch => {
+  d.querySelectorAll('.chip[data-tag]').forEach(ch => {
     ch.addEventListener('click', () => onTagClick(ch.dataset.tag));
     ch.addEventListener('contextmenu', e => showChipMenu(e, ch.dataset.tag));
+  });
+  d.querySelectorAll('.chip[data-tagger-tag]').forEach(ch => {
+    ch.addEventListener('click', () => onTagClick(ch.dataset.zh || ch.dataset.taggerTag));
+    // 右键：映射态=编辑词条；降级态=加入词条检索（related 预填英文名）
+    const mapped = !!ch.dataset.zh;
+    ch.addEventListener('contextmenu', e => showChipMenu(e, ch.dataset.taggerTag,
+      { webSearch: true, edit: mapped, asRelated: !mapped,
+        group: mapped ? '' : 'Hammy-tagger-G',
+        taggerDel: { vid: v.id, group: ch.dataset.group } }));
   });
   if (state.primaryId === v.id && state.selected.size === 1) {
     const si = $('#selectedInfo');
@@ -33,6 +75,22 @@ function showDetail(v, quiet) {
       si.textContent = txt;
       si.dataset.tip = txt;
     }
+  }
+}
+
+function showDetail(v, quiet) {
+  if (v.status === 'pending' && (state.transcribeEnabled || state.taggerEnabled)) {
+    showPendingDetail(v, quiet);
+    return;
+  }
+  const seq = ++_detailSeq;
+  if (!quiet) switchTab('detail');
+  _renderProcessedDetail(v, null);
+  if (state.taggerEnabled) {
+    apiCall('get_tagger_tags', v.id).then(r => {
+      if (seq !== _detailSeq || state.primaryId !== v.id || state.selected.size !== 1) return;
+      if (r && r.ok) _renderProcessedDetail(v, r);
+    }).catch(() => {});
   }
 }
 
@@ -69,19 +127,16 @@ async function showPendingDetail(v, quiet) {
 
   let html = '';
   if (showTagger) {
-    // data-tagger-tag=英文映射键；data-group=所属段；data-zh=库中文名；data-tip=词条描述
-    const tagChip = (t, group) =>
-      `<button class="chip" data-tagger-tag="${esc(t.name)}" data-group="${group}"${t.zh ? ` data-zh="${esc(t.zh)}"` : ''}${t.desc ? ` data-tip="${esc(t.desc)}"` : ''}>${esc(t.zh ? `${t.zh} / ${t.name}` : t.name)} <small>${t.score != null ? (t.score * 100).toFixed(0) : '—'}%</small></button>`;
     const merged = [
-      ...(tagger.ip_tags || []).map(t => tagChip(t, 'ip_tags')),
-      ...(tagger.character_tags || []).map(t => tagChip(t, 'character_tags')),
+      ...(tagger.ip_tags || []).map(t => _taggerChip(t, 'ip_tags')),
+      ...(tagger.character_tags || []).map(t => _taggerChip(t, 'character_tags')),
     ].join('') || '<span class="filemeta">未识别到角色 / IP</span>';
     html += `
     <div class="row">
       <h4>角色 / IP 标签</h4>
       <div class="chips">${merged}</div>
     </div>`;
-    const genTags = (tagger.general_tags || []).map(t => tagChip(t, 'general_tags')).join('');
+    const genTags = (tagger.general_tags || []).map(t => _taggerChip(t, 'general_tags')).join('');
     if (genTags) {
       html += `
     <div class="row">

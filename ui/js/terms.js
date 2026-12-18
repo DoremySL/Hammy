@@ -695,7 +695,10 @@ async function refreshTaggerSearchCache() {
   if (typeof refreshGridData === 'function') refreshGridData();
   if (typeof renderDetailForSelection === 'function' && typeof findVideoById === 'function') {
     const v = state.primaryId ? findVideoById(state.primaryId) : null;
-    if (v && v.status === 'pending' && state.selected.size === 1 &&
-        (state.taggerEnabled || state.transcribeEnabled)) renderDetailForSelection(v);
+    if (v && state.selected.size === 1 &&
+        ((v.status === 'pending' && (state.taggerEnabled || state.transcribeEnabled))
+         || (v.status === 'processed' && state.taggerEnabled))) {
+      renderDetailForSelection(v);
+    }
   }
 }

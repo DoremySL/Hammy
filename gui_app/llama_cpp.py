@@ -1086,7 +1086,7 @@ def install(build_sel: str, log_fn=None, proxy: str = "",
         dbg = debug_log()
 
         def _download_log(msg: str) -> None:
-            (dbg if "速度过低" in msg else log_fn)(msg)
+            (dbg if ("失败" in msg or "重试" in msg) else log_fn)(msg)
 
         r: Dict[str, Any] = {}
         pending = items
