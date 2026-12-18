@@ -89,6 +89,9 @@ pub const SHARED_FILES: &[&str] = &[
 /// Python 对位 `TRT_FILES`（仅 TRT 安装需要）。
 pub const TRT_FILES: &[&str] = &["build_trt.py"];
 
+/// Python 对位 `PROBE_FILE`（WebGPU fp16 支持探针脚本）。
+pub const PROBE_FILE: &str = "webgpu_probe.py";
+
 /// Python 对位 `_CRITICAL_SHARED`（就绪判定的必需共享文件）。
 pub const CRITICAL_SHARED: &[&str] = &[
     "config.json",
@@ -96,9 +99,6 @@ pub const CRITICAL_SHARED: &[&str] = &[
     "hammy_tagger.py",
     "hammy_server.py",
 ];
-
-/// Python 对位 `_ONNX_PRECISION`（ONNX 后端固定 fp32，依赖锁定测试版本）。
-pub const ONNX_PRECISION: &str = "fp32";
 
 /// Python 对位 `_WEBGPU_PACKAGES`（锁定测试版本）。
 pub const WEBGPU_PACKAGES: &[&str] = &[
@@ -116,6 +116,9 @@ pub const INSTALL_TIMEOUT_SEC: f64 = 2400.0;
 
 /// Python 对位 `_BUILD_TIMEOUT_SEC`（TRT 引擎构建超时）。
 pub const BUILD_TIMEOUT_SEC: f64 = 1800.0;
+
+/// Python 对位 `_PROBE_TIMEOUT_SEC`（WebGPU 探针超时）。
+pub const PROBE_TIMEOUT_SEC: f64 = 60.0;
 
 /// Python 对位 `_INFERENCE_BASE_SEC`。
 pub const INFERENCE_BASE_SEC: f64 = 240.0;
@@ -207,6 +210,14 @@ pub fn resolve_precision(gpu: &GpuInfo) -> String {
         "fp16".to_string()
     } else {
         "fp32".to_string()
+    }
+}
+
+/// Python 对位 `_onnx_precision`：读取配置中记录的 ONNX 精度（默认 fp32）。
+pub fn onnx_precision(cfg: &Value) -> String {
+    match cfg.get("precision").and_then(Value::as_str) {
+        Some(p @ ("fp16" | "fp32")) => p.to_string(),
+        _ => "fp32".to_string(),
     }
 }
 
@@ -437,11 +448,11 @@ pub fn get_status() -> Value {
         .unwrap_or("")
         .to_string();
     if backend != "trt" {
-        precision = ONNX_PRECISION.to_string();
+        precision = onnx_precision(&cfg);
     }
     let repo = repo_dir();
     let model_ok = if backend == "webgpu" || backend == "ort" {
-        onnx_path(ONNX_PRECISION).is_file()
+        onnx_path(&precision).is_file()
     } else {
         engine_path().is_file()
     };
@@ -455,6 +466,74 @@ pub fn get_status() -> Value {
 }
 
 // ═══ 依赖安装（Python install_dependencies :152 对位） ══════════
+
+/// Python 对位 `_probe_webgpu`：下载并运行 WebGPU fp16 探针；返回 fp16/fp32，None = 下载失败或已取消。
+fn probe_webgpu(
+    venv_py: &str,
+    downloader: &Downloader,
+    log_fn: Option<&LogFn>,
+    stop: Option<&dyn CancelFlag>,
+    cache_dir: &Path,
+) -> Option<String> {
+    let log = |msg: &str| {
+        if let Some(f) = log_fn {
+            f(msg);
+        }
+    };
+    log("探测 WebGPU fp16 支持…");
+    let files = vec![PROBE_FILE.to_string()];
+    let dl = match downloader.download_files(
+        "ms",
+        REPO_ID,
+        &files,
+        &model_dir(),
+        log_fn.cloned(),
+        None,
+        stop,
+        "",
+        false,
+    ) {
+        Ok(r) => r,
+        Err(DownloadError::Cancelled) => return None,
+        Err(e) => {
+            log(&format!("WebGPU 探针下载失败: {e}"));
+            return None;
+        }
+    };
+    if dl.cancelled {
+        return None;
+    }
+    if !dl.ok {
+        let err = dl.error.clone().unwrap_or_else(|| {
+            dl.failed
+                .first()
+                .map(|f| trunc200(&f.error))
+                .unwrap_or_default()
+        });
+        log(&format!("WebGPU 探针下载失败: {err}"));
+        return None;
+    }
+    let cmd = vec![
+        venv_py.to_string(),
+        repo_dir().join(PROBE_FILE).to_string_lossy().to_string(),
+    ];
+    let dyn_log = log_fn.map(|a| a.as_ref() as &dyn Fn(&str));
+    let (rc, _) = run_subprocess_streaming(&cmd, PROBE_TIMEOUT_SEC, dyn_log, stop, cache_dir, None);
+    if install_cancelled(stop) {
+        return None;
+    }
+    let precision = if rc == 0 { "fp16" } else { "fp32" };
+    log(&format!(
+        "检测结果：{}，使用 {} 模型",
+        if rc == 0 {
+            "fp16 可用"
+        } else {
+            "fp16 不可用"
+        },
+        precision.to_uppercase()
+    ));
+    Some(precision.to_string())
+}
 
 /// Python 对位 `install_dependencies`：按后端安装（TRT 五步；WebGPU/CPU 三步）。
 #[allow(clippy::too_many_arguments)]
@@ -487,12 +566,12 @@ pub fn install_dependencies(
     // ── 步骤 1：显卡预检（TRT）或直接准备环境（WebGPU/CPU）──
     let mut step = 1usize;
     steps.push(step, 0.0);
-    let precision: String;
+    let mut precision: String;
     if !is_trt {
         log(&format!(
             "━━ 步骤 {step}/{total_steps}：检测 UV 并创建虚拟环境 ━━"
         ));
-        precision = ONNX_PRECISION.to_string();
+        precision = "fp32".to_string();
     } else {
         log(&format!("━━ 步骤 {step}/{total_steps}：检测显卡与驱动 ━━"));
         let gpu = detect_gpu_cached();
@@ -674,6 +753,21 @@ pub fn install_dependencies(
     if !dl_mgr.begin_download() {
         return json!({"ok": false, "busy": true, "error": "已有下载任务进行中，请稍后再试"});
     }
+    if is_webgpu {
+        let probed = probe_webgpu(&venv_py, downloader, log_fn.as_ref(), stop, &uv.cache_dir);
+        if install_cancelled(stop) {
+            log("安装已取消");
+            dl_mgr.end_download();
+            return json!({"ok": false, "cancelled": true, "error": "安装已取消"});
+        }
+        match probed {
+            Some(p) => precision = p,
+            None => {
+                dl_mgr.end_download();
+                return json!({"ok": false, "error": "WebGPU 探针失败，请尝试重新安装"});
+            }
+        }
+    }
     steps.push(model_step, 0.0);
     let dl_result = {
         let mut files: Vec<String> = vec![format!("{precision}-onnx/tagger.onnx")];
@@ -781,16 +875,17 @@ pub fn install_dependencies(
 
 /// Python 对位 `ensure_model_files`：后端模型/仓库文件缺失一律报重装；返回错误信息或 None。
 pub fn ensure_model_files() -> Option<String> {
-    let backend = load_tagger_config()
+    let cfg = load_tagger_config();
+    let backend = cfg
         .get("backend")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .unwrap_or("trt")
         .to_string();
     let (model, label): (PathBuf, String) = if backend == "webgpu" || backend == "ort" {
-        let precision = ONNX_PRECISION;
+        let precision = onnx_precision(&cfg);
         (
-            onnx_path(precision),
+            onnx_path(&precision),
             format!("{precision}-onnx/tagger.onnx"),
         )
     } else {
@@ -1370,7 +1465,7 @@ pub fn start_analyze_stream<'a>(
             .unwrap_or("fp16")
             .to_string()
     } else {
-        ONNX_PRECISION.to_string()
+        onnx_precision(&cfg)
     };
     let params = json!({
         "backend": backend,
@@ -2340,7 +2435,7 @@ mod tests {
             ]
         );
         assert_eq!(TRT_FILES, &["build_trt.py"]);
-        assert_eq!(ONNX_PRECISION, "fp32");
+        assert_eq!(PROBE_FILE, "webgpu_probe.py");
         assert_eq!(
             WEBGPU_PACKAGES,
             &[
@@ -2362,6 +2457,7 @@ mod tests {
         );
         assert_eq!(INSTALL_TIMEOUT_SEC, 2400.0);
         assert_eq!(BUILD_TIMEOUT_SEC, 1800.0);
+        assert_eq!(PROBE_TIMEOUT_SEC, 60.0);
         assert_eq!(INFERENCE_BASE_SEC, 240.0);
         assert_eq!(INFERENCE_PER_VIDEO_SEC, 120.0);
     }
@@ -2461,6 +2557,17 @@ mod tests {
             resolve_precision(&gpu(true, "NVIDIA GeForce GTX 1080", "")),
             "fp32"
         );
+    }
+
+    /// onnx_precision：只接受 fp16/fp32，其余/缺失回退 fp32。
+    #[test]
+    fn onnx_precision_branches() {
+        assert_eq!(onnx_precision(&json!({"precision": "fp16"})), "fp16");
+        assert_eq!(onnx_precision(&json!({"precision": "fp32"})), "fp32");
+        assert_eq!(onnx_precision(&json!({"precision": ""})), "fp32");
+        assert_eq!(onnx_precision(&json!({"precision": "int8"})), "fp32");
+        assert_eq!(onnx_precision(&json!({})), "fp32");
+        assert_eq!(onnx_precision(&json!({"precision": 16})), "fp32");
     }
 
     // ── 超时公式 ──
@@ -2648,10 +2755,10 @@ mod tests {
         std::fs::write(engines_dir().join("tagger.trt"), b"x").unwrap();
         std::fs::remove_file(repo_dir().join("config.json")).unwrap();
         assert_eq!(get_status()["ready"], false);
-        // WebGPU / CPU：fp32 ONNX 就绪
+        // WebGPU / CPU：按配置精度检查 ONNX 就绪
         std::fs::write(repo_dir().join("config.json"), b"x").unwrap();
         std::fs::create_dir_all(repo_dir().join("fp32-onnx")).unwrap();
-        std::fs::write(onnx_path(ONNX_PRECISION), b"x").unwrap();
+        std::fs::write(onnx_path("fp32"), b"x").unwrap();
         std::fs::remove_file(engine_path()).unwrap();
         for backend in ["webgpu", "ort"] {
             update_tagger_config(|c| {
@@ -2662,10 +2769,71 @@ mod tests {
             reset_for_tests();
             let st = get_status();
             assert_eq!(st["backend"], backend);
+            assert_eq!(st["precision"], "fp32");
             assert_eq!(st["ready"], true, "backend={backend}");
         }
-        std::fs::remove_file(onnx_path(ONNX_PRECISION)).unwrap();
+        // WebGPU fp16：改用配置里的 fp16-onnx
+        std::fs::create_dir_all(repo_dir().join("fp16-onnx")).unwrap();
+        std::fs::write(onnx_path("fp16"), b"x").unwrap();
+        update_tagger_config(|c| {
+            c.insert("backend".to_string(), json!("webgpu"));
+            c.insert("precision".to_string(), json!("fp16"));
+            Mutate::Modified
+        })
+        .unwrap();
+        reset_for_tests();
+        let st = get_status();
+        assert_eq!(st["precision"], "fp16");
+        assert_eq!(st["ready"], true);
+        std::fs::remove_file(onnx_path("fp16")).unwrap();
         assert_eq!(get_status()["ready"], false);
+        // 非法/缺失精度回退 fp32
+        update_tagger_config(|c| {
+            c.insert("precision".to_string(), json!("bad"));
+            Mutate::Modified
+        })
+        .unwrap();
+        reset_for_tests();
+        let st = get_status();
+        assert_eq!(st["precision"], "fp32");
+        assert_eq!(st["ready"], true);
+        std::fs::remove_file(onnx_path("fp32")).unwrap();
+        assert_eq!(get_status()["ready"], false);
+    }
+
+    /// ensure_model_files：按配置精度检查 ONNX 文件，缺失/非法精度回退 fp32。
+    #[test]
+    fn ensure_model_files_uses_configured_onnx_precision() {
+        let _g = test_lock();
+        let app = temp("emf_app");
+        set_roots(temp("emf_ws"), app.clone());
+        std::fs::create_dir_all(repo_dir()).unwrap();
+        for n in CRITICAL_SHARED {
+            std::fs::write(repo_dir().join(n), b"x").unwrap();
+        }
+        std::fs::create_dir_all(repo_dir().join("fp16-onnx")).unwrap();
+        std::fs::write(onnx_path("fp16"), b"x").unwrap();
+        update_tagger_config(|c| {
+            c.insert("backend".to_string(), json!("webgpu"));
+            c.insert("precision".to_string(), json!("fp16"));
+            Mutate::Modified
+        })
+        .unwrap();
+        reset_for_tests();
+        assert_eq!(ensure_model_files(), None);
+        // 缺精度回退 fp32
+        update_tagger_config(|c| {
+            c.insert("precision".to_string(), json!(""));
+            Mutate::Modified
+        })
+        .unwrap();
+        reset_for_tests();
+        let err = ensure_model_files().unwrap();
+        assert!(err.contains("fp32-onnx/tagger.onnx"), "{err}");
+        // 补齐 fp32-onnx 后就绪
+        std::fs::create_dir_all(repo_dir().join("fp32-onnx")).unwrap();
+        std::fs::write(onnx_path("fp32"), b"x").unwrap();
+        assert_eq!(ensure_model_files(), None);
     }
 
     // ── 抽帧参数构造 ──

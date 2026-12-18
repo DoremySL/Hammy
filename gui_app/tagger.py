@@ -50,10 +50,10 @@ _SEC_KEYS = (("char", "character_tags"), ("ip", "ip_tags"), ("general", "general
 SHARED_FILES = ("config.json", "char_ip_map.json", PRESET_TERMS_FILE,
                 "hammy_tagger.py", "hammy_server.py")
 TRT_FILES = ("build_trt.py",)
+PROBE_FILE = "webgpu_probe.py"
 _CRITICAL_SHARED = ("config.json", "char_ip_map.json", "hammy_tagger.py", "hammy_server.py")
 
-# ONNX 后端固定 fp32，依赖锁定测试版本
-_ONNX_PRECISION = "fp32"
+# 依赖锁定测试版本
 _WEBGPU_PACKAGES = ("numpy", "pillow", "onnxruntime==1.32.0",
                     "onnxruntime-ep-webgpu==0.6.0")
 _CPU_PACKAGES = ("numpy", "pillow", "onnxruntime==1.32.0")
@@ -62,6 +62,7 @@ _CPU_PACKAGES = ("numpy", "pillow", "onnxruntime==1.32.0")
 # 子进程超时
 _INSTALL_TIMEOUT_SEC = 2400.0
 _BUILD_TIMEOUT_SEC = 1800.0
+_PROBE_TIMEOUT_SEC = 60.0
 _INFERENCE_BASE_SEC = 240.0
 _INFERENCE_PER_VIDEO_SEC = 120.0
 _CLOSE_GRACE_SEC = 30.0   # close() 优雅等待上限
@@ -107,6 +108,12 @@ def _resolve_precision(gpu: Dict[str, Any]) -> str:
     if installer.gpu_has_tensor_core(gpu.get("gpu_name") or ""):
         return "fp16"
     return "fp32"
+
+
+def _onnx_precision(cfg: Dict[str, Any]) -> str:
+    """读取配置中记录的 ONNX 精度（默认 fp32）。"""
+    precision = str(cfg.get("precision") or "")
+    return precision if precision in ("fp16", "fp32") else "fp32"
 
 
 _lib_cache: Dict[str, Any] = {"mtime": None, "map": None}
@@ -260,11 +267,11 @@ def get_status() -> Dict[str, Any]:
     backend = str(cfg.get("backend") or "trt")
     precision = str(cfg.get("precision") or "")
     if backend != "trt":
-        precision = _ONNX_PRECISION
+        precision = _onnx_precision(cfg)
     venv_python = venv_python_path(VENV_DIR)
     venv_ok = VENV_DIR.is_dir() and venv_python.exists()
     shared_ok = all((_repo_dir() / n).is_file() for n in _CRITICAL_SHARED)
-    model_ok = (_onnx_path(_ONNX_PRECISION).is_file()
+    model_ok = (_onnx_path(precision).is_file()
                 if backend in ("webgpu", "ort") else _engine_path().is_file())
     return {
         "dir_exists": TAGGER_DIR.is_dir(),
@@ -272,6 +279,30 @@ def get_status() -> Dict[str, Any]:
         "precision": precision,
         "ready": venv_ok and shared_ok and model_ok,
     }
+
+
+def _probe_webgpu(venv_py: str, log_fn: Optional[Callable[[str], None]],
+                  stop_event: Optional[threading.Event]) -> Optional[str]:
+    """下载并运行 WebGPU fp16 探针；返回 fp16/fp32，None = 下载失败或已取消。"""
+    from . import models_downloader
+    _log("探测 WebGPU fp16 支持…", log_fn)
+    dl = models_downloader.download_files(
+        "ms", REPO_ID, [PROBE_FILE], str(MODEL_DIR),
+        log_fn=lambda m: _log(m, log_fn), cancel_event=stop_event)
+    if dl.get("cancelled"):
+        return None
+    if not dl.get("ok"):
+        err = dl.get("error") or str((dl.get("failed") or [{}])[0].get("error", ""))[:200]
+        _log(f"WebGPU 探针下载失败: {err}", log_fn)
+        return None
+    rc, _ = _run_subprocess_streaming(
+        [venv_py, str(_repo_dir() / PROBE_FILE)],
+        _PROBE_TIMEOUT_SEC, log_fn, stop_event)
+    if stop_event is not None and stop_event.is_set():
+        return None
+    precision = "fp16" if rc == 0 else "fp32"
+    _log(f"检测结果：{'fp16 可用' if rc == 0 else 'fp16 不可用'}，使用 {precision.upper()} 模型", log_fn)
+    return precision
 
 
 def install_dependencies(
@@ -282,7 +313,7 @@ def install_dependencies(
     """按后端安装依赖（uv + venv + 推理依赖 + 模型下载；TRT 额外构建引擎）。"""
     is_trt = backend == "trt"
     is_webgpu = backend == "webgpu"
-    precision = _ONNX_PRECISION
+    precision = "fp32"
     steps = InstallSteps(5 if is_trt else 3)
 
     TAGGER_DIR.mkdir(parents=True, exist_ok=True)
@@ -389,6 +420,13 @@ def install_dependencies(
     if not models_downloader.begin_download():
         return {"ok": False, "busy": True, "error": "已有下载任务进行中，请稍后再试"}
     try:
+        if is_webgpu:
+            precision = _probe_webgpu(venv_py, log_fn, stop_event)
+            r = _cancelled()
+            if r:
+                return r
+            if precision is None:
+                return {"ok": False, "error": "WebGPU 探针失败，请尝试重新安装"}
         last_pct = {"v": -1}
         model_step = step
 
@@ -449,9 +487,10 @@ def install_dependencies(
 def ensure_model_files() -> Optional[str]:
     """分析前预检：后端模型或关键仓库文件缺失一律报重装。返回错误信息或 None。"""
     from .config_store import load_tagger_config
-    backend = str(load_tagger_config().get("backend") or "trt")
+    cfg = load_tagger_config()
+    backend = str(cfg.get("backend") or "trt")
     if backend in ("webgpu", "ort"):
-        model = _onnx_path(_ONNX_PRECISION)
+        model = _onnx_path(_onnx_precision(cfg))
         missing = [] if model.is_file() else [model.relative_to(_repo_dir()).as_posix()]
     else:
         model = _engine_path()
@@ -721,7 +760,7 @@ def start_analyze_stream(
     cfg = load_tagger_config()
     backend = str(cfg.get("backend") or "trt")
     precision = (str(cfg.get("precision") or "fp16") if backend == "trt"
-                 else _ONNX_PRECISION)
+                 else _onnx_precision(cfg))
     params = {
         "backend": backend,
         "precision": precision,
