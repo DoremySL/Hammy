@@ -556,6 +556,8 @@ struct ScanCaches {
 static SCAN_CACHES: LazyLock<Mutex<ScanCaches>> =
     LazyLock::new(|| Mutex::new(ScanCaches::default()));
 
+static SCAN_RUN_LOCK: Mutex<()> = Mutex::new(());
+
 /// 清空进程内扫描缓存（模拟重启 / 测试隔离用；生产无调用点）。
 #[cfg(test)]
 pub fn clear_scan_memory_caches() {
@@ -581,12 +583,36 @@ pub fn scan_models_impl(
         // 目录不存在：直接返回 []，不读写缓存
         return Vec::new();
     }
-    let mut caches = SCAN_CACHES.lock().unwrap_or_else(|e| e.into_inner());
-    let fp = dir_fingerprint(&mut caches, &base, &base_key, force, fp_ttl_sec);
-    if let Some((last_fp, models)) = caches.last_scan.get(&base_key)
-        && *last_fp == fp
+    let _scan_guard = SCAN_RUN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let cached_fp = {
+        let caches = SCAN_CACHES.lock().unwrap_or_else(|e| e.into_inner());
+        if force {
+            None
+        } else {
+            caches
+                .fp
+                .get(&base_key)
+                .and_then(|(fp, at)| (at.elapsed().as_secs_f64() < fp_ttl_sec).then(|| fp.clone()))
+        }
+    };
+    let fp = match cached_fp {
+        Some(fp) => fp,
+        None => {
+            let fp = dir_fingerprint(&base);
+            let mut caches = SCAN_CACHES.lock().unwrap_or_else(|e| e.into_inner());
+            caches
+                .fp
+                .insert(base_key.clone(), (fp.clone(), Instant::now()));
+            fp
+        }
+    };
     {
-        return models.clone();
+        let caches = SCAN_CACHES.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((last_fp, models)) = caches.last_scan.get(&base_key)
+            && *last_fp == fp
+        {
+            return models.clone();
+        }
     }
     // 磁盘层：缺失/损坏/指纹不符一律全量重扫
     let disk = load_scan_cache(cache_file);
@@ -594,30 +620,25 @@ pub fn scan_models_impl(
         && cached.fingerprint == fp
     {
         let models = cached.models.clone();
-        caches.last_scan.insert(base_key, (fp, models.clone()));
+        SCAN_CACHES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .last_scan
+            .insert(base_key, (fp, models.clone()));
         return models;
     }
     let out = scan_full_fn(&base);
     save_scan_cache(cache_file, &base_key, &fp, &out);
-    caches.last_scan.insert(base_key, (fp, out.clone()));
+    SCAN_CACHES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .last_scan
+        .insert(base_key, (fp, out.clone()));
     out
 }
 
 /// Python 对位 `_dir_fingerprint`（gguf (relpath, size, mtime_ns) 排序 repr 串的 SHA-1）。
-fn dir_fingerprint(
-    caches: &mut ScanCaches,
-    base: &Path,
-    base_key: &str,
-    force: bool,
-    fp_ttl_sec: f64,
-) -> String {
-    let now = Instant::now();
-    if !force
-        && let Some((fp, at)) = caches.fp.get(base_key)
-        && now.duration_since(*at).as_secs_f64() < fp_ttl_sec
-    {
-        return fp.clone();
-    }
+fn dir_fingerprint(base: &Path) -> String {
     let mut entries: Vec<(String, i64, i64)> = Vec::new();
     for entry in WalkDir::new(base).min_depth(1) {
         let Ok(e) = entry else { continue }; // 不可读目录：跳过（rglob 同）
@@ -637,9 +658,7 @@ fn dir_fingerprint(
         // Python: digest.update(repr(e).encode("utf-8", "surrogatepass"))
         h.update(py_repr_entry(e).as_bytes());
     }
-    let fp = h.hexdigest();
-    caches.fp.insert(base_key.to_string(), (fp.clone(), now));
-    fp
+    h.hexdigest()
 }
 
 /// Python 对位 `_scan_full`（排除 mmproj/mtp/非首分片，合片统计大小，聚合 mmproj）。

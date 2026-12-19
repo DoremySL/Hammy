@@ -333,6 +333,8 @@ static PROBE_CACHE: Mutex<ProbeCacheState> = Mutex::new(ProbeCacheState {
     entries: BTreeMap::new(),
 });
 
+static PROBE_CACHE_WRITE_LOCK: Mutex<()> = Mutex::new(());
+
 fn _cache_lock() -> std::sync::MutexGuard<'static, ProbeCacheState> {
     PROBE_CACHE.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -361,15 +363,43 @@ pub fn init_probe_cache(path: &str) {
 
 /// 清空探针缓存（内存 + 磁盘）。
 pub fn clear_probe_cache() {
-    let mut st = _cache_lock();
-    st.entries.clear();
-    if let Some(path) = st.path.clone() {
+    let _write_guard = PROBE_CACHE_WRITE_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let path = {
+        let mut st = _cache_lock();
+        st.entries.clear();
+        st.path.clone()
+    };
+    if let Some(path) = path {
         let _ = std::fs::remove_file(to_long_path(&path));
     }
 }
 
-fn _save_probe_cache(st: &ProbeCacheState) {
-    let Some(path) = st.path.as_ref() else {
+/// 成功探针结果写入缓存；meta 存副本，避免调用方后续修改污染条目。
+fn _cache_store(video_path: &str, config: &Config, kind: &str, meta: &VideoMeta, key_ts: &[f64]) {
+    let Some((key, size)) = _cache_key(video_path, config, kind) else {
+        return;
+    };
+    let Some(fp) = _file_fingerprint(video_path, size) else {
+        return;
+    };
+    let _write_guard = PROBE_CACHE_WRITE_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let (path, entries) = {
+        let mut st = _cache_lock();
+        st.entries.insert(
+            key,
+            ProbeCacheEntry {
+                fp,
+                meta: meta.clone(),
+                key_ts: key_ts.to_vec(),
+            },
+        );
+        (st.path.clone(), st.entries.clone())
+    };
+    let Some(path) = path else {
         return;
     };
     let result = (|| -> std::io::Result<()> {
@@ -377,14 +407,14 @@ fn _save_probe_cache(st: &ProbeCacheState) {
             std::fs::create_dir_all(to_long_path(parent))?;
         }
         let text =
-            serde_json::to_string(&st.entries).map_err(|e| std::io::Error::other(e.to_string()))?;
+            serde_json::to_string(&entries).map_err(|e| std::io::Error::other(e.to_string()))?;
         let file_name = path
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_default();
         let tmp = path.with_file_name(format!("{file_name}.tmp"));
         std::fs::write(to_long_path(&tmp), text.as_bytes())?;
-        std::fs::rename(to_long_path(&tmp), to_long_path(path))
+        std::fs::rename(to_long_path(&tmp), to_long_path(&path))
     })();
     if let Err(e) = result {
         debug!("探针缓存写入失败: {e}");
@@ -435,26 +465,6 @@ fn _cache_lookup(video_path: &str, config: &Config, kind: &str) -> Option<(Video
         return None;
     }
     Some((ent.meta, ent.key_ts))
-}
-
-/// 成功探针结果写入缓存；meta 存副本，避免调用方后续修改污染条目。
-fn _cache_store(video_path: &str, config: &Config, kind: &str, meta: &VideoMeta, key_ts: &[f64]) {
-    let Some((key, size)) = _cache_key(video_path, config, kind) else {
-        return;
-    };
-    let Some(fp) = _file_fingerprint(video_path, size) else {
-        return;
-    };
-    let mut st = _cache_lock();
-    st.entries.insert(
-        key,
-        ProbeCacheEntry {
-            fp,
-            meta: meta.clone(),
-            key_ts: key_ts.to_vec(),
-        },
-    );
-    _save_probe_cache(&st);
 }
 
 /// 一次 ffprobe 读取：`-read_intervals spec` → stdout；失败/取消/非零退出 → None。
@@ -731,8 +741,8 @@ fn _showinfo_pts(stderr: &[u8]) -> Vec<f64> {
         .collect()
 }
 
-/// 按 SOI/EOI 魔数切分 image2pipe 串联输出的 JPEG。
-fn _split_jpegs(data: &[u8]) -> Vec<Vec<u8>> {
+/// 按 SOI/EOI 魔数切分 image2pipe 串联输出的 JPEG（返回字节区间）。
+fn _split_jpegs(data: &[u8]) -> Vec<(usize, usize)> {
     let mut out = Vec::new();
     let mut i = 0usize;
     while let Some(start) = find_sub(data, i, &[0xff, 0xd8]) {
@@ -740,7 +750,7 @@ fn _split_jpegs(data: &[u8]) -> Vec<Vec<u8>> {
             break;
         };
         let end = end + 2;
-        out.push(data[start..end].to_vec());
+        out.push((start, end));
         i = end;
     }
     out
@@ -771,7 +781,7 @@ fn _stderr_tail(stderr: Option<&[u8]>) -> String {
 fn _pair_samples(
     video_path: &str,
     samples: &[(f64, i64)],
-    jpegs: Vec<Vec<u8>>,
+    jpegs: &[&[u8]],
     kind: &str,
     stderr: Option<&[u8]>,
 ) -> Option<Vec<Frame>> {
@@ -794,7 +804,7 @@ fn _pair_samples(
             .zip(jpegs)
             .map(|((t, pi), j)| Frame {
                 ts: *t,
-                b64: base64::engine::general_purpose::STANDARD.encode(j),
+                b64: base64::engine::general_purpose::STANDARD.encode(*j),
                 point_index: *pi,
             })
             .collect(),
@@ -888,33 +898,39 @@ fn _extract_frames_concat(
     let Some(stdout) = stdout.filter(|s| !s.is_empty()) else {
         return Ok(None);
     };
-    let jpegs = _split_jpegs(&stdout);
+    let jpeg_ranges = _split_jpegs(&stdout);
     // 开放 GOP HEVC 段边界可能错序：按重基 pts 升序还原段序；缺失/数量/重复 → None 回退
     let pts = _showinfo_pts(stderr.as_deref().unwrap_or(&[]));
     let mut chk = pts.clone();
     chk.sort_by(|a, b| a.total_cmp(b));
     let dup = chk.windows(2).any(|w| w[0] == w[1]);
-    if jpegs.len() != samples.len() || pts.len() != jpegs.len() || dup {
+    if jpeg_ranges.len() != samples.len() || pts.len() != jpeg_ranges.len() || dup {
         debug!(
             "concat 帧序校验失败 ({}): jpegs={} targets={} pts={} stderr={}",
             Path::new(video_path)
                 .file_name()
                 .map(|n| n.to_string_lossy().to_string())
                 .unwrap_or_default(),
-            jpegs.len(),
+            jpeg_ranges.len(),
             samples.len(),
             pts.len(),
             _stderr_tail(stderr.as_deref())
         );
         return Ok(None);
     }
-    let mut order: Vec<usize> = (0..jpegs.len()).collect();
+    let mut order: Vec<usize> = (0..jpeg_ranges.len()).collect();
     order.sort_by(|a, b| pts[*a].total_cmp(&pts[*b]));
-    let ordered: Vec<Vec<u8>> = order.iter().map(|&i| jpegs[i].clone()).collect();
+    let ordered: Vec<&[u8]> = order
+        .iter()
+        .map(|&i| {
+            let (start, end) = jpeg_ranges[i];
+            &stdout[start..end]
+        })
+        .collect();
     Ok(_pair_samples(
         video_path,
         samples,
-        ordered,
+        &ordered,
         "concat",
         stderr.as_deref(),
     ))
@@ -1238,10 +1254,15 @@ fn _extract_frames_select(
         );
         return Ok(None);
     };
+    let jpeg_ranges = _split_jpegs(&stdout);
+    let jpegs: Vec<&[u8]> = jpeg_ranges
+        .iter()
+        .map(|&(start, end)| &stdout[start..end])
+        .collect();
     Ok(_pair_samples(
         video_path,
         samples,
-        _split_jpegs(&stdout),
+        &jpegs,
         "select",
         stderr.as_deref(),
     ))
@@ -1308,13 +1329,6 @@ fn _probe_and_extract_slow(
         frames = crate::preprocess::preprocess_frames(frames);
     }
     Ok((meta, frames))
-}
-
-fn _is_unsupported_ext(path: &str) -> bool {
-    Path::new(path)
-        .extension()
-        .map(|e| format!(".{}", e.to_string_lossy().to_lowercase()))
-        .is_some_and(|ext| _SLOW_EXTS.contains(&ext.as_str()))
 }
 
 /// 错位短读探针 → 选点 → 分块 concat 抽取。

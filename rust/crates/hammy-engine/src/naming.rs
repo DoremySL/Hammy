@@ -1,8 +1,9 @@
 //! 文件名处理：清洗、日期提取、重命名、stem 构建（Python `batch_rename/naming.py` 对位）。
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use chrono::{DateTime, Datelike, FixedOffset, Local, NaiveDateTime, TimeZone};
 use filetime::FileTime;
@@ -182,10 +183,7 @@ pub fn sanitize_filename(text: &str, max_chars: Option<usize>) -> String {
     };
     let mut text = text.trim_end_matches(is_strip_char).to_string();
     // platform.system() == "Windows" 恒真
-    if _WIN_RESERVED_NAMES
-        .iter()
-        .any(|r| text.to_uppercase() == *r)
-    {
+    if _WIN_RESERVED_NAMES.contains(&text.to_uppercase().as_str()) {
         text.push('_');
     }
     if text.is_empty() {
@@ -644,12 +642,36 @@ pub fn check_python_regex(pattern: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// 自定义正则缓存上限
+const _REGEX_CACHE_MAX: usize = 64;
+
+/// 按 pattern 缓存编译结果（Python re 内部缓存对位）。
+fn compiled_regex(pattern: &str) -> Result<Arc<fancy_regex::Regex>, String> {
+    static CACHE: OnceLock<Mutex<HashMap<String, Arc<fancy_regex::Regex>>>> = OnceLock::new();
+    let cache = || CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(hit) = cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(pattern)
+        .cloned()
+    {
+        return Ok(hit);
+    }
+    check_python_regex(pattern)?;
+    let compiled = Arc::new(fancy_regex::Regex::new(pattern).map_err(|e| e.to_string())?);
+    let mut map = cache().lock().unwrap_or_else(|e| e.into_inner());
+    if map.len() >= _REGEX_CACHE_MAX {
+        map.clear();
+    }
+    map.insert(pattern.to_string(), Arc::clone(&compiled));
+    Ok(compiled)
+}
+
 /// Python `re.sub(pattern, repl, text, count)` 对位：count=0 全部替换。
 /// 空匹配后同位置仍允许非空匹配（Python 3.7+ must_advance 语义）；
 /// fancy_regex 无该开关，用「终点钉扎探测」模拟引擎回溯（见 `find_non_empty_at`）。
 fn regex_sub(pattern: &str, repl: &str, text: &str, count: usize) -> Result<String, String> {
-    check_python_regex(pattern)?;
-    let re = fancy_regex::Regex::new(pattern).map_err(|e| e.to_string())?;
+    let re = compiled_regex(pattern)?;
     let group_count = re.captures_len().saturating_sub(1);
     let named_groups: std::collections::HashSet<String> =
         re.capture_names().flatten().map(str::to_string).collect();
@@ -817,10 +839,7 @@ pub fn apply_manual_transform(
     } else {
         _case_transform(&new_stem, case_mode)
     };
-    if _WIN_RESERVED_NAMES
-        .iter()
-        .any(|r| new_stem.to_uppercase() == *r)
-    {
+    if _WIN_RESERVED_NAMES.contains(&new_stem.to_uppercase().as_str()) {
         return Err("结果与系统保留名冲突".to_string());
     }
     Ok(new_stem)

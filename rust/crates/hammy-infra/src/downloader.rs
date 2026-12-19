@@ -115,13 +115,34 @@ pub enum HttpSeamError {
     Net(String),
 }
 
+/// 响应体读取器（支持取消的 Read 对位；测试 mock 用 blanket 实现）。
+pub trait BodyReader: Send {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize>;
+
+    /// Python `start_cancel_watcher` 对位：可取消读取（默认忽略取消）。
+    fn read_cancellable(
+        &mut self,
+        buf: &mut [u8],
+        cancel: Option<&dyn CancelFlag>,
+    ) -> std::io::Result<usize> {
+        let _ = cancel;
+        self.read(buf)
+    }
+}
+
+impl<T: Read + Send> BodyReader for T {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        Read::read(self, buf)
+    }
+}
+
 /// HTTP 响应（Python `urlopen` 响应对象对位）。
 pub struct HttpResponse {
     pub status: u16,
     /// 保留原始大小写与重复头（Link 翻页解析需要）。
     pub headers: Vec<(String, String)>,
     /// 响应体流（测试注入 `Cursor`/分块 reader；生产为 reqwest 响应体）。
-    pub reader: Box<dyn Read + Send>,
+    pub reader: Box<dyn BodyReader>,
 }
 
 impl HttpResponse {
@@ -133,18 +154,27 @@ impl HttpResponse {
             .map(|(_, v)| v.as_str())
     }
 
-    /// Python 对位 `resp.read(n)`：单次底层读（mock 短读语义依赖单次读）。
-    pub fn read_chunk(&mut self, n: usize) -> std::io::Result<Vec<u8>> {
-        let mut buf = vec![0u8; n];
-        let got = self.reader.read(&mut buf)?;
-        buf.truncate(got);
-        Ok(buf)
+    /// 可取消读入（PumpReader 轮询取消并中断）。
+    pub fn read_into_cancellable(
+        &mut self,
+        buf: &mut [u8],
+        cancel: Option<&dyn CancelFlag>,
+    ) -> std::io::Result<usize> {
+        self.reader.read_cancellable(buf, cancel)
     }
 
     /// 读尽响应体（Python 对位 `resp.read()`；gzip 魔数兜底解压，`llama_cpp._fetch_json` 同款）。
     pub fn read_body(&mut self) -> std::io::Result<Vec<u8>> {
         let mut v = Vec::new();
-        self.reader.read_to_end(&mut v)?;
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            match self.reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => v.extend_from_slice(&buf[..n]),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
         Ok(decode_gzip_if_needed(v))
     }
 
@@ -159,7 +189,7 @@ impl HttpResponse {
                     "已取消",
                 ));
             }
-            let n = self.reader.read(&mut buf)?;
+            let n = self.reader.read_cancellable(&mut buf, Some(cancel))?;
             if n == 0 {
                 break;
             }
@@ -228,10 +258,20 @@ struct PumpReader {
     failed: Option<std::io::Error>,
 }
 
-impl Read for PumpReader {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+impl PumpReader {
+    fn read_inner(
+        &mut self,
+        buf: &mut [u8],
+        cancel: Option<&dyn CancelFlag>,
+    ) -> std::io::Result<usize> {
         if let Some(e) = &self.failed {
             return Err(std::io::Error::new(e.kind(), e.to_string()));
+        }
+        if cancel.is_some_and(|c| c.is_cancelled()) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "已取消",
+            ));
         }
         if self.off < self.leftover.len() {
             let n = (self.leftover.len() - self.off).min(buf.len());
@@ -246,6 +286,12 @@ impl Read for PumpReader {
         // 短轮询等待：取消检查最迟在下一个 read 生效，不活动超时口径不变
         let deadline = std::time::Instant::now() + self.timeout;
         loop {
+            if cancel.is_some_and(|c| c.is_cancelled()) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Interrupted,
+                    "已取消",
+                ));
+            }
             let wait = deadline.saturating_duration_since(std::time::Instant::now());
             if wait.is_zero() {
                 return Err(std::io::Error::new(
@@ -271,6 +317,20 @@ impl Read for PumpReader {
                 Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(0), // EOF
             }
         }
+    }
+}
+
+impl BodyReader for PumpReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.read_inner(buf, None)
+    }
+
+    fn read_cancellable(
+        &mut self,
+        buf: &mut [u8],
+        cancel: Option<&dyn CancelFlag>,
+    ) -> std::io::Result<usize> {
+        self.read_inner(buf, cancel)
     }
 }
 
@@ -317,9 +377,9 @@ impl RealHttp {
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
             let mut resp = resp;
-            let mut buf = [0u8; 64 * 1024];
+            let mut buf = vec![0u8; DOWNLOAD_CHUNK];
             loop {
-                match resp.read(&mut buf) {
+                match Read::read(&mut resp, &mut buf) {
                     Ok(0) => break, // EOF：tx 随之丢弃
                     Ok(n) => {
                         if tx.send(Ok(buf[..n].to_vec())).is_err() {
@@ -841,14 +901,9 @@ fn truthy(v: &Value) -> bool {
     }
 }
 
-/// Python 对位 `int(v)` 宽松解析（字符串 trim 解析，不做 float 回落；失败 None）。
+/// Python 对位 `int(v)`（失败 → None）。
 fn json_int_opt(v: Option<&Value>) -> Option<i64> {
-    match v? {
-        Value::Number(n) => n.as_i64().or_else(|| n.as_f64().map(|f| f as i64)),
-        Value::Bool(b) => Some(i64::from(*b)),
-        Value::String(s) => s.trim().parse::<i64>().ok(),
-        _ => None,
-    }
+    eng_utils::safe_int_opt(v)
 }
 
 /// Python 对位 `int(v) or 0`（解析失败/None 回 0；真实 API 数据形状恒有该字段）。
@@ -1688,16 +1743,23 @@ impl Downloader {
             // 速度窗口：首块数据到达后才起算（Python 对位）
             let mut speed_t0: Option<Instant> = None;
             let mut speed_n0 = downloaded;
+            let mut buf = vec![0u8; DOWNLOAD_CHUNK];
             loop {
-                let chunk = resp.read_chunk(DOWNLOAD_CHUNK).map_err(io_to_net)?;
-                if chunk.is_empty() {
+                let n = resp.read_into_cancellable(&mut buf, cancel).map_err(|e| {
+                    if cancelled_now(cancel) {
+                        DownloadError::Cancelled
+                    } else {
+                        io_to_net(e)
+                    }
+                })?;
+                if n == 0 {
                     if downloaded < total {
                         return Err(DownloadError::SegmentIncomplete("连接提前关闭".to_string()));
                     }
                     break;
                 }
-                fp.write_all(&chunk).map_err(io_to_net)?;
-                downloaded += chunk.len() as u64;
+                fp.write_all(&buf[..n]).map_err(io_to_net)?;
+                downloaded += n as u64;
                 if cancelled_now(cancel) {
                     return Err(DownloadError::Cancelled);
                 }
@@ -2225,6 +2287,7 @@ impl Downloader {
                     // 速度窗口：首块数据到达后才起算（Python 对位）
                     let mut speed_t0: Option<Instant> = None;
                     let mut speed_n0 = written;
+                    let mut buf = vec![0u8; DOWNLOAD_CHUNK];
                     while written < seg_bytes {
                         if abort.load(AtomicOrdering::Relaxed) {
                             return Ok(());
@@ -2234,14 +2297,22 @@ impl Downloader {
                         }
                         // 不越过段末尾多读（Python read(min(chunk, seg_bytes - written))）
                         let want = (DOWNLOAD_CHUNK as u64).min(seg_bytes - written) as usize;
-                        let chunk = resp.read_chunk(want).map_err(io_to_net)?;
-                        if chunk.is_empty() {
+                        let n = resp
+                            .read_into_cancellable(&mut buf[..want], cancel)
+                            .map_err(|e| {
+                                if cancelled_now(cancel) {
+                                    DownloadError::Cancelled
+                                } else {
+                                    io_to_net(e)
+                                }
+                            })?;
+                        if n == 0 {
                             return Err(DownloadError::SegmentIncomplete(
                                 "连接提前关闭".to_string(),
                             ));
                         }
-                        wfd.write_all(&chunk).map_err(io_to_net)?;
-                        written += chunk.len() as u64;
+                        wfd.write_all(&buf[..n]).map_err(io_to_net)?;
+                        written += n as u64;
                         let now = Instant::now();
                         match speed_t0 {
                             None => speed_t0 = Some(now),
@@ -2263,7 +2334,7 @@ impl Downloader {
                                 }
                             }
                         }
-                        let (report, done) = progress.add(chunk.len() as u64);
+                        let (report, done) = progress.add(n as u64);
                         if report && let Some(cb) = progress_cb {
                             cb(&ProgressEvent::Progress {
                                 file: filename.to_string(),

@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 
 use hammy_engine::collector::is_video_file;
 use hammy_engine::naming::path_stem;
-use hammy_engine::utils::{is_junction, normcase_normpath, to_long_path};
+use hammy_engine::utils::{is_junction, normcase_normpath, py_decimal, py_path_str, to_long_path};
 
 use crate::services::workspace_paths::{nfo_dir, stable_id};
 use crate::services::workspace_store::{append_history_entry, load_history};
@@ -294,6 +294,14 @@ impl<'a> XmlParser<'a> {
     }
 }
 
+/// XML 1.0 Char 合法范围（expat 一致）。
+fn is_xml_char(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x9 | 0xA | 0xD | 0x20..=0xD7FF | 0xE000..=0xFFFD | 0x10000..=0x10FFFF
+    )
+}
+
 /// XML 文本/属性值的 `\r\n`/`\r` → `\n` 归一化（expat 语义）。
 fn normalize_cr(s: &str) -> String {
     if !s.contains('\r') {
@@ -319,11 +327,19 @@ fn decode_entities(s: &str) -> Option<String> {
                 "gt" => ">".to_string(),
                 "quot" => "\"".to_string(),
                 "apos" => "'".to_string(),
-                _ if ent.len() > 2 && (ent.starts_with("#x") || ent.starts_with("#X")) => {
-                    char::from_u32(u32::from_str_radix(&ent[2..], 16).ok()?)?.to_string()
+                _ if ent.len() > 2
+                    && ent.starts_with("#x")
+                    && ent.as_bytes()[2..].iter().all(|b| b.is_ascii_hexdigit()) =>
+                {
+                    let v = u32::from_str_radix(&ent[2..], 16).ok()?;
+                    char::from_u32(v).filter(|c| is_xml_char(*c))?.to_string()
                 }
-                _ if ent.len() > 1 && ent.starts_with('#') => {
-                    char::from_u32(ent[1..].parse::<u32>().ok()?)?.to_string()
+                _ if ent.len() > 1
+                    && ent.starts_with('#')
+                    && ent.as_bytes()[1..].iter().all(|b| b.is_ascii_digit()) =>
+                {
+                    let v = ent[1..].parse::<u32>().ok()?;
+                    char::from_u32(v).filter(|c| is_xml_char(*c))?.to_string()
                 }
                 _ => return None, // 未定义实体 → expat ParseError
             };
@@ -341,6 +357,9 @@ fn decode_entities(s: &str) -> Option<String> {
 /// Python 对位 `ET.fromstring(data)`（尾部注释/PI 允许，其余尾随内容为 ParseError；BOM 剥除对位）。
 fn parse_xml_root(s: &str) -> Option<XmlElem> {
     let s = s.strip_prefix('\u{feff}').unwrap_or(s);
+    if !s.chars().all(is_xml_char) {
+        return None;
+    }
     let mut p = XmlParser::new(s);
     p.skip_prolog();
     p.skip_ws();
@@ -377,7 +396,7 @@ fn now_secs() -> f64 {
         .unwrap_or(0.0)
 }
 
-/// Python 对位 `_THUMB_TIME_RE.fullmatch(thumb_time)`（r"\d{1,3}:\d{2}:\d{2}"；is_numeric 为 \d 近似）。
+/// Python 对位 `_THUMB_TIME_RE.fullmatch(thumb_time)`（r"\d{1,3}:\d{2}:\d{2}"）。
 fn _thumb_time_valid(s: &str) -> bool {
     let parts: Vec<&str> = s.split(':').collect();
     if parts.len() != 3 {
@@ -385,7 +404,7 @@ fn _thumb_time_valid(s: &str) -> bool {
     }
     // 位数精确的全数字段（\d{n}）
     let is_digits = |seg: &str, count: usize| -> bool {
-        seg.chars().all(|c| c.is_numeric()) && seg.chars().count() == count
+        seg.chars().all(|c| py_decimal(c).is_some()) && seg.chars().count() == count
     };
     (is_digits(parts[0], 1) || is_digits(parts[0], 2) || is_digits(parts[0], 3))
         && is_digits(parts[1], 2)
@@ -546,46 +565,72 @@ fn declared_encoding(data: &[u8]) -> Option<String> {
 /// XML 声明编码别名 → 规范名（Python codecs 常用别名子集）。
 fn canonical_encoding(name: &str) -> String {
     match name.replace('_', "-").as_str() {
-        "utf8" | "utf-8-sig" | "utf8-sig" => "utf-8",
-        "ascii" | "us-ascii" | "646" => "ascii",
-        "latin1" | "iso8859-1" | "iso-8859-1" | "iso-ir-100" | "cp819" | "ibm819" | "l1" => {
+        "utf8" | "utf-8-sig" | "utf8-sig" | "utf" | "u8" | "cp65001" | "utf8-ucs2"
+        | "utf8-ucs4" => "utf-8",
+        "ascii" | "us-ascii" | "us" | "646" | "cp367" | "ibm367" | "csascii" | "iso-ir-6"
+        | "iso646-us" | "ansi-x3.4-1968" | "ansi-x3-4-1968" | "ansi-x3.4-1986"
+        | "iso-646.irv-1991" => "ascii",
+        "latin1" | "latin-1" | "latin" | "iso8859-1" | "iso-8859-1" | "iso-8859-1-1987"
+        | "iso-ir-100" | "cp819" | "ibm819" | "l1" | "8859" | "iso8859" | "csisolatin1" => {
             "iso-8859-1"
         }
-        "cp437" | "ibm437" | "437" => "cp437",
-        "cp874" | "iso-8859-11" | "iso8859-11" | "tis-620" | "tis620" => "windows-874",
-        "cp1250" => "windows-1250",
-        "cp1251" => "windows-1251",
-        "cp1252" => "windows-1252",
-        "cp1253" => "windows-1253",
-        "cp1254" => "windows-1254",
-        "cp1255" => "windows-1255",
-        "cp1256" => "windows-1256",
-        "cp1257" => "windows-1257",
-        "cp1258" => "windows-1258",
-        "koi8" | "koi8r" | "koi8-r" => "koi8-r",
+        "cp437" | "ibm437" | "437" | "cspc8codepage437" => "cp437",
+        "cp874" | "iso-8859-11" | "iso8859-11" | "iso-8859-11-2001" | "tis-620" | "tis620"
+        | "874" | "ms874" | "thai" => "windows-874",
+        "cp1250" | "1250" => "windows-1250",
+        "cp1251" | "1251" => "windows-1251",
+        "cp1252" | "1252" => "windows-1252",
+        "cp1253" | "1253" => "windows-1253",
+        "cp1254" | "1254" => "windows-1254",
+        "cp1255" | "1255" => "windows-1255",
+        "cp1256" | "1256" => "windows-1256",
+        "cp1257" | "1257" => "windows-1257",
+        "cp1258" | "1258" => "windows-1258",
+        "koi8" | "koi8r" | "koi8-r" | "cskoi8r" => "koi8-r",
         "koi8u" | "koi8-u" => "koi8-u",
         "cp866" | "866" | "csibm866" => "ibm866",
-        "latin2" | "l2" | "iso8859-2" => "iso-8859-2",
-        "latin3" | "l3" | "iso8859-3" => "iso-8859-3",
-        "latin4" | "l4" | "iso8859-4" => "iso-8859-4",
-        "iso8859-5" => "iso-8859-5",
-        "iso8859-6" => "iso-8859-6",
-        "iso8859-7" => "iso-8859-7",
-        "iso8859-8" => "iso-8859-8",
-        "latin5" | "l5" | "iso8859-9" => "iso-8859-9",
-        "latin6" | "l6" | "iso8859-10" => "iso-8859-10",
+        "latin2" | "l2" | "iso8859-2" | "csisolatin2" | "iso-8859-2-1987" | "iso-ir-101" => {
+            "iso-8859-2"
+        }
+        "latin3" | "l3" | "iso8859-3" | "csisolatin3" | "iso-8859-3-1988" | "iso-ir-109" => {
+            "iso-8859-3"
+        }
+        "latin4" | "l4" | "iso8859-4" | "csisolatin4" | "iso-8859-4-1988" | "iso-ir-110" => {
+            "iso-8859-4"
+        }
+        "iso8859-5" | "cyrillic" | "csisolatincyrillic" | "iso-8859-5-1988" | "iso-ir-144" => {
+            "iso-8859-5"
+        }
+        "iso8859-6" | "arabic" | "asmo-708" | "csisolatinarabic" | "ecma-114"
+        | "iso-8859-6-1987" | "iso-ir-127" => "iso-8859-6",
+        "iso8859-7" | "greek" | "greek8" | "csisolatingreek" | "ecma-118" | "elot-928"
+        | "iso-8859-7-1987" | "iso-ir-126" => "iso-8859-7",
+        "iso8859-8" | "hebrew" | "csisolatinhebrew" | "iso-8859-8-1988" | "iso-8859-8-e"
+        | "iso-8859-8-i" | "iso-ir-138" => "iso-8859-8",
+        "latin5" | "l5" | "iso8859-9" | "csisolatin5" | "iso-8859-9-1989" | "iso-ir-148" => {
+            "iso-8859-9"
+        }
+        "latin6" | "l6" | "iso8859-10" | "csisolatin6" | "iso-8859-10-1992" | "iso-ir-157" => {
+            "iso-8859-10"
+        }
         "latin7" | "l7" | "iso8859-13" => "iso-8859-13",
-        "latin8" | "l8" | "iso8859-14" => "iso-8859-14",
+        "latin8" | "l8" | "iso8859-14" | "iso-celtic" | "iso-8859-14-1998" | "iso-ir-199" => {
+            "iso-8859-14"
+        }
         "latin9" | "l9" | "iso8859-15" => "iso-8859-15",
-        "latin10" | "l10" | "iso8859-16" => "iso-8859-16",
-        "gb2312" | "2312" | "cp936" | "ms936" | "windows-936" | "x-gbk" => "gbk",
-        "54936" => "gb18030",
-        "big5-hkscs" | "cp950" | "x-x-big5" => "big5",
-        "sjis" | "windows-31j" | "cp932" | "ms932" | "x-sjis" => "shift-jis",
-        "eucjp" | "x-euc-jp" => "euc-jp",
-        "windows-949" | "cp949" | "ksc5601" | "ks-c-5601" => "euc-kr",
-        "mac" | "mac-roman" | "macintosh" => "macintosh",
-        "iso2022jp" => "iso-2022-jp",
+        "latin10" | "l10" | "iso8859-16" | "iso-8859-16-2001" | "iso-ir-226" => "iso-8859-16",
+        "gb2312" | "2312" | "cp936" | "ms936" | "windows-936" | "x-gbk" | "936" | "chinese"
+        | "csiso58gb231280" | "euc-cn" | "euccn" | "eucgb2312-cn" | "gb2312-1980" | "gb2312-80"
+        | "iso-ir-58" | "x-mac-simp-chinese" => "gbk",
+        "54936" | "gb18030-2000" => "gb18030",
+        "big5-hkscs" | "cp950" | "x-x-big5" | "big5-tw" | "csbig5" | "x-mac-trad-chinese" => "big5",
+        "sjis" | "windows-31j" | "cp932" | "ms932" | "x-sjis" | "shiftjis" | "csshiftjis"
+        | "s-jis" | "x-mac-japanese" => "shift-jis",
+        "eucjp" | "x-euc-jp" | "ujis" | "u-jis" => "euc-jp",
+        "windows-949" | "cp949" | "ksc5601" | "ks-c-5601" | "euckr" | "korean"
+        | "ks-c-5601-1987" | "ks-x-1001" | "cseuckr" | "ksx1001" | "x-mac-korean" => "euc-kr",
+        "mac" | "mac-roman" | "macintosh" | "macroman" => "macintosh",
+        "iso2022jp" | "csiso2022jp" => "iso-2022-jp",
         other => other,
     }
     .to_string()
@@ -1006,13 +1051,11 @@ pub fn import_from_sources(paths: &[String]) -> io::Result<Value> {
                 bump("skipped_bad");
                 continue;
             };
-            // Python: str(Path(nfo_path).parent)（裸文件名父目录为 "."；Rust parent() 为空串）
-            let directory = match Path::new(&nfo_path).parent() {
-                Some(p) if p.as_os_str().is_empty() => ".".to_string(),
-                Some(p) => p.to_string_lossy().into_owned(),
-                // Python：根路径的 parent 为自身
-                None => nfo_path.clone(),
-            };
+            // Python: str(Path(nfo_path).parent)
+            let directory = Path::new(&nfo_path)
+                .parent()
+                .map(py_path_str)
+                .unwrap_or_else(|| py_path_str(Path::new(&nfo_path)));
             let map = stem_maps
                 .entry(directory.clone())
                 .or_insert_with(|| _stem_video_map(&directory));

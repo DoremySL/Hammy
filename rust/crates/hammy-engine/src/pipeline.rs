@@ -41,11 +41,9 @@ pub fn cache_limit(config: &Config) -> usize {
     (config.ai_workers.max(0) as usize * 4 + 4).max(32)
 }
 
-/// 每文件完成回调 (original_path, new_path, status, info, title, plot, tags, thumb_lookup)：status ∈ {"ok","skipped","error","frame_error"}；thumb_lookup 仅 ok 且 frame_time_tags==2。
+/// 每文件完成回调 (original_path, new_path, status, info, title, plot, tags, thumb_frames)：status ∈ {"ok","skipped","error","frame_error"}；thumb_frames 仅 ok 且 frame_time_tags==2。
 pub type OnFileDone = Arc<
-    dyn Fn(&str, &str, &str, &VideoMeta, &str, &str, &[String], Option<&HashMap<i64, Frame>>)
-        + Send
-        + Sync,
+    dyn Fn(&str, &str, &str, &VideoMeta, &str, &str, &[String], Option<&[Frame]>) + Send + Sync,
 >;
 
 /// NFO 目标命名函数（缓存模式防同 stem 冲突）。
@@ -109,8 +107,6 @@ pub struct TaskContext {
     pub info: Mutex<VideoMeta>,
     /// None = 抽帧失败；LLM 消费时由 worker 取走（Python release 置 None 对位）
     pub frames: Mutex<Option<Vec<Frame>>>,
-    /// 缩略图缓存：int(ts + 0.5) 秒 → Frame（与提示词时间标签同一取整口径）
-    pub thumb_lookup: Mutex<Option<HashMap<i64, Frame>>>,
     state: Mutex<CtxState>,
     /// 帧缓存额度归位钩子（release 触发）
     pub release_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
@@ -139,7 +135,6 @@ impl TaskContext {
             tagger_hits: Mutex::new(tagger_hits),
             info: Mutex::new(VideoMeta::default()),
             frames: Mutex::new(None),
-            thumb_lookup: Mutex::new(None),
             state: Mutex::new(CtxState {
                 stages_left,
                 ..Default::default()
@@ -247,7 +242,6 @@ impl TaskContext {
             (owned, aux)
         };
         *self.frames.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        *self.thumb_lookup.lock().unwrap_or_else(|e| e.into_inner()) = None;
         if owned {
             let hook = self
                 .release_hook
@@ -369,18 +363,6 @@ impl FrameProducer {
                 // Python 对位 `ctx.info = info or {}`
                 *ctx.info.lock().unwrap_or_else(|e| e.into_inner()) = info;
                 if !frames.is_empty() && !self.stop.is_cancelled() {
-                    // Python 对位 `ctx.thumb_lookup = {int(f.ts + 0.5): f for f in frames}`
-                    let thumb_lookup = if self.config.frame_time_tags == 2 {
-                        Some(
-                            frames
-                                .iter()
-                                .map(|f| ((f.ts + 0.5) as i64, f.clone()))
-                                .collect::<HashMap<i64, Frame>>(),
-                        )
-                    } else {
-                        None
-                    };
-                    *ctx.thumb_lookup.lock().unwrap_or_else(|e| e.into_inner()) = thumb_lookup;
                     *ctx.frames.lock().unwrap_or_else(|e| e.into_inner()) = Some(frames);
                 }
             }
@@ -639,12 +621,12 @@ impl AIWorker {
         title: &str,
         plot: &str,
         tags: &[String],
-        thumb_lookup: Option<&HashMap<i64, Frame>>,
+        thumb_frames: Option<&[Frame]>,
     ) {
         // 安全触发 on_file_done 回调，异常不影响管线（Python 对位 try/except → logger.debug）
         if let Some(cb) = &self.on_file_done {
             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                cb(vp, new_path, status, info, title, plot, tags, thumb_lookup);
+                cb(vp, new_path, status, info, title, plot, tags, thumb_frames);
             }));
             if let Err(e) = r {
                 debug!(
@@ -677,7 +659,7 @@ impl AIWorker {
         retries: i64,
         recalled: i64,
         recalled_keywords: &[String],
-        thumb_lookup: Option<&HashMap<i64, Frame>>,
+        thumb_frames: Option<&[Frame]>,
     ) -> String {
         let name = Self::path_name(vp);
         // Python 对位 build_new_stem(vp, info, ...)：ffprobe creation_time 参与日期提取
@@ -723,7 +705,7 @@ impl AIWorker {
         self.stats.record_success(Circuit::Ai);
 
         // 每文件完成回调（GUI 用于写 history / 精确归类 / 缩略图缓存刷新）
-        self.emit_file_done(vp, &new_path, status, info, title, plot, tags, thumb_lookup);
+        self.emit_file_done(vp, &new_path, status, info, title, plot, tags, thumb_frames);
 
         if status == "ok" {
             // 增强模式（recalled ≥ 0）追加召回数：词面+向量去重后的候选关键词数
@@ -853,12 +835,7 @@ impl AIWorker {
                 .unwrap_or_else(|e| e.into_inner())
                 .clone();
             let mut info = ctx.info.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            // take 而非 clone：整表 base64 帧体积大；release() 置 None 即无副作用
-            let thumb_lookup = ctx
-                .thumb_lookup
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .take();
+            let thumb_frames = (self.config.frame_time_tags == 2).then_some(frames.as_slice());
             // Python 对位：success/failure 与 analyze_frames 同处一个 try/except，异常只记该文件失败
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let result = analyze_frames(
@@ -893,7 +870,7 @@ impl AIWorker {
                         result.retries,
                         result.recalled,
                         &result.recalled_keywords,
-                        thumb_lookup.as_ref(),
+                        thumb_frames,
                     )
                 } else {
                     self.handle_failure(
@@ -1081,9 +1058,7 @@ impl BatchPipeline {
 
     pub fn run(&mut self) {
         // 入口防御：ai_workers=0 等非法配置会假死
-        let mut config = self.config.clone();
-        config.validate();
-        self.config = config;
+        self.config.validate();
         let videos = self.videos.clone();
         let stats = self.discover_and_filter(videos.clone());
         // Python 对位：无视频 → stats 保持 None 并直接 return（无汇总、无 failed 移动）
@@ -1166,17 +1141,16 @@ impl BatchPipeline {
         );
 
         // ── 钩子装配（Python：ctx.on_ready / release_hook / aux_release）──
+        let ready_timeout = max_ai_seconds_per_video(&self.config);
         for ctx in &*contexts {
             // on_ready：阶段全终态 → 进入 LLM 就绪队列；停止/超限直接计取消
             let ready_tx2 = ready_tx.clone();
             let stats2 = stats.clone();
             let stop2 = self.stop.clone();
-            let config2 = self.config.clone();
             let ctx2 = ctx.clone();
             *ctx.on_ready.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(move || {
                 let ctx = ctx2.clone();
-                let deadline =
-                    Instant::now() + Duration::from_secs_f64(max_ai_seconds_per_video(&config2));
+                let deadline = Instant::now() + Duration::from_secs_f64(ready_timeout);
                 while !stop2.is_cancelled() {
                     match ready_tx2
                         .send_timeout(Task::Ready(ctx.clone()), Duration::from_millis(500))
@@ -1496,7 +1470,7 @@ mod tests {
 
     struct Captured {
         calls: Mutex<Vec<CapturedCall>>,
-        thumb_lookups: Mutex<Vec<Option<HashMap<i64, Frame>>>>,
+        thumb_lookups: Mutex<Vec<Option<Vec<Frame>>>>,
     }
 
     impl Captured {
@@ -1527,7 +1501,10 @@ mod tests {
                     title.to_string(),
                     tags.to_vec(),
                 ));
-                cb.thumb_lookups.lock().unwrap().push(thumb.cloned());
+                cb.thumb_lookups
+                    .lock()
+                    .unwrap()
+                    .push(thumb.map(|s| s.to_vec()));
             },
         );
         let worker = AIWorker::new(
@@ -1978,7 +1955,7 @@ mod tests {
 
     #[test]
     fn process_task_passes_ctx_meta_and_thumb() {
-        // ctx 元数据经 process_task 传递；这里仅验证回调收到 thumb_lookup
+        // ctx 元数据经 process_task 传递；这里仅验证回调收到帧切片
         let stop = new_stop_flag().1;
         let transport = StubTransport::new(&[&ok_content()]);
         let (worker, _stats, captured) = make_worker(transport, stop);
@@ -1988,13 +1965,14 @@ mod tests {
         let ctx = ctx_with_frames(&vp.to_string_lossy(), Some(vec![frame("b64")]));
         *ctx.extra_meta.lock().unwrap() = "辅助上下文".into();
         *ctx.literal_meta.lock().unwrap() = Some("标签查询词".into());
-        let mut lookup = HashMap::new();
-        lookup.insert(0i64, frame("b64"));
-        *ctx.thumb_lookup.lock().unwrap() = Some(lookup);
         worker.process_task(ctx);
         let tl = captured.thumb_lookups.lock().unwrap();
         assert_eq!(tl.len(), 1);
-        assert!(tl[0].as_ref().is_some_and(|m| m.contains_key(&0)));
+        assert!(
+            tl[0]
+                .as_ref()
+                .is_some_and(|f| f.len() == 1 && f[0].b64 == "b64")
+        );
     }
 
     // ═══ TestBatchPipelineDiscover ═══

@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use serde_json::{json, Map, Value};
 
 use hammy_engine::similarity::{AtomicCancel, CancelFlag};
-use hammy_engine::utils::{fmt_size, force_rmtree, to_long_path};
+use hammy_engine::utils::{fmt_size, force_rmtree, safe_int_opt, to_long_path};
 use hammy_infra::downloader::{
     DownloadError, DownloadManager, Downloader, LogFn, ProgressEvent, ProgressFn,
 };
@@ -18,7 +18,8 @@ use hammy_infra::uv_env::{
 
 use crate::services::config_store::{load_transcribe_config, update_transcribe_config};
 use crate::services::env::{app_root, ffmpeg_exe};
-use crate::services::installer::{ensure_module_venv, EventPush, InstallSteps};
+use crate::services::events::{event_push, push_event, EventPush};
+use crate::services::installer::{ensure_module_venv, InstallSteps};
 use crate::services::py_compat::{
     as_dyn_log, display_basename, install_cancelled, tail_chars, truthy, value_to_str,
 };
@@ -945,17 +946,7 @@ fn config_workers() -> i64 {
         .get("workers")
         .cloned()
         .unwrap_or(json!(2));
-    // Python int(w)：TypeError/ValueError → 2（None/容器/非法字符串）
-    let n = match w {
-        Value::Bool(b) => Some(if b { 1 } else { 0 }),
-        Value::Number(n) => n.as_i64().or_else(|| n.as_f64().map(|f| f.trunc() as i64)),
-        Value::String(s) => s.trim().parse::<i64>().ok(),
-        _ => None,
-    };
-    match n {
-        Some(n) => n.clamp(1, 4),
-        None => 2,
-    }
+    safe_int_opt(Some(&w)).map_or(2, |n| n.clamp(1, 4))
 }
 
 /// Python 对位 params dict（键序 = dict 字面量序，srt/text 两模式见测试；恒含 language/workers/vad_model）。
@@ -1368,19 +1359,6 @@ fn push_log(msg: &str, level: &str) {
     crate::services::llama_cpp::push_log(msg, level);
 }
 
-static EVENT_PUSH: std::sync::RwLock<Option<EventPush>> = std::sync::RwLock::new(None);
-
-fn push_event(method: &str, args: &[Value]) {
-    if let Some(p) = EVENT_PUSH.read().unwrap().as_ref() {
-        p(method, args);
-    }
-}
-
-/// transcribe 编排层的事件推送（download_transcribe_model 的进度/完成事件）。
-pub fn set_event_push(push: Option<EventPush>) {
-    *EVENT_PUSH.write().unwrap() = push;
-}
-
 fn transcribe_log() -> impl Fn(&str) + Send + Sync + use<> {
     |m: &str| push_log(m, "info")
 }
@@ -1435,7 +1413,7 @@ pub fn install_transcribe(model: &str, inject_model: &str) -> Value {
         Some(inject_model),
         Some(Arc::new(transcribe_log())),
         Some(stop_ref),
-        EVENT_PUSH.read().unwrap().clone(),
+        event_push(),
     );
     if r.get("ok").and_then(Value::as_bool) == Some(true) {
         // Python `_auto_clean_uv_cache`：安装成功后自动清空 UV 包缓存
@@ -1464,7 +1442,7 @@ pub fn download_transcribe_model(model_key: &str) -> Value {
         // Python 对位：不传 stop_event → 取下载控制器取消事件；cleanup_on_cancel 默认 False（保留半成品）
         None,
         false,
-        EVENT_PUSH.read().unwrap().clone(),
+        event_push(),
     );
     // Python finally: js_pusher.push("transcribeModelDone", result)
     push_event("transcribeModelDone", std::slice::from_ref(&result));

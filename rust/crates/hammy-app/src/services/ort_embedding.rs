@@ -14,14 +14,15 @@ use serde_json::{json, Value};
 use hammy_engine::similarity::{AtomicCancel, CancelFlag};
 use hammy_engine::subprocess::register_subprocess;
 use hammy_engine::term_recall::{DenseError, DenseMatch, DenseProvider, TagItem};
-use hammy_engine::utils::{force_rmtree, py_trim, to_long_path};
+use hammy_engine::utils::{force_rmtree, py_trim, safe_float_opt, safe_int_opt, to_long_path};
 use hammy_infra::downloader::{DownloadError, DownloadManager, Downloader, LogFn, ProgressFn};
 use hammy_infra::uv_env::{run_subprocess_streaming, venv_python_path, UvEnv};
 use md5::Digest;
 
 use crate::services::config_store::update_config;
 use crate::services::env::app_root;
-use crate::services::installer::{ensure_module_venv, install_progress, EventPush, InstallSteps};
+use crate::services::events::{event_push, EventPush};
+use crate::services::installer::{ensure_module_venv, install_progress, InstallSteps};
 use crate::services::py_compat::{tail_chars, trunc200, truthy, write_params_tempfile};
 use crate::services::workspace_store::Mutate;
 
@@ -1421,23 +1422,9 @@ pub fn get_rag_vec_status(exp: Option<&Value>) -> Value {
         .get("rag_vec_top_n")
         .cloned()
         .unwrap_or_else(|| json!(20));
-    let (threshold, top_n) = (|| -> Option<(f64, i64)> {
-        Some((
-            match &th_raw {
-                Value::Number(n) => n.as_f64()?,
-                Value::Bool(b) => f64::from(*b),
-                Value::String(s) => s.trim().parse::<f64>().ok()?,
-                _ => return None,
-            },
-            match &tn_raw {
-                Value::Number(n) => n.as_i64().or_else(|| n.as_f64().map(|f| f as i64))?,
-                Value::Bool(b) => i64::from(*b),
-                Value::String(s) => s.trim().parse::<i64>().ok()?,
-                _ => return None,
-            },
-        ))
-    })()
-    .unwrap_or((0.45, 20));
+    let (threshold, top_n) = safe_float_opt(Some(&th_raw))
+        .zip(safe_int_opt(Some(&tn_raw)))
+        .unwrap_or((0.45, 20));
     status["cfg"] = json!({
         "device": exp.get("rag_vec_device").and_then(Value::as_str).unwrap_or(""),
         "threshold": threshold,
@@ -1499,7 +1486,7 @@ pub fn install_rag_vec(device: &str) -> Value {
         device,
         Some(Arc::new(rag_log())),
         Some(stop_ref),
-        EVENT_PUSH.read().unwrap().clone(),
+        event_push(),
     );
     if r.get("ok").and_then(Value::as_bool) == Some(true) {
         // Python `_auto_clean_uv_cache`
@@ -1525,13 +1512,6 @@ pub fn stop_rag_vec() -> Value {
         "message": "已停止嵌入后台进程",
         "worker_running": get_status().get("worker_running").cloned().unwrap_or(Value::Null),
     })
-}
-
-static EVENT_PUSH: std::sync::RwLock<Option<EventPush>> = std::sync::RwLock::new(None);
-
-/// rag_vec 编排层事件推送（安装进度经 installDependencies 内部 steps）。
-pub fn set_event_push(push: Option<EventPush>) {
-    *EVENT_PUSH.write().unwrap() = push;
 }
 
 // ═══ 测试 ═══════════════════════════════════════════════════════

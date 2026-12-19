@@ -1,12 +1,12 @@
 //! llama_cpp — llama.cpp 安装/启动器（Python gui_app/llama_cpp.py 全量对位）。
 
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use fancy_regex::Regex as FancyRegex;
@@ -15,6 +15,7 @@ use serde_json::{json, Map, Value};
 use hammy_engine::similarity::AtomicCancel;
 use hammy_engine::similarity::CancelFlag;
 use hammy_engine::subprocess::{register_subprocess, unregister_subprocess, RegistryKey};
+use hammy_engine::utils::{safe_int, safe_int_opt};
 use hammy_infra::downloader::{
     DownloadResult, Downloader, HttpRequest, LogFn, ProgressEvent, ProgressFn,
 };
@@ -22,12 +23,13 @@ use hammy_infra::gguf::{path_in_dir, same_path};
 
 use crate::services::config_store;
 use crate::services::env::app_root;
+use crate::services::events::{event_push, push_event, EventPush};
 use crate::services::workspace_paths::llama_scan_cache_file;
 
-// ═══ 类型别名 ════════════════════════════════════════════════════════
+/// Python `str(Path(...))`（Windows）对位，实现见 engine utils。
+pub use hammy_engine::utils::py_path_str;
 
-/// 事件推送 seam（services 层禁 tauri；装配时接 push_ui）。
-pub type EventPush = Arc<dyn Fn(&str, &[Value]) + Send + Sync>;
+// ═══ 类型别名 ════════════════════════════════════════════════════════
 
 // ═══ 路径与默认参数 ══════════════════════════════════════════════════
 
@@ -51,34 +53,6 @@ pub fn local_host(host: &str) -> String {
     } else {
         host.to_string()
     }
-}
-
-/// Python `str(Path(...))`（Windows）对位：分隔符统一 `\`、去 `.` 组件、盘符根保留。
-/// Python 侧所有 `str(Path)` 输出（JSON 字段、argv、日志、缓存键）都经此渲染。
-pub fn py_path_str(p: &Path) -> String {
-    use std::path::Component;
-    let comps: Vec<Component<'_>> = p.components().collect();
-    if let [Component::CurDir] = comps[..] {
-        return ".".to_string(); // Python str(Path(".")) == "."
-    }
-    let mut out = String::new();
-    for c in comps {
-        match c {
-            Component::Prefix(pre) => out.push_str(pre.as_os_str().to_string_lossy().as_ref()),
-            Component::RootDir => out.push('\\'),
-            Component::CurDir => {} // Python PurePath 丢弃 `.` 组件
-            Component::ParentDir | Component::Normal(_) => {
-                if !out.is_empty() && !out.ends_with('\\') {
-                    out.push('\\');
-                }
-                out.push_str(c.as_os_str().to_string_lossy().as_ref());
-            }
-        }
-    }
-    if out.is_empty() {
-        out.push('.'); // Python str(Path("")) == "."
-    }
-    out
 }
 
 /// 目录配置归一为绝对路径（Python `_abs_dir` 对位；空值 = 默认 models/）。
@@ -156,20 +130,6 @@ pub fn defaults() -> Value {
 }
 
 // ═══ 事件推送 seam ═══════════════════════════════════════════════════
-
-static EVENT_PUSH: RwLock<Option<EventPush>> = RwLock::new(None);
-
-/// 安装事件推送（装配时接 push_ui）。
-pub fn set_event_push(push: Option<EventPush>) {
-    *EVENT_PUSH.write().unwrap() = push;
-}
-
-fn push_event(method: &str, args: &[Value]) {
-    let guard = EVENT_PUSH.read().unwrap();
-    if let Some(p) = guard.as_ref() {
-        p(method, args);
-    }
-}
 
 /// 启动/停止状态变化后通知前端刷新顶部胶囊（集成模式下显示 4 态）。
 fn notify_state_change() {
@@ -274,30 +234,34 @@ fn stable_asset(name: &str) -> String {
 fn stable_builds() -> Vec<Value> {
     vec![
         json!({
-            "type": "cuda", "ver": "13.5", "key": "cuda-13.5",
+            "type": "cuda", "ver": "13.5",
             "precompiled_url": stable_asset(&format!("llama-{STABLE_BUILD_TAG}-bin-win-cuda-13.5-x64.zip")),
             "precompiled_size": 229711961_i64,
             "cudart_url": stable_asset("cudart-llama-bin-win-cuda-13.5-x64.zip"),
             "cudart_size": 426314199_i64,
+            "key": "cuda-13.5",
         }),
         json!({
-            "type": "cuda", "ver": "12.4", "key": "cuda-12.4",
+            "type": "cuda", "ver": "12.4",
             "precompiled_url": stable_asset(&format!("llama-{STABLE_BUILD_TAG}-bin-win-cuda-12.4-x64.zip")),
             "precompiled_size": 389543210_i64,
             "cudart_url": stable_asset("cudart-llama-bin-win-cuda-12.4-x64.zip"),
             "cudart_size": 391443627_i64,
+            "key": "cuda-12.4",
         }),
         json!({
-            "type": "vulkan", "ver": "", "key": "vulkan",
+            "type": "vulkan", "ver": "",
             "precompiled_url": stable_asset(&format!("llama-{STABLE_BUILD_TAG}-bin-win-vulkan-x64.zip")),
             "precompiled_size": 30696248_i64,
             "cudart_url": "", "cudart_size": 0_i64,
+            "key": "vulkan",
         }),
         json!({
-            "type": "cpu", "ver": "", "key": "cpu",
+            "type": "cpu", "ver": "",
             "precompiled_url": stable_asset(&format!("llama-{STABLE_BUILD_TAG}-bin-win-cpu-x64.zip")),
             "precompiled_size": 27446602_i64,
             "cudart_url": "", "cudart_size": 0_i64,
+            "key": "cpu",
         }),
     ]
 }
@@ -1913,22 +1877,7 @@ pub fn port_in_use(host: &str, port: i64) -> bool {
 
 /// 宽松转 int；失败返回 default（Python `_to_int`）。
 pub fn py_int(v: Option<&Value>, default: i64) -> i64 {
-    match v {
-        None | Some(Value::Null) => default,
-        Some(Value::Number(n)) => n
-            .as_i64()
-            .or_else(|| n.as_f64().map(|f| f as i64))
-            .unwrap_or(default),
-        Some(Value::String(s)) => s.trim().parse::<i64>().unwrap_or(default),
-        Some(Value::Bool(b)) => {
-            if *b {
-                1
-            } else {
-                0
-            }
-        }
-        Some(_) => default,
-    }
+    v.map_or(default, |v| safe_int(v, default))
 }
 
 /// Python `bool(v)` 真值判断对位（用于 integrate/enabled/auto_run 等开关值）。
@@ -2818,7 +2767,7 @@ pub fn install_llama(build_sel: &str, proxy: &str, channel: &str) -> Value {
         Some(llama_log_fn()),
         proxy,
         Some(stop),
-        EVENT_PUSH.read().unwrap().clone(),
+        event_push(),
         channel,
     );
     crate::services::gates::install_stop().reset();
@@ -2976,14 +2925,14 @@ pub fn llama_launch_plan() -> Option<Value> {
     let target = autostart_target();
     let mut params = autostart_params(&target);
     let already_running = st.get("running").and_then(Value::as_bool) == Some(true);
-    if already_running {
+    if already_running && st.get("port").is_some_and(py_truthy) {
         // 已在运行则沿用其端口（避免占位端口与实际不一致）
         if let Some(port) = st.get("port") {
             params["port"] = port.clone();
         }
     }
-    let port = safe_cfg_int(params.get("port"), 8080);
-    let parallel = safe_cfg_int(
+    let port = py_int_or(params.get("port"), 8080);
+    let parallel = py_int_or(
         params.get("parallel"),
         py_int(defaults().get("parallel"), 4),
     )
@@ -3007,11 +2956,10 @@ pub fn llama_launch_plan() -> Option<Value> {
     }))
 }
 
-/// int(params.get(key) or default)，非法回落 default（Python try/except int() 对位）。
-fn safe_cfg_int(v: Option<&Value>, default: i64) -> i64 {
+/// Python `int(v or default)`：假值回落 default，转换失败回落 default。
+fn py_int_or(v: Option<&Value>, default: i64) -> i64 {
     match v {
-        Some(Value::Number(n)) => n.as_i64().unwrap_or(default),
-        Some(Value::String(s)) => s.trim().parse().unwrap_or(default),
+        Some(v) if py_truthy(v) => safe_int_opt(Some(v)).unwrap_or(default),
         _ => default,
     }
 }
@@ -3028,7 +2976,7 @@ pub fn llama_settle(stop: &dyn CancelFlag) -> bool {
         if running && !starting {
             return true;
         }
-        if st.get("launch_failed").and_then(Value::as_bool) == Some(true) {
+        if st.get("launch_failed").is_some_and(py_truthy) {
             return false;
         }
         if !running && !starting {

@@ -6,7 +6,7 @@ mod ui_loader;
 
 use hammy_app::{shell, AppState};
 
-/// services 各模块 EventPush 的同构签名。
+/// 事件推送回调签名（`services::events::EventPush` 同构）。
 type EventPushFn = dyn Fn(&str, &[serde_json::Value]) + Send + Sync;
 
 /// 单实例守卫（Python `_ensure_single_instance` 逐分支对位；互斥按安装目录键控）。
@@ -141,11 +141,7 @@ fn main() {
                 std::sync::Arc::new(move |method: &str, args: &[serde_json::Value]| {
                     hammy_app::push_ui(&handle, method, args);
                 });
-            hammy_app::services::llama_cpp::set_event_push(Some(push.clone()));
-            hammy_app::services::transcribe::set_event_push(Some(push.clone()));
-            hammy_app::services::tagger::set_event_push(Some(push.clone()));
-            hammy_app::services::models_api::set_event_push(Some(push.clone()));
-            hammy_app::services::ort_embedding::set_event_push(Some(push.clone()));
+            hammy_app::services::events::set_event_push(Some(push));
             // 主窗口：visible(false) 建窗，shell::setup_shell 就绪后显示
             tauri::WebviewWindowBuilder::new(
                 app,

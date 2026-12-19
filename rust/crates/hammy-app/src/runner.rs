@@ -15,7 +15,7 @@ use hammy_engine::pipeline::BatchPipeline;
 use hammy_engine::similarity::{AtomicCancel, CancelFlag};
 use hammy_engine::subprocess::RealSubprocessRunner;
 use hammy_engine::term_recall::TermRecall;
-use hammy_engine::utils::py_decimal;
+use hammy_engine::utils::{py_decimal, py_trim, safe_float_opt};
 use hammy_engine::video::VideoMeta;
 
 use crate::log_bridge;
@@ -26,6 +26,7 @@ use crate::services::llama_integration;
 use crate::services::prompts;
 use crate::services::py_compat::{truthy, value_to_str};
 use crate::services::rename_aux::{AsrInjectWorker, TaggerInjectWorker};
+use crate::services::srt_translate::py_splitlines;
 use crate::services::workspace_paths::{nfo_dir, stable_id, tagger_tags_file, transcribe_srt_dir};
 use crate::services::workspace_service;
 use crate::services::workspace_store::{
@@ -36,39 +37,14 @@ use crate::services::workspace_store::{
 
 /// Python `int(d.get(key, default))` 容错。
 fn safe_int(d: &Value, key: &str, default: i64) -> i64 {
-    match d.get(key) {
-        None | Some(Value::Null) => default,
-        Some(Value::Number(n)) => n
-            .as_i64()
-            .or_else(|| n.as_f64().map(|f| f as i64))
-            .unwrap_or(default),
-        Some(Value::String(s)) => s.trim().parse::<i64>().unwrap_or(default),
-        Some(Value::Bool(b)) => {
-            if *b {
-                1
-            } else {
-                0
-            }
-        }
-        Some(_) => default,
-    }
+    d.get(key)
+        .map_or(default, |v| hammy_engine::utils::safe_int(v, default))
 }
 
 /// Python `float(d.get(key, default))` 容错。
 fn safe_float(d: &Value, key: &str, default: f64) -> f64 {
-    match d.get(key) {
-        None | Some(Value::Null) => default,
-        Some(Value::Number(n)) => n.as_f64().unwrap_or(default),
-        Some(Value::String(s)) => s.trim().parse::<f64>().unwrap_or(default),
-        Some(Value::Bool(b)) => {
-            if *b {
-                1.0
-            } else {
-                0.0
-            }
-        }
-        Some(_) => default,
-    }
+    d.get(key)
+        .map_or(default, |v| hammy_engine::utils::safe_float(v, default))
 }
 
 // ═══ 引擎配置装配（Python `build_engine_config` 对位） ════════════════
@@ -252,11 +228,10 @@ fn llama_vram_warning(on_log: &LogCb) {
 
 /// SRT 清洗为纯文本注入提示词（时间轴/序号行跳过，可选 [MM:SS]）。
 pub fn srt_to_text(srt_content: &str, inject_timestamps: bool) -> String {
-    // Python splitlines 等价
-    let raw: Vec<&str> = srt_content.lines().collect();
+    let raw = py_splitlines(srt_content);
     let mut lines: Vec<String> = Vec::new();
     for (i, line) in raw.iter().enumerate() {
-        let s = line.trim();
+        let s = py_trim(line.as_str());
         if s.is_empty() {
             continue;
         }
@@ -269,9 +244,8 @@ pub fn srt_to_text(srt_content: &str, inject_timestamps: bool) -> String {
             continue;
         }
         if s.chars().all(|c| py_decimal(c).is_some())
-            && !s.is_empty()
             && i + 1 < raw.len()
-            && raw[i + 1].trim().contains("-->")
+            && py_trim(raw[i + 1].as_str()).contains("-->")
         {
             continue;
         }
@@ -513,7 +487,7 @@ impl PipelineRunner {
                   title: &str,
                   plot: &str,
                   tags: &[String],
-                  thumb_lookup: Option<&HashMap<i64, hammy_engine::types::Frame>>| {
+                  thumb_frames: Option<&[hammy_engine::types::Frame]>| {
                 emit_file_done(
                     orig,
                     new_path,
@@ -522,7 +496,7 @@ impl PipelineRunner {
                     title,
                     plot,
                     tags,
-                    thumb_lookup,
+                    thumb_frames,
                     frame_time_tags,
                     &stop,
                     &progress_emit,
@@ -568,7 +542,7 @@ fn emit_file_done(
     title: &str,
     plot: &str,
     tags: &[String],
-    thumb_lookup: Option<&HashMap<i64, hammy_engine::types::Frame>>,
+    thumb_frames: Option<&[hammy_engine::types::Frame]>,
     frame_time_tags: i64,
     stop: &Arc<AtomicCancel>,
     progress: &Arc<Mutex<(i64, i64)>>,
@@ -613,10 +587,10 @@ fn emit_file_done(
             // 先于前端推送重生成缩略图：优先 thumb_time 匹配的缓存帧
             discovery::invalidate_thumbnail(&vid);
             let mut refreshed = false;
-            if let Some(lookup) = thumb_lookup {
+            if let Some(frames) = thumb_frames {
                 if let Some(sec) = thumb_time_seconds(thumb_time) {
-                    if let Some(f) = lookup.get(&sec) {
-                        if let Ok(jpeg) = base64_decode(&f.b64) {
+                    if let Some(f) = frames.iter().rev().find(|f| (f.ts + 0.5) as i64 == sec) {
+                        if let Ok(jpeg) = base64_decode(f.b64.as_str()) {
                             refreshed =
                                 discovery::generate_thumbnail_from_jpeg(&vid, &jpeg).is_some();
                         }
@@ -848,10 +822,15 @@ fn run_pipeline(
     }
     if tagger_active {
         // Python: threshold = min(1, max(0.1, float(threshold)))，异常回退 0.75
-        let threshold = tcfg
-            .get("threshold")
-            .and_then(Value::as_f64)
-            .map(|t| t.clamp(0.1, 1.0))
+        let threshold = safe_float_opt(tcfg.get("threshold"))
+            .map(|t| {
+                let hi = if t > 0.1 { t } else { 0.1 };
+                if hi < 1.0 {
+                    hi
+                } else {
+                    1.0
+                }
+            })
             .unwrap_or(0.75);
         aux_workers.push(Arc::new(TaggerInjectWorker {
             stop: stop.clone(),
@@ -1084,7 +1063,7 @@ fn run_pipeline(
                     "ok_count": stats.ok(),
                     "error_count": stats.error(),
                     "skipped_count": stats.skipped(),
-                    "cancelled_count": stats.to_summary(0.0).cancelled,
+                    "cancelled_count": stats.cancelled(),
                     "total": stats.total(),
                     "processed": progress.lock().unwrap().0,
                 }));

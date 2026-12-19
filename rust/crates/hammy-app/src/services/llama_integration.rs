@@ -2,6 +2,8 @@
 
 use serde_json::Value;
 
+use hammy_engine::utils::safe_int;
+
 use crate::services::config_store;
 
 /// Python: `DEFAULT_MODEL = "model"`（llama-server 接受任意 model 名）
@@ -75,7 +77,7 @@ pub fn ai_override() -> Option<Value> {
     };
     // Python 对位 model_cfg.get("port") or llama.get("port") or 8080
     let pick_port = |src: &Value| -> Option<i64> {
-        let n = py_int(src.get("port")?, 0);
+        let n = safe_int(src.get("port")?, 0);
         (n != 0).then_some(n)
     };
     let port: i64 = pick_port(&model_cfg)
@@ -93,11 +95,11 @@ pub fn ai_override() -> Option<Value> {
     // int() 失败回落默认 parallel（Python except (TypeError, ValueError)）
     let default_workers = crate::services::llama_cpp::defaults()
         .get("parallel")
-        .map(|v| py_int(v, 4))
+        .map(|v| safe_int(v, 4))
         .unwrap_or(4)
         .max(1);
     let workers = chosen
-        .map(|v| py_int(v, default_workers))
+        .map(|v| safe_int(v, default_workers))
         .unwrap_or(default_workers)
         .max(1);
     Some(serde_json::json!({
@@ -106,18 +108,6 @@ pub fn ai_override() -> Option<Value> {
         "base_url": format!("http://{host}:{port}/v1"),
         "ai_workers": workers,
     }))
-}
-
-/// Python `int(v)` 容错（TypeError/ValueError → default）。
-fn py_int(v: &Value, default: i64) -> i64 {
-    match v {
-        Value::Number(n) => n
-            .as_i64()
-            .or_else(|| n.as_f64().map(|f| f as i64))
-            .unwrap_or(default),
-        Value::String(s) => s.trim().parse::<i64>().unwrap_or(default),
-        _ => default,
-    }
 }
 
 #[cfg(test)]

@@ -286,6 +286,15 @@ fn scan_inner(
         .zip(sorted_surv.iter())
         .map(|(v, p)| (p.clone(), v))
         .collect();
+        let windows_by_path: HashMap<&str, Vec<Vec<FrameHash>>> = fpsf
+            .iter()
+            .map(|(p, m)| {
+                (
+                    p.as_str(),
+                    m.values().filter(|v| !v.is_empty()).cloned().collect(),
+                )
+            })
+            .collect();
 
         for (a, b) in &pairs {
             if !surv.contains(a) || !surv.contains(b) {
@@ -293,17 +302,9 @@ fn scan_inner(
             }
             let da = metas[a].duration;
             let db = metas[b].duration;
-            let fa: Vec<Vec<FrameHash>> = fpsf[a]
-                .values()
-                .filter(|v| !v.is_empty())
-                .cloned()
-                .collect();
-            let fb: Vec<Vec<FrameHash>> = fpsf[b]
-                .values()
-                .filter(|v| !v.is_empty())
-                .cloned()
-                .collect();
-            let Some(r2) = align(&fa, &fb, db - da, da, db, false, mode_cfg) else {
+            let fa = &windows_by_path[a.as_str()];
+            let fb = &windows_by_path[b.as_str()];
+            let Some(r2) = align(fa, fb, db - da, da, db, false, mode_cfg) else {
                 continue;
             };
             accepted.push((a.clone(), b.clone(), r2.clone()));
@@ -536,14 +537,18 @@ fn finalize(
     full_edges: &HashMap<(String, String), AlignResult>,
     preferred: &HashSet<String>,
 ) -> Vec<Value> {
-    let all_fp: HashMap<String, BTreeMap<usize, Vec<FrameHash>>> = cand
+    let all_fp: HashMap<String, Vec<Vec<FrameHash>>> = cand
         .iter()
         .filter_map(|p| {
             // Python `fpsf.get(p) or fps1.get(p)`：空 map 也回落
-            fpsf.get(p)
+            let m = fpsf
+                .get(p)
                 .filter(|m| !m.is_empty())
-                .or_else(|| fps1.get(p).filter(|m| !m.is_empty()))
-                .map(|m| (p.clone(), m.clone()))
+                .or_else(|| fps1.get(p).filter(|m| !m.is_empty()))?;
+            Some((
+                p.clone(),
+                m.values().filter(|v| !v.is_empty()).cloned().collect(),
+            ))
         })
         .collect();
     let scan_metas: HashMap<String, ScanMeta> = metas
@@ -632,18 +637,14 @@ fn finalize(
 fn member_aligns(
     m: &str,
     keeps: &[String],
-    all_fp: &HashMap<String, BTreeMap<usize, Vec<FrameHash>>>,
+    all_fp: &HashMap<String, Vec<Vec<FrameHash>>>,
     full_edges: &HashMap<(String, String), AlignResult>,
     metas: &HashMap<String, Meta>,
     mode_cfg: &ScanMode,
 ) -> bool {
-    let Some(fm) = all_fp.get(m).filter(|f| !f.is_empty()) else {
+    let Some(fm_windows) = all_fp.get(m).filter(|v| !v.is_empty()) else {
         return false;
     };
-    let fm_windows: Vec<Vec<FrameHash>> = fm.values().filter(|v| !v.is_empty()).cloned().collect();
-    if fm_windows.is_empty() {
-        return false;
-    }
     for k in keeps {
         if k == m {
             continue;
@@ -651,14 +652,12 @@ fn member_aligns(
         let r = match full_edges.get(&edge_key(m, k)) {
             Some(r) => Some(r.clone()),
             None => {
-                let Some(fk) = all_fp.get(k).filter(|f| !f.is_empty()) else {
+                let Some(fk_windows) = all_fp.get(k).filter(|v| !v.is_empty()) else {
                     continue;
                 };
-                let fk_windows: Vec<Vec<FrameHash>> =
-                    fk.values().filter(|v| !v.is_empty()).cloned().collect();
                 align(
-                    &fm_windows,
-                    &fk_windows,
+                    fm_windows,
+                    fk_windows,
                     metas[k].duration - metas[m].duration,
                     metas[m].duration,
                     metas[k].duration,

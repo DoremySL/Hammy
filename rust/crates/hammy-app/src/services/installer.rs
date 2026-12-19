@@ -14,7 +14,7 @@ use crate::services::py_compat::{display_basename, install_cancelled, tail_chars
 // ═══ 前端事件 seam ══════════════════════════════════════════════
 
 /// 前端事件推送 seam（services 层禁 tauri；对位 Python `js_pusher.push(name, *args)`）。
-pub type EventPush = Arc<dyn Fn(&str, &[Value]) + Send + Sync>;
+pub use crate::services::events::EventPush;
 
 // ═══ 诊断日志（Python `_dbg` 对位） ═════════════════════════════
 

@@ -82,7 +82,7 @@ fn py_trim(s: &str) -> &str {
 }
 
 /// Python 对位 `str.splitlines()`（Python 换行集切分；结尾换行不产生尾随空行）。
-fn py_splitlines(s: &str) -> Vec<String> {
+pub(crate) fn py_splitlines(s: &str) -> Vec<String> {
     let mut lines = Vec::new();
     let mut cur = String::new();
     let mut chars = s.chars().peekable();
@@ -518,17 +518,17 @@ fn translate_batch_with_retry(
         match outcome {
             Ok(trans_map) => {
                 if trans_map.len() == size {
-                    // Python 对位 [(' '.join(seg['text'].split()), ' '.join(trans_map.get(j+1, seg['text']).split())) for j, seg in enumerate(batch)][-2:]
-                    let mut full: Vec<(String, String)> = Vec::with_capacity(size);
-                    for (j, seg) in batch.iter().enumerate() {
+                    // Python 对位：成功批返回末尾 2 条 (原文, 译文) 作下一批上下文
+                    let start = size.saturating_sub(2);
+                    let mut ctx_out: BatchCtx = Vec::with_capacity(size - start);
+                    for (j, seg) in batch.iter().enumerate().skip(start) {
                         let src = seg.lock().unwrap_or_else(|e| e.into_inner()).text.clone();
                         let dst = trans_map
                             .get(&(j as i64 + 1))
                             .cloned()
-                            .unwrap_or(src.clone());
-                        full.push((collapse_spaces(&src), collapse_spaces(&dst)));
+                            .unwrap_or_else(|| src.clone());
+                        ctx_out.push((collapse_spaces(&src), collapse_spaces(&dst)));
                     }
-                    let ctx_out: BatchCtx = full.into_iter().rev().take(2).rev().collect();
                     apply_map(batch, &trans_map);
                     return Some(ctx_out);
                 }

@@ -282,16 +282,24 @@ impl TaggerInjectWorker {
             return false;
         }
         // Python: if not ctx.frames: ctx.complete_stage("tagger")——抽帧失败：无辅助标签
-        let frames = ctx
-            .frames
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-            .unwrap_or_default();
-        if frames.is_empty() {
+        let b64s: Option<Vec<String>> = {
+            let guard = ctx.frames.lock().unwrap_or_else(|e| e.into_inner());
+            let frames = guard.as_deref().unwrap_or(&[]);
+            if frames.is_empty() {
+                None
+            } else {
+                Some(
+                    crate::services::tagger::per_point_frames(frames)
+                        .into_iter()
+                        .map(|f| f.b64.clone())
+                        .collect(),
+                )
+            }
+        };
+        let Some(b64s) = b64s else {
             ctx.complete_stage("tagger");
             return true;
-        }
+        };
         // Python: while len(sent) >= self._PIPE_DEPTH: vr = stream.next_result(); …
         while sent.len() >= PIPE_DEPTH {
             let Some(vr) = stream.next_result() else {
@@ -299,11 +307,6 @@ impl TaggerInjectWorker {
             };
             self.record(&vr, sent, results, lib);
         }
-        // Python 对位：send 前经 tagger_mod.per_point_frames 每点位取首帧
-        let b64s: Vec<String> = crate::services::tagger::per_point_frames(&frames)
-            .iter()
-            .map(|f| f.b64.clone())
-            .collect();
         // Python: if not stream.send({"index": ctx.index, "name": name, "frames": [...]}): return
         if !stream.send(&json!({"index": ctx.index as i64, "name": name, "frames": b64s})) {
             return true;

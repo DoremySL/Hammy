@@ -61,21 +61,20 @@ fn _norm(path: &str) -> String {
     normcase_normpath(path)
 }
 
-/// Python 对位 `_dedup_sort_key`：(目录, 副本标记数, stem 长度, normcase 路径)。
-fn _dedup_sort_key(path: &str) -> (String, usize, usize, String) {
-    let p = _norm(path);
+/// Python 对位 `_dedup_sort_key` 前三段（p 已 norm）：(目录, 副本标记数, stem 长度)。
+fn _dedup_sort_key_parts(p: &str) -> (String, usize, usize) {
     // os.path.splitext(os.path.basename(p))[0]
-    let basename = splitext_stem(&p);
+    let basename = splitext_stem(p);
     let marker_count = copy_markers_re()
         .find_iter(&basename)
         .filter_map(Result::ok)
         .count();
-    let dirname = match std::path::Path::new(&p).parent() {
+    let dirname = match std::path::Path::new(p).parent() {
         Some(d) if d.as_os_str().is_empty() => String::new(),
         Some(d) => d.to_string_lossy().to_string(),
         None => String::new(),
     };
-    (dirname, marker_count, basename.chars().count(), p)
+    (dirname, marker_count, basename.chars().count())
 }
 
 /// os.path.splitext stem 语义（genericpath._splitext，忽略前导点）；与 `naming::path_stem`（pathlib 语义）在前导点名字上分叉。
@@ -147,29 +146,47 @@ pub fn find_duplicates(paths: &[String], preferred: Option<&HashSet<String>>) ->
         }
 
         for digest in hash_order {
-            let dup = &by_hash[&digest];
+            let Some(dup) = by_hash.remove(&digest) else {
+                continue;
+            };
             if dup.len() < 2 {
                 continue;
             }
-            let mut dup_sorted = dup.clone();
+            let mut keyed: Vec<((String, usize, usize), String, String)> = dup
+                .into_iter()
+                .map(|p| {
+                    let norm = _norm(&p);
+                    let key = _dedup_sort_key_parts(&norm);
+                    (key, norm, p)
+                })
+                .collect();
             // 排序键末位是 normcase 路径（唯一），全序无平局，稳定性不影响结果
-            dup_sorted.sort_by_key(|p| _dedup_sort_key(p));
-            let keeps: Vec<String> = dup_sorted
-                .iter()
-                .filter(|p| pref.contains(&_norm(p)))
-                .cloned()
-                .collect();
-            let keeps = if keeps.is_empty() {
-                vec![dup_sorted[0].clone()]
+            keyed.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+            let prefers_any = keyed.iter().any(|(_, norm, _)| pref.contains(norm));
+            let keeps: Vec<String>;
+            let remove: Vec<String>;
+            if prefers_any {
+                let mut keep_v = Vec::new();
+                let mut remove_v = Vec::new();
+                for (_, norm, p) in keyed {
+                    if pref.contains(&norm) {
+                        keep_v.push(p);
+                    } else {
+                        remove_v.push(p);
+                    }
+                }
+                keeps = keep_v;
+                remove = remove_v;
             } else {
-                keeps
-            };
-            // Python 对位 `p not in keeps`：按原始字符串值比较（非 normcase）
-            let remove: Vec<String> = dup_sorted
-                .iter()
-                .filter(|p| !keeps.contains(*p))
-                .cloned()
-                .collect();
+                let mut sorted: Vec<String> = keyed.into_iter().map(|(_, _, p)| p).collect();
+                let first = sorted.remove(0);
+                // Python 对位 `p not in keeps`：按原始字符串值比较
+                remove = sorted
+                    .into_iter()
+                    .filter(|p| p.as_str() != first.as_str())
+                    .collect();
+                keeps = vec![first];
+            }
             groups.push(DupGroup {
                 keeps,
                 remove,

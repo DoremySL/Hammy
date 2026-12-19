@@ -399,6 +399,8 @@ pub fn prune_missing_history() -> io::Result<Value> {
 
     let mut removed_thumbs = 0usize;
     let mut removed_nfos = 0usize;
+    let thumbs = thumb_dir();
+    let nfos = nfo_dir();
     for e in &removed_entries {
         // Python: vid = e.get("id") or ""；if vid: ...
         let Some(Value::String(vid)) = e.get("id") else {
@@ -407,14 +409,14 @@ pub fn prune_missing_history() -> io::Result<Value> {
         if vid.is_empty() {
             continue;
         }
-        let tp = thumb_dir().join(format!("{vid}.jpg"));
+        let tp = thumbs.join(format!("{vid}.jpg"));
         if tp.exists() {
             // Python: tp.unlink() except OSError: pass
             if fs::remove_file(&tp).is_ok() {
                 removed_thumbs += 1;
             }
         }
-        let nf = nfo_dir().join(format!("{vid}.nfo"));
+        let nf = nfos.join(format!("{vid}.nfo"));
         if nf.exists() && fs::remove_file(&nf).is_ok() {
             removed_nfos += 1;
         }
@@ -602,18 +604,22 @@ fn _json_stats(p: &Path) -> Value {
         return json!({"count": -1, "size": size});
     }
     let key = (p.to_string_lossy().into_owned(), st.modified().ok(), size);
-    let mut memo = memo_lock();
-    let cached = match memo.get(&key) {
-        Some(c) => *c,
+    let cached = {
+        let memo = memo_lock();
+        memo.get(&key).copied()
+    };
+    let cached = match cached {
+        Some(c) => c,
         None => {
             // Python: p.read_text(encoding="utf-8") 失败（OSError/ValueError）→ 0
             let cached = fs::read_to_string(to_long_path(p))
                 .map(|t| _count_top_level_keys(&t))
                 .unwrap_or(0);
+            let mut memo = memo_lock();
             if memo.len() > _JSON_COUNT_MEMO_MAX {
                 memo.clear();
             }
-            memo.insert(key.clone(), cached);
+            memo.insert(key, cached);
             cached
         }
     };

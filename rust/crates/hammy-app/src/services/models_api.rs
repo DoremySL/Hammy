@@ -10,26 +10,20 @@ use hammy_infra::downloader::{
     ProgressEvent, ProgressFn,
 };
 
+use crate::services::events::push_event;
 use crate::services::gates;
-
-// ═══ JS 推送 seam（Python `js_pusher` 对位） ═════════════════════
-
-/// JS 事件推送 seam：`(method, args)` → `window.__ui.method(...)`（Python `js_pusher.push` 对位）。
-pub type EventPush = Arc<dyn Fn(&str, &[Value]) + Send + Sync>;
 
 // ═══ 进程级状态（Python 模块级全局量对位） ═══════════════════════
 
 struct ModelState {
     /// 下载引擎（HTTP seam 可注入；锁只保护换装，调用不持锁）
     downloader: Mutex<Arc<Downloader>>,
-    event_push: Mutex<Option<EventPush>>,
 }
 
 fn state() -> &'static ModelState {
     static STATE: OnceLock<ModelState> = OnceLock::new();
     STATE.get_or_init(|| ModelState {
         downloader: Mutex::new(Arc::new(Downloader::new())),
-        event_push: Mutex::new(None),
     })
 }
 
@@ -40,22 +34,6 @@ fn downloader() -> Arc<Downloader> {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clone()
-}
-
-/// 注册/清除 JS 推送回调（Python `js_pusher.set_window` 的对位）。
-pub fn set_event_push(push: Option<EventPush>) {
-    *state().event_push.lock().unwrap_or_else(|e| e.into_inner()) = push;
-}
-
-fn push_event(method: &str, args: &[Value]) {
-    let push = state()
-        .event_push
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone();
-    if let Some(f) = push {
-        f(method, args);
-    }
 }
 
 // ═══ 工具函数 ═══════════════════════════════════════════════════
@@ -218,6 +196,7 @@ fn download_after_begin(source: &str, repo_id: &str, files: &[String]) -> Value 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::services::events::{set_event_push, EventPush};
     use hammy_engine::similarity::CancelFlag;
     use hammy_infra::downloader::{HttpRequest, HttpResponse, HttpSeamError};
     use std::path::Path;

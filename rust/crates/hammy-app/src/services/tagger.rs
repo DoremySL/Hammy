@@ -18,7 +18,7 @@ use hammy_engine::config::Config;
 use hammy_engine::dependencies::FFmpegTools;
 use hammy_engine::similarity::CancelFlag;
 use hammy_engine::subprocess::{register_subprocess, unregister_subprocess, RealSubprocessRunner};
-use hammy_engine::utils::{force_rmtree, safe_float, safe_int, to_long_path};
+use hammy_engine::utils::{force_rmtree, safe_float, safe_int, safe_int_opt, to_long_path};
 use hammy_engine::video::{probe_and_extract_point_keyframes, VideoCtx};
 use hammy_infra::downloader::{DownloadError, DownloadManager, Downloader, LogFn};
 use hammy_infra::gpu::{self, detect_gpu_cached, gpu_has_tensor_core, GpuInfo};
@@ -26,7 +26,8 @@ use hammy_infra::uv_env::{run_subprocess_streaming, venv_python_path, UvEnv};
 
 use crate::services::config_store::{load_tagger_config, update_tagger_config};
 use crate::services::env::{app_root, ffmpeg_exe, ffprobe_exe};
-use crate::services::installer::{ensure_module_venv, install_progress, EventPush, InstallSteps};
+use crate::services::events::{event_push, push_event, EventPush};
+use crate::services::installer::{ensure_module_venv, install_progress, InstallSteps};
 use crate::services::py_compat::{
     as_dyn_log, install_cancelled, tail_chars, trunc200, truthy, value_to_str,
 };
@@ -283,9 +284,6 @@ pub fn load_term_library_map() -> Option<HashMap<String, TermLibEntry>> {
     let mut mapping: Option<HashMap<String, TermLibEntry>> = None;
     // Python: data = read_json(TERM_LIBRARY_FILE, None)；items 为 list 才进入
     let data = crate::services::workspace_store::read_json(&path, Value::Null);
-    if !data.is_object() {
-        push_log("[词条检索] 词条库解析失败，本次不过滤降级为仅英文", "warn");
-    }
     let items = data.get("items").cloned().unwrap_or(Value::Null);
     if let Some(list) = items.as_array() {
         let mut lib: HashMap<String, TermLibEntry> = HashMap::new();
@@ -958,12 +956,12 @@ pub fn video_sampling_config() -> Config {
 }
 
 /// 每点位取首个存活帧。Python 对位 `per_point_frames`（公开，无 -1 特例）。
-pub fn per_point_frames(frames: &[hammy_engine::types::Frame]) -> Vec<hammy_engine::types::Frame> {
+pub fn per_point_frames(frames: &[hammy_engine::types::Frame]) -> Vec<&hammy_engine::types::Frame> {
     let mut picked = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for f in frames {
         if seen.insert(f.point_index) {
-            picked.push(f.clone());
+            picked.push(f);
         }
     }
     picked
@@ -987,7 +985,7 @@ pub fn extract_frames_for_tagger(
     let (_, frames) = probe_and_extract_point_keyframes(video_path, &cfg, stop, None, ctx)?;
     Ok(per_point_frames(&frames)
         .into_iter()
-        .map(|f| f.b64)
+        .map(|f| f.b64.clone())
         .collect())
 }
 
@@ -1483,19 +1481,6 @@ fn push_log(msg: &str, level: &str) {
     crate::services::llama_cpp::push_log(msg, level);
 }
 
-static EVENT_PUSH: std::sync::RwLock<Option<EventPush>> = std::sync::RwLock::new(None);
-
-fn push_event(method: &str, args: &[Value]) {
-    if let Some(p) = EVENT_PUSH.read().unwrap().as_ref() {
-        p(method, args);
-    }
-}
-
-/// tagger 编排层的事件推送（`setProgress` 等前端事件；`None` = 静默）。
-pub fn set_event_push(push: Option<EventPush>) {
-    *EVENT_PUSH.write().unwrap() = push;
-}
-
 fn tagger_log() -> LogFn {
     Arc::new(|m: &str| push_log(m, "info"))
 }
@@ -1672,7 +1657,7 @@ pub fn install_tagger(backend: &str) -> Value {
         crate::services::gates::download_controls(),
         Some(tagger_log()),
         Some(stop_ref),
-        EVENT_PUSH.read().unwrap().clone(),
+        event_push(),
     );
     if r.get("ok").and_then(Value::as_bool) == Some(true) {
         // Python `_auto_clean_uv_cache`：安装成功后自动清空 UV 包缓存
@@ -1979,14 +1964,8 @@ impl Pipeline<'_, '_> {
     /// Python 对位 `_record_result`（done 先自增；未知 index 不记录；错误条目记 error 形态）。
     fn record_result(&mut self, vr: Value) {
         self.done += 1;
-        // Python: vi = int(vr.get("index", -1))——浮点向零截断，非数值按 -1 处理
-        let vi = vr
-            .get("index")
-            .and_then(|v| match v {
-                Value::Number(n) => n.as_i64().or_else(|| n.as_f64().map(|f| f as i64)),
-                _ => None,
-            })
-            .unwrap_or(-1);
+        // Python: vi = int(vr.get("index", -1))——失败按 -1 处理
+        let vi = safe_int_opt(vr.get("index")).unwrap_or(-1);
         // Python: vid, name = sent.pop(vi, (None, f"视频{vi + 1}"))
         let Some((vid, name)) = sent_remove(&mut self.sent, vi) else {
             return;

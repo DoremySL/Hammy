@@ -1,7 +1,7 @@
 //! 启动期依赖检测与环境解析（Python gui_app/env.py 对位；Python 桌面栈专属项不移植）。
 
 use std::path::{Path, PathBuf};
-use std::sync::RwLock;
+use std::sync::{OnceLock, RwLock};
 
 use serde_json::{json, Value};
 
@@ -15,6 +15,7 @@ use crate::services::workspace_store::read_json_cached;
 // ── 应用根目录 ──
 
 static APP_ROOT_OVERRIDE: RwLock<Option<PathBuf>> = RwLock::new(None);
+static DEFAULT_APP_ROOT: OnceLock<PathBuf> = OnceLock::new();
 
 /// 应用根目录（Python `env.APP_ROOT` 对位；Rust 取 exe 所在目录）。
 pub fn app_root() -> PathBuf {
@@ -22,10 +23,15 @@ pub fn app_root() -> PathBuf {
     if let Some(root) = guard.as_ref() {
         return root.clone();
     }
-    std::env::current_exe()
-        .ok()
-        .and_then(|exe| exe.parent().map(Path::to_path_buf))
-        .unwrap_or_else(|| PathBuf::from("."))
+    drop(guard);
+    DEFAULT_APP_ROOT
+        .get_or_init(|| {
+            std::env::current_exe()
+                .ok()
+                .and_then(|exe| exe.parent().map(Path::to_path_buf))
+                .unwrap_or_else(|| PathBuf::from("."))
+        })
+        .clone()
 }
 
 /// 测试专用：覆盖应用根目录，并同步清空解析缓存。

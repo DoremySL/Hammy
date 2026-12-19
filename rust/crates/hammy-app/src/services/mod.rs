@@ -7,6 +7,7 @@ pub mod config_store;
 pub mod constants;
 pub mod discovery;
 pub mod env;
+pub mod events;
 pub mod gates;
 pub mod installer;
 pub mod llama_cpp;

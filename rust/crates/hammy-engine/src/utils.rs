@@ -586,6 +586,41 @@ pub fn normcase_normpath(path: &str) -> String {
     normcase(&normpath(path))
 }
 
+/// Python `str(Path(...))`（Windows）对位：分隔符统一 `\`、去 `.` 组件、盘符根保留。
+pub fn py_path_str(p: &Path) -> String {
+    use std::path::Component;
+    let comps: Vec<Component<'_>> = p.components().collect();
+    if let [Component::CurDir] = comps[..] {
+        return ".".to_string();
+    }
+    let mut out = String::new();
+    let mut after_prefix = false;
+    for c in comps {
+        match c {
+            Component::Prefix(pre) => {
+                out.push_str(pre.as_os_str().to_string_lossy().as_ref());
+                after_prefix = true;
+            }
+            Component::RootDir => {
+                out.push('\\');
+                after_prefix = false;
+            }
+            Component::CurDir => {}
+            Component::ParentDir | Component::Normal(_) => {
+                if !out.is_empty() && !out.ends_with('\\') && !after_prefix {
+                    out.push('\\');
+                }
+                out.push_str(c.as_os_str().to_string_lossy().as_ref());
+                after_prefix = false;
+            }
+        }
+    }
+    if out.is_empty() {
+        out.push('.');
+    }
+    out
+}
+
 // ═══ 文本 / 错误检测 ═══════════════════════════════════════════
 
 /// 终端分隔线。

@@ -1,7 +1,7 @@
 //! workspace_paths — 工作区路径与稳定 ID（Python `gui_app/workspace_paths.py` 对位）。
 
 use std::path::PathBuf;
-use std::sync::RwLock;
+use std::sync::{OnceLock, RwLock};
 
 use hammy_engine::utils::normcase_normpath;
 use md5::Digest;
@@ -9,16 +9,22 @@ use md5::Digest;
 /// workspace 根目录 override（Python 测试 patch 常量的对位 seam）。
 static WORKSPACE_ROOT_OVERRIDE: RwLock<Option<PathBuf>> = RwLock::new(None);
 
+static DEFAULT_WORKSPACE_ROOT: OnceLock<PathBuf> = OnceLock::new();
+
 /// workspace 根目录 override 为 None 时的默认值：`current_exe()` 父目录 + `_workspace`。
 fn default_workspace_root() -> PathBuf {
-    std::env::current_exe()
-        .ok()
-        .and_then(|exe| exe.parent().map(|d| d.to_path_buf()))
-        .unwrap_or_else(|| std::env::current_dir().unwrap_or_default())
-        .join("_workspace")
+    DEFAULT_WORKSPACE_ROOT
+        .get_or_init(|| {
+            std::env::current_exe()
+                .ok()
+                .and_then(|exe| exe.parent().map(|d| d.to_path_buf()))
+                .unwrap_or_else(|| std::env::current_dir().unwrap_or_default())
+                .join("_workspace")
+        })
+        .clone()
 }
 
-/// Python 对位模块常量 `WORKSPACE_DIR`（每次调用重算，尊重 override）。
+/// Python 对位模块常量 `WORKSPACE_DIR`（尊重 override，默认值缓存）。
 pub fn workspace_root() -> PathBuf {
     let guard = WORKSPACE_ROOT_OVERRIDE
         .read()

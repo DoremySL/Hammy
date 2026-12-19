@@ -10,6 +10,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine as _;
 use serde_json::{json, Map, Value};
 
 use hammy_engine::collector::{is_mpeg_ts, is_video_file, py_norm_input};
@@ -524,9 +526,11 @@ struct ProbeState {
     loaded: bool,
     dirty: bool,
     last_flush: f64,
+    epoch: u64, // 清空代次
 }
 
 static PROBE: LazyLock<Mutex<ProbeState>> = LazyLock::new(|| Mutex::new(ProbeState::default()));
+static PROBE_LOAD_LOCK: Mutex<()> = Mutex::new(()); // 首次加载串行
 
 fn probe_lock() -> MutexGuard<'static, ProbeState> {
     PROBE.lock().unwrap_or_else(|e| e.into_inner())
@@ -541,17 +545,29 @@ pub fn probe_video(path: &str) -> Value {
     let key = _norm(path);
     // stat 失败（OSError）→ (0, 0)，继续走缓存比对（Python 同款）
     let (mtime, size) = stat_mtime_size(Path::new(path));
-    {
-        let mut st = probe_lock();
-        if !st.loaded {
+    if !probe_lock().loaded {
+        let _load_guard = PROBE_LOAD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let epoch = {
+            let st = probe_lock();
+            (!st.loaded).then_some(st.epoch)
+        };
+        if let Some(epoch) = epoch {
             // read_json(PROBE_CACHE_FILE, {}) 后 merge 进内存（Python dict.update 对位）；
             // 非 object 的损坏形态 Python 会抛 TypeError，此处宽松为空
             let disk = read_json(&probe_cache_file(), json!({}));
-            if let Value::Object(m) = disk {
-                st.mem.extend(m);
+            let mut st = probe_lock();
+            if !st.loaded {
+                if st.epoch == epoch {
+                    if let Value::Object(m) = disk {
+                        st.mem.extend(m);
+                    }
+                }
+                st.loaded = true;
             }
-            st.loaded = true;
         }
+    }
+    {
+        let st = probe_lock();
         // 命中条件：mtime+size 相等 且 duration 真值
         let hit = st.mem.get(&key).is_some_and(|ent| {
             num_eq(ent.get("mtime"), mtime as f64)
@@ -653,6 +669,7 @@ pub fn clear_probe_cache() {
         let mut st = probe_lock();
         st.mem.clear();
         st.dirty = false;
+        st.epoch = st.epoch.wrapping_add(1);
     }
     let _ = fs::remove_file(to_long_path(probe_cache_file()));
 }
@@ -918,7 +935,7 @@ pub fn generate_thumbnail_from_jpeg(vid: &str, jpeg: &[u8]) -> Option<String> {
     // 原子写入磁盘缓存（tmp + os.replace，失败按 OSError: pass 吞掉）
     let tmp = cache.with_extension("jpg.tmp");
     let _ = write_then_replace(&tmp, &cache, &data);
-    let url = format!("data:image/jpeg;base64,{}", b64_encode(&data));
+    let url = format!("data:image/jpeg;base64,{}", STANDARD.encode(&data));
     thumb_lru_put(vid, &url);
     Some(url)
 }
@@ -942,7 +959,7 @@ pub fn generate_thumbnail_with_max_side(path: &str, vid: &str, max_side: u32) ->
         if let Ok(data) = fs::read(to_long_path(&cache)) {
             if data.starts_with(&[0xff, 0xd8]) {
                 // JPEG 魔数校验
-                let url = format!("data:image/jpeg;base64,{}", b64_encode(&data));
+                let url = format!("data:image/jpeg;base64,{}", STANDARD.encode(&data));
                 thumb_lru_put(vid, &url);
                 return Some(url);
             }
@@ -989,7 +1006,7 @@ pub fn generate_thumbnail_with_max_side(path: &str, vid: &str, max_side: u32) ->
                 // 原子写入磁盘缓存（tmp + os.replace，避免并发写出截断 JPEG）
                 let tmp = cache.with_extension("jpg.tmp"); // with_suffix(".jpg.tmp") 对位
                 let _ = write_then_replace(&tmp, &cache, &out);
-                let url = format!("data:image/jpeg;base64,{}", b64_encode(&out));
+                let url = format!("data:image/jpeg;base64,{}", STANDARD.encode(&out));
                 thumb_lru_put(vid, &url);
                 return Some(url);
             }
@@ -998,43 +1015,10 @@ pub fn generate_thumbnail_with_max_side(path: &str, vid: &str, max_side: u32) ->
     None
 }
 
-/// tmp 写入 + `os.replace` 原子替换（Windows std::fs::rename 自带覆盖语义；
-/// rename 失败清目标重试一次，与 workspace_store 同款兜底）。
+/// tmp 写入 + `os.replace` 原子替换。
 fn write_then_replace(tmp: &Path, dst: &Path, data: &[u8]) -> io::Result<()> {
     fs::write(to_long_path(tmp), data)?;
-    match fs::rename(to_long_path(tmp), to_long_path(dst)) {
-        Ok(()) => Ok(()),
-        Err(_) => {
-            let _ = fs::remove_file(to_long_path(dst));
-            fs::rename(to_long_path(tmp), to_long_path(dst))
-        }
-    }
-}
-
-/// 标准字母表 base64 编码（Python `base64.b64encode` 对位，带 `=` 填充）。
-/// hammy-app 未依赖 base64 crate，内联实现（RFC 4648 向量单测锁定）。
-fn b64_encode(data: &[u8]) -> String {
-    const TBL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
-    for chunk in data.chunks(3) {
-        let b0 = chunk[0] as u32;
-        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
-        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
-        let n = (b0 << 16) | (b1 << 8) | b2;
-        out.push(TBL[(n >> 18) as usize & 63] as char);
-        out.push(TBL[(n >> 12) as usize & 63] as char);
-        out.push(if chunk.len() > 1 {
-            TBL[(n >> 6) as usize & 63] as char
-        } else {
-            '='
-        });
-        out.push(if chunk.len() > 2 {
-            TBL[n as usize & 63] as char
-        } else {
-            '='
-        });
-    }
-    out
+    fs::rename(to_long_path(tmp), to_long_path(dst))
 }
 
 // ═══ 扫描入口 ══════════════════════════════════════════════════
@@ -1494,18 +1478,7 @@ mod tests {
         crate::services::workspace_store::save_manifest(data).unwrap();
     }
 
-    // ═══ b64 / LRU（自实现原语）═══
-
-    #[test]
-    fn b64_encode_rfc4648_vectors() {
-        assert_eq!(b64_encode(b""), "");
-        assert_eq!(b64_encode(b"f"), "Zg==");
-        assert_eq!(b64_encode(b"fo"), "Zm8=");
-        assert_eq!(b64_encode(b"foo"), "Zm9v");
-        assert_eq!(b64_encode(b"foob"), "Zm9vYg==");
-        assert_eq!(b64_encode(b"fooba"), "Zm9vYmE=");
-        assert_eq!(b64_encode(b"foobar"), "Zm9vYmFy");
-    }
+    // ═══ LRU ═══
 
     #[test]
     fn thumb_lru_put_get_evict_and_refresh() {
@@ -2240,7 +2213,10 @@ mod tests {
             }
         }
         let url = url.unwrap();
-        assert_eq!(url, format!("data:image/jpeg;base64,{}", b64_encode(JPEG)));
+        assert_eq!(
+            url,
+            format!("data:image/jpeg;base64,{}", STANDARD.encode(JPEG))
+        );
         assert_eq!(calls.len(), 2);
         assert_eq!(calls[1], expected_ffmpeg);
 

@@ -18,7 +18,7 @@ use crate::failed::move_with_companion;
 use crate::naming::{CollisionStatus, resolve_collision};
 use crate::similarity::{AtomicCancel, CancelFlag};
 use crate::utils::{
-    is_junction, normcase_normpath, path_exists, path_stat, rename_file, to_long_path,
+    is_junction, normcase_normpath, path_exists, path_stat, py_path_str, rename_file, to_long_path,
 };
 
 const _SKIP_DIRS: [&str; 2] = ["_failed", DUPLICATES_DIR];
@@ -368,17 +368,15 @@ impl FormatFixer {
     pub fn detect_video(&self, tools: &FFmpegTools, path: &str) -> DetectResult {
         let p = Path::new(path);
         let mut out = DetectResult {
-            path: p.to_string_lossy().to_string(),
+            path: py_path_str(p),
             name: p
                 .file_name()
                 .map(|n| n.to_string_lossy().to_string())
                 .unwrap_or_default(),
             dir: p
                 .parent()
-                .map(|d| d.to_string_lossy().to_string())
-                // Python 对位 str(p.parent)：顶层相对路径得 "."
-                .map(|d| if d.is_empty() { ".".to_string() } else { d })
-                .unwrap_or_default(),
+                .map(py_path_str)
+                .unwrap_or_else(|| py_path_str(p)),
             size: 0,
             ok: false,
             ext: None,

@@ -255,8 +255,7 @@ fn exact_hit(hay: &str, pat: &str) -> bool {
 }
 
 /// Python 对位 flex 正则 `(?<![a-z0-9])c1[\s_-]*c2…cn(?![a-z0-9])` 的 search（线性扫描与正则回溯逐例等价）。
-fn flex_hit(hay: &str, pat: &[char]) -> bool {
-    let chars: Vec<char> = hay.chars().collect();
+fn flex_hit(chars: &[char], pat: &[char]) -> bool {
     let n = chars.len();
     for (i, &c) in chars.iter().enumerate() {
         if c != pat[0] {
@@ -321,7 +320,7 @@ fn cjk_hit(hay: &str, pat: &str) -> bool {
 }
 
 /// 任一匹配目标两级命中即召回：精确 → 紧凑（Python `TermRecall._match` 对位）。
-fn match_entry(e: &Entry, hay_n: &str, hay_c: &str) -> Option<MatchKind> {
+fn match_entry(e: &Entry, hay_n: &str, hay_c: &str, hay_chars: &[char]) -> Option<MatchKind> {
     for t in &e.targets {
         // Python 对位 `t.norm in hay_n and (t.exact_re is None or t.exact_re.search(hay_n))`
         let exact = match t.exact_kind {
@@ -331,7 +330,9 @@ fn match_entry(e: &Entry, hay_n: &str, hay_c: &str) -> Option<MatchKind> {
         if exact {
             return Some(MatchKind::Exact);
         }
-        if !t.compact.is_empty() && hay_c.contains(&t.compact) && flex_hit(hay_n, &t.compact_chars)
+        if !t.compact.is_empty()
+            && hay_c.contains(&t.compact)
+            && flex_hit(hay_chars, &t.compact_chars)
         {
             return Some(MatchKind::Compact);
         }
@@ -524,10 +525,11 @@ impl TermRecall {
         }
         let hay_n = norm(&join_parts(parts));
         let hay_c = compact_of_norm(&hay_n);
+        let hay_chars: Vec<char> = hay_n.chars().collect();
 
         let mut hits: Vec<(f64, usize, &Entry)> = Vec::new();
         for e in &self.entries {
-            if let Some(kind) = match_entry(e, &hay_n, &hay_c) {
+            if let Some(kind) = match_entry(e, &hay_n, &hay_c, &hay_chars) {
                 hits.push((kind.score(), e.idx, e));
             }
         }

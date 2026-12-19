@@ -300,6 +300,13 @@ impl PipelineStats {
         self.inner.lock().unwrap_or_else(|e| e.into_inner()).skipped
     }
 
+    pub fn cancelled(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .cancelled
+    }
+
     /// 熔断标志读取（测试断言用；生产由 to_summary 经内部字段输出）。
     #[cfg(test)]
     pub fn ai_tripped(&self) -> bool {
