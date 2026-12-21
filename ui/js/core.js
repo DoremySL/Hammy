@@ -127,7 +127,7 @@ const state = {
   transcribeEnabled: false,
   transcribeModel: 'whisper-turbo',  // 当前右键转写模型 key（sensevoice 时禁用导出字幕）
   ragVecEnabled: false,
-  thumbOptimize: true,
+  thumbOptimize: false,
   gpuBusy: false,
   installing: false,
   taggerTaggedIds: new Set(),

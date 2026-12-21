@@ -986,7 +986,8 @@ class ExperimentalMixin:
                 try:
                     translate_srt_file(src, dest, api_key, base_url, model,
                                        workers=workers, log_fn=_push_log,
-                                       stop_event=_gpu_stop_event)
+                                       stop_event=_gpu_stop_event,
+                                       prompt_language=cfg.get("prompt_language", "zh"))
                     exported += 1
                     _push_log(f"  [{idx+1}/{total}] {name} — 已导出 {Path(dest).name}")
                 except TranslationCancelled:

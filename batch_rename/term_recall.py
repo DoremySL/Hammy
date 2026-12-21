@@ -16,11 +16,19 @@ _CJK_CHARS = r"\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\u3005"
 _FIELD_SEP = "\x00"
 
 # 全分组共用注入头
-_LITERAL_HEADER = ("【词条参考】\n以下为词条库检索结果：前段是视觉模型确认的识别项（按置信度降序），"
-                   "后段为根据视频信息检索的参考词条。词条仅用于辅助识别与命名："
-                   "角色/IP 等专名可采用词条中的中文名写法：")
-_CAND_HEADER = ("【词条参考·召回候选】\n以下为根据首轮分析结果与视频信息从词条库检索的参考词条，"
-                "可能包含与画面无关的条目，仅作识别与命名参考：")
+_LITERAL_HEADER = {
+    "zh": ("【词条参考】\n以下为词条库检索结果（前段为视觉模型高置信度识别项，后段为元数据匹配候选）。"
+           "仅在画面或上下文明确印证时用于规范角色/IP/专名的中文写法；严禁硬塞无关词条："),
+    "en": ("[Term Reference]\nGlossary matches below (visual-model detections by confidence first, "
+           "metadata matches second). Use only to standardize Simplified Chinese names for confirmed "
+           "characters/IPs/proper nouns; never force irrelevant terms into output:"),
+}
+_CAND_HEADER = {
+    "zh": "【词条参考·召回候选】\n以下为召回的候选词条（可能含无关噪音），仅作识别与中文专名标准化参考：",
+    "en": ("[Term Reference · Recalled Candidates]\nRetrieved candidate terms below "
+           "(may include irrelevant noise); use strictly as reference for recognition and "
+           "Chinese name standardization:"),
+}
 
 def _norm(s: Any) -> str:
     """规范化：全角→半角、小写、分隔符（空格/_/-）统一为单空格。"""
@@ -75,7 +83,7 @@ class TermRecall:
 
     def __init__(self, items: Any, top_k: int = 40, dense=None,
                  vec_threshold: float = 0.45, vec_top_n: int = 20,
-                 mode: str = "off"):
+                 mode: str = "off", prompt_language: str = "zh"):
         """mode：off / on（字面召回）/ enhanced（追加向量召回，dense 缺失等同 on）；非法值按 off。"""
         norm_items: List[Dict[str, str]] = []
         if isinstance(items, list):
@@ -96,6 +104,7 @@ class TermRecall:
         self.dense = dense
         self.vec_threshold = max(0.0, min(1.0, float(vec_threshold if vec_threshold is not None else 0.45)))
         self.vec_top_n = max(1, int(vec_top_n or 0))
+        self.prompt_language = "en" if str(prompt_language or "").strip().lower() == "en" else "zh"
         self._dense_built = False
         self._dense_lock = threading.Lock()
 
@@ -139,7 +148,7 @@ class TermRecall:
             items.append(it)
         if not items:
             return "", []
-        return build_section(items, _LITERAL_HEADER), [it["keyword"] for it in items]
+        return build_section(items, _LITERAL_HEADER[self.prompt_language]), [it["keyword"] for it in items]
 
     def recall_dense(self, parts: Dict[str, str],
                      exclude: Any = (),
@@ -212,4 +221,4 @@ class TermRecall:
 
     def build_candidates_section(self, candidates: List[Dict[str, str]]) -> str:
         """候选条目 → 第二轮提示词段落。"""
-        return build_section(candidates, _CAND_HEADER)
+        return build_section(candidates, _CAND_HEADER[self.prompt_language])

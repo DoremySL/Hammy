@@ -127,7 +127,7 @@ fn dispatch(
             Ok(runner::export_nfo_batch(&vids))
         }
         // ── 提示词预设 / 词条检索（ConfigPresetMixin 对位） ──
-        "list_presets" => Ok(services::prompts::list_presets()),
+        "list_presets" => Ok(services::prompts::list_presets(None)),
         "get_active_preset" => Ok(services::prompts::get_active(false)),
         "get_prompts_page" => Ok(services::prompts::get_prompts_page()),
         "get_preset" => {

@@ -424,7 +424,7 @@ pub fn install_dependencies(
     if let Err(e) = std::fs::create_dir_all(to_long_path(transcribe_dir())) {
         return json!({"ok": false, "error": format!("创建目录失败: {e}")});
     }
-    let steps = InstallSteps::new(4, events);
+    let steps = InstallSteps::new(4, None, events);
     let dyn_log = as_dyn_log(&log_fn);
     let dbg = crate::services::installer::dbg_logger();
 
@@ -2071,6 +2071,9 @@ pub fn export_srt_translated(items: &[(String, String)]) -> Value {
                 workers,
                 Some(&|m: &str| push_log(m, "info")),
                 Some(crate::services::gates::gpu_stop() as &dyn CancelFlag),
+                cfg.get("prompt_language")
+                    .and_then(Value::as_str)
+                    .unwrap_or("zh"),
             ) {
                 Ok(()) => {
                     exported += 1;

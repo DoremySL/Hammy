@@ -144,18 +144,34 @@ pub fn push_install_progress(events: Option<&EventPush>, pct: f64) {
     push("installProgress", &[Value::from(rounded)]);
 }
 
-/// Python 对位 `InstallSteps`：`push(step, frac)` → `((step-1)+frac)/total*100`。
+/// Python 对位 `InstallSteps`：按步骤权重映射进度区间（默认等分）。
 #[derive(Clone)]
 pub struct InstallSteps {
     total: usize,
+    /// 各步累计结束比例（归一化到 [0,1]）
+    ends: Vec<f64>,
     events: Option<EventPush>,
 }
 
 impl InstallSteps {
-    /// Python `InstallSteps(total)`；`total` 下限 1（Python `max(1, total)`）。
-    pub fn new(total: usize, events: Option<EventPush>) -> Self {
+    /// Python `InstallSteps(total, weights=None)`；`total` 下限 1（Python `max(1, total)`）。
+    pub fn new(total: usize, weights: Option<&[f64]>, events: Option<EventPush>) -> Self {
+        let total = total.max(1);
+        let weights: Vec<f64> = match weights {
+            Some(w) if !w.is_empty() => w.iter().copied().take(total).collect(),
+            _ => vec![1.0; total],
+        };
+        let sum: f64 = weights.iter().sum();
+        let total_w = if sum == 0.0 { 1.0 } else { sum };
+        let mut ends = Vec::with_capacity(total);
+        let mut acc = 0.0;
+        for w in weights {
+            acc += w;
+            ends.push(acc / total_w);
+        }
         Self {
-            total: total.max(1),
+            total,
+            ends,
             events,
         }
     }
@@ -164,10 +180,9 @@ impl InstallSteps {
     pub fn push(&self, step: usize, frac: f64) {
         let step = step.clamp(1, self.total);
         let frac = frac.clamp(0.0, 1.0);
-        push_install_progress(
-            self.events.as_ref(),
-            ((step - 1) as f64 + frac) / self.total as f64 * 100.0,
-        );
+        let start = if step > 1 { self.ends[step - 2] } else { 0.0 };
+        let end = self.ends.get(step - 1).copied().unwrap_or(1.0);
+        push_install_progress(self.events.as_ref(), (start + (end - start) * frac) * 100.0);
     }
 }
 
@@ -240,7 +255,7 @@ mod tests {
     #[test]
     fn install_steps_sequence() {
         let sink = Arc::new(Mutex::new(Vec::new()));
-        let steps = InstallSteps::new(4, Some(mock_events(&sink)));
+        let steps = InstallSteps::new(4, None, Some(mock_events(&sink)));
         steps.push(1, 0.0); // 0
         steps.push(2, 0.0); // 25
         steps.push(2, 0.5); // 37.5
@@ -262,7 +277,7 @@ mod tests {
     #[test]
     fn install_steps_clamping() {
         let sink = Arc::new(Mutex::new(Vec::new()));
-        let steps = InstallSteps::new(4, Some(mock_events(&sink)));
+        let steps = InstallSteps::new(4, None, Some(mock_events(&sink)));
         steps.push(0, 0.0); // step → 1 → 0
         steps.push(99, 0.0); // step → 4 → 75
         steps.push(2, -1.0); // frac → 0 → 25
@@ -276,7 +291,7 @@ mod tests {
         assert_eq!(pcts, [0.0, 75.0, 25.0, 50.0]);
 
         let sink2 = Arc::new(Mutex::new(Vec::new()));
-        let single = InstallSteps::new(0, Some(mock_events(&sink2))); // total → 1
+        let single = InstallSteps::new(0, None, Some(mock_events(&sink2))); // total → 1
         single.push(3, 1.0); // ((1-1)+1)/1*100 = 100
         assert_eq!(sink2.lock().unwrap()[0].1[0].as_f64().unwrap(), 100.0);
     }
@@ -285,7 +300,7 @@ mod tests {
     #[test]
     fn install_progress_silent_without_sink() {
         push_install_progress(None, 50.0);
-        let steps = InstallSteps::new(4, None);
+        let steps = InstallSteps::new(4, None, None);
         steps.push(2, 0.5);
     }
 

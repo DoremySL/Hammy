@@ -22,8 +22,26 @@ const RETRY_SIZES: [usize; 2] = [16, 8];
 /// 单次请求超时（秒）；翻译任务专用，不读取设置页 ai_timeout 等配置。Python 对位 `_REQUEST_TIMEOUT = 60`。
 pub const REQUEST_TIMEOUT: u64 = 60;
 
-/// 系统提示词。Python 对位 `_SYSTEM_PROMPT`（逐字保留，含全角引号）。
-pub const SYSTEM_PROMPT: &str = "你是一个字幕翻译专家。用户会提供语音转写生成的带编号字幕文本，你必须逐行翻译为简体中文（必须使用简体字，禁止使用繁体字）。\n翻译要求：\n1. 忠实准确，允许直白或粗俗的描述，不删减、不回避，保持作品原貌。\n2. 修正转写错误的部分，译文口语自然、简短，适合屏幕显示，符合中文表达习惯。\n3. 人名、地名等专有名词前后译法保持一致。\n4. 每行独立翻译，不合并、不拆分、不调换顺序；即使某行很短或只是语气词，也必须翻译，不得跳过。\n输出格式：\n1. 每行输入对应一行输出，保持编号和行数完全一致\n2. 将翻译结果包裹在 <textarea> 标签内输出\n3. 标签内只输出“编号. 翻译”格式，不要添加解释或注释";
+/// 系统提示词（中/英）。Python 对位 `_SYSTEM_PROMPT`。
+pub const SYSTEM_PROMPT_ZH: &str = "你是专业字幕翻译专家，将带编号的语音转写文本逐行译为自然口语化的简体中文（严禁繁体字）。\n要求：\n1. 忠实原貌，允许直白或粗俗表达，不删减不回避；\n2. 结合语境修正明显转写错词，译文简短适合屏幕显示；\n3. 专名与称呼结合上文保持前后一致；\n4. 严禁合并、拆分、调换或跳过任何行（含极短句与语气词）。\n输出格式：\n1. 行数与编号 1~n 必须与输入完全一致；\n2. 全部结果包裹在 <textarea>...</textarea> 内；\n3. 每行仅输出“编号. 译文”，不要原文、注释或多余文字。";
+pub const SYSTEM_PROMPT_EN: &str = "You are a subtitle translator. Translate the numbered ASR lines line by line into natural, concise Simplified Chinese (Traditional Chinese is forbidden).\nRules:\n1. Stay faithful—preserve blunt or explicit phrasing without censoring or omitting;\n2. Fix obvious ASR errors via context; keep lines short for on-screen reading;\n3. Keep proper nouns and terms consistent with prior context;\n4. Never merge, split, reorder, or skip any line (including short fragments or interjections).\nOutput format:\n1. Match the exact input line count and numbering (1 to n);\n2. Wrap all output inside <textarea>...</textarea>;\n3. Output strictly \"Number. Translation\" per line, with no source text or commentary.";
+
+/// Python 对位 `_CONTEXT_HEADER` / `_TRANSLATE_HEADER`。
+const CONTEXT_HEADER_ZH: &str = "### 上文参考（仅作语境与译名参考，勿翻译或输出）：";
+const CONTEXT_HEADER_EN: &str = "### Prior Context (reference only; do NOT translate or output):";
+const TRANSLATE_HEADER_ZH: &str =
+    "### 请逐行翻译（共 {n} 行，编号 1~{n}，结果用 <textarea> 包裹）：";
+const TRANSLATE_HEADER_EN: &str =
+    "### Translate line by line ({n} lines, numbered 1~{n}; wrap in <textarea>, output Simplified Chinese):";
+
+/// Python 对位 `_norm_language`。
+fn norm_language(value: &str) -> &'static str {
+    if value.trim().to_lowercase() == "en" {
+        "en"
+    } else {
+        "zh"
+    }
+}
 
 /// Python 对位 `_TEMPERATURE = 0.2`（翻译用低温：输出更稳定、措辞更一致）。
 pub const TEMPERATURE: f64 = 0.2;
@@ -206,14 +224,19 @@ struct CallCtx {
 }
 
 /// 调用 OpenAI 兼容 API（同步），参数用本模块专用常量；Python 对位 `_call_ai`。
-fn call_ai(ctx: &CallCtx, prompt: &str) -> Result<String, AiError> {
+fn call_ai(ctx: &CallCtx, prompt: &str, prompt_language: &str) -> Result<String, AiError> {
+    let system_prompt = if norm_language(prompt_language) == "en" {
+        SYSTEM_PROMPT_EN
+    } else {
+        SYSTEM_PROMPT_ZH
+    };
     // 请求体按 Python kwargs 构造序插入（timeout 不进请求体）
     let mut body = Map::new();
     body.insert("model".into(), json!(ctx.model));
     body.insert(
         "messages".into(),
         json!([
-            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "system", "content": system_prompt},
             {"role": "user", "content": prompt},
         ]),
     );
@@ -269,18 +292,34 @@ fn describe_error(e: &AiError) -> (String, bool) {
 // ═══ 提示词构建 & 响应解析 ═══════════════════════════════════════
 
 /// 构建翻译提示词；prev_ctx 为上一批结尾 (原文, 译文) 参考。Python 对位 `_build_prompt`。
-fn build_prompt(batch: &[SharedSeg], prev_ctx: Option<&[(String, String)]>) -> String {
+fn build_prompt(
+    batch: &[SharedSeg],
+    prev_ctx: Option<&[(String, String)]>,
+    prompt_language: &str,
+) -> String {
+    let en = norm_language(prompt_language) == "en";
     let mut parts: Vec<String> = Vec::new();
     if let Some(ctx) = prev_ctx {
-        parts.push("###上文参考（仅供理解语境与统一译名，不要翻译，不要输出）：".to_string());
+        parts.push(
+            if en {
+                CONTEXT_HEADER_EN
+            } else {
+                CONTEXT_HEADER_ZH
+            }
+            .to_string(),
+        );
         for (src, dst) in ctx {
             parts.push(format!("{src} → {dst}"));
         }
+        parts.push(String::new());
     }
     let n = batch.len();
-    parts.push(format!(
-        "###请翻译以下内容（共 {n} 行，编号 1~{n}；保持编号对齐，结果用 <textarea> 包裹）"
-    ));
+    let header = if en {
+        TRANSLATE_HEADER_EN
+    } else {
+        TRANSLATE_HEADER_ZH
+    };
+    parts.push(header.replace("{n}", &n.to_string()));
     parts.push("<textarea>".to_string());
     for (j, seg) in batch.iter().enumerate() {
         let text = seg.lock().unwrap_or_else(|e| e.into_inner()).text.clone();
@@ -382,10 +421,18 @@ pub fn translate_srt_file(
     workers: usize,
     log_fn: Option<LogFn<'_>>,
     stop_event: Option<&dyn CancelFlag>,
+    prompt_language: &str,
 ) -> Result<(), SrtTranslateError> {
     let client = get_client(api_key, base_url)?;
     translate_srt_file_with(
-        client, src_path, dest_path, model, workers, log_fn, stop_event,
+        client,
+        src_path,
+        dest_path,
+        model,
+        workers,
+        log_fn,
+        stop_event,
+        prompt_language,
     )
 }
 
@@ -399,6 +446,7 @@ pub fn translate_srt_file_with(
     workers: usize,
     log_fn: Option<LogFn<'_>>,
     stop_event: Option<&dyn CancelFlag>,
+    prompt_language: &str,
 ) -> Result<(), SrtTranslateError> {
     let log: LogFn<'_> = log_fn.unwrap_or(&(default_log as fn(&str)));
     check_stop(stop_event)?;
@@ -426,7 +474,7 @@ pub fn translate_srt_file_with(
     };
 
     let translate_result = if chunk_count <= 1 {
-        translate_chunk(&shared, &ctx, log, stop_event)
+        translate_chunk(&shared, &ctx, log, stop_event, prompt_language)
     } else {
         // Python ThreadPoolExecutor(max_workers=chunk_count) 同构：join 全部取首个 Err（完成序差异不影响写回内容）
         std::thread::scope(|s| {
@@ -434,7 +482,9 @@ pub fn translate_srt_file_with(
             let mut handles = Vec::new();
             for start in (0..n).step_by(chunk_size) {
                 let chunk: Vec<SharedSeg> = shared[start..(start + chunk_size).min(n)].to_vec();
-                handles.push(s.spawn(move || translate_chunk(&chunk, ctx_ref, log, stop_event)));
+                handles.push(s.spawn(move || {
+                    translate_chunk(&chunk, ctx_ref, log, stop_event, prompt_language)
+                }));
             }
             let mut first_err: Option<SrtTranslateError> = None;
             for h in handles {
@@ -480,6 +530,7 @@ fn translate_chunk(
     ctx: &CallCtx,
     log: LogFn<'_>,
     stop_event: Option<&dyn CancelFlag>,
+    prompt_language: &str,
 ) -> Result<(), SrtTranslateError> {
     let mut prev_ctx: Option<Vec<(String, String)>> = None;
     for i in (0..chunk.len()).step_by(BATCH_SIZE) {
@@ -489,6 +540,7 @@ fn translate_chunk(
             ctx,
             log,
             prev_ctx,
+            prompt_language,
         );
     }
     Ok(())
@@ -503,6 +555,7 @@ fn translate_batch_with_retry(
     ctx: &CallCtx,
     log: LogFn<'_>,
     prev_ctx: Option<BatchCtx>,
+    prompt_language: &str,
 ) -> Option<BatchCtx> {
     let size = batch.len();
     if size == 0 {
@@ -513,8 +566,8 @@ fn translate_batch_with_retry(
     let max_attempts = if has_retry { 2 } else { 1 };
 
     for attempt in 0..max_attempts {
-        let prompt = build_prompt(batch, prev_ctx.as_deref());
-        let outcome = call_ai(ctx, &prompt).map(|raw| extract_translation(&raw));
+        let prompt = build_prompt(batch, prev_ctx.as_deref(), prompt_language);
+        let outcome = call_ai(ctx, &prompt, prompt_language).map(|raw| extract_translation(&raw));
         match outcome {
             Ok(trans_map) => {
                 if trans_map.len() == size {
@@ -560,8 +613,9 @@ fn translate_batch_with_retry(
     // 所有尝试失败：拆分或放弃（ctx2 or ctx1 对位）
     if size > 8 {
         let mid = size / 2;
-        let ctx1 = translate_batch_with_retry(&batch[..mid], ctx, log, prev_ctx);
-        let ctx2 = translate_batch_with_retry(&batch[mid..], ctx, log, ctx1.clone());
+        let ctx1 = translate_batch_with_retry(&batch[..mid], ctx, log, prev_ctx, prompt_language);
+        let ctx2 =
+            translate_batch_with_retry(&batch[mid..], ctx, log, ctx1.clone(), prompt_language);
         return ctx2.or(ctx1);
     }
     let first = batch[0].lock().unwrap_or_else(|e| e.into_inner()).idx;
@@ -899,7 +953,7 @@ mod tests {
             model: "m1".into(),
         };
         // Python _call_ai 只返回 content.strip()（textarea 提取在 _extract_translation）
-        let raw = call_ai(&ctx, "p").unwrap();
+        let raw = call_ai(&ctx, "p", "zh").unwrap();
         assert_eq!(raw, "<textarea>1. 甲</textarea>");
         let (body, timeout) = mock.calls.lock().unwrap()[0].clone();
         // 只含 model + messages + temperature（timeout 走每请求选项 60）
@@ -908,7 +962,7 @@ mod tests {
         let msgs = body["messages"].as_array().unwrap();
         assert_eq!(msgs.len(), 2);
         assert_eq!(msgs[0]["role"], "system");
-        assert_eq!(msgs[0]["content"], SYSTEM_PROMPT);
+        assert_eq!(msgs[0]["content"], SYSTEM_PROMPT_ZH);
         assert_eq!(msgs[1]["role"], "user");
         assert_eq!(msgs[1]["content"], "p");
         assert!(body.get("max_tokens").is_none());
@@ -934,7 +988,7 @@ mod tests {
                 client: Arc::new(Static(resp)),
                 model: "m".into(),
             };
-            let err = call_ai(&ctx, "p").unwrap_err();
+            let err = call_ai(&ctx, "p", "zh").unwrap_err();
             assert!(matches!(err, AiError::Empty), "{err:?}");
             let (desc, fatal) = describe_error(&err);
             assert_eq!(desc, "AI 返回空内容");
@@ -945,7 +999,7 @@ mod tests {
             client: Arc::new(Static(json!({"choices": [{"message": {"content": null}}]}))),
             model: "m".into(),
         };
-        assert_eq!(call_ai(&ctx, "p").unwrap(), "");
+        assert_eq!(call_ai(&ctx, "p", "zh").unwrap(), "");
     }
 
     // ── 端到端：批次循环 / 拆分 / 重试规则 / 取消 / 写回顺序 ──
@@ -998,6 +1052,7 @@ mod tests {
             4,
             Some(&|m: &str| logs.lock().unwrap().push(m.to_string())),
             None,
+            "zh",
         )
         .unwrap();
         // 写回顺序 = 段落位置（与 chunk 完成序无关）：每段 text = 译{原文}
@@ -1017,7 +1072,8 @@ mod tests {
         let src = write_tmp("empty.srt", "no valid blocks\n\nhere\n");
         let dest = src.with_extension("zh.srt");
         let client: Arc<dyn ChatTransport> = Arc::new(MockChatTransport::new(vec![]));
-        let err = translate_srt_file_with(client, &src, &dest, "m", 4, None, None).unwrap_err();
+        let err =
+            translate_srt_file_with(client, &src, &dest, "m", 4, None, None, "zh").unwrap_err();
         assert_eq!(
             err,
             SrtTranslateError::Invalid("SRT 文件无有效段落".to_string())
@@ -1033,8 +1089,8 @@ mod tests {
         let stop = AtomicCancel::new();
         stop.cancel();
         let client: Arc<dyn ChatTransport> = Arc::new(MockChatTransport::new(vec![]));
-        let err =
-            translate_srt_file_with(client, &src, &dest, "m", 4, None, Some(&stop)).unwrap_err();
+        let err = translate_srt_file_with(client, &src, &dest, "m", 4, None, Some(&stop), "zh")
+            .unwrap_err();
         assert_eq!(err, SrtTranslateError::Cancelled);
         assert!(!dest.exists());
     }
@@ -1050,8 +1106,9 @@ mod tests {
         let mock =
             Arc::new(MockChatTransport::new(vec![]).with_on_call(move |_| stop_for_hook.cancel()));
         let client: Arc<dyn ChatTransport> = mock;
-        let err = translate_srt_file_with(client, &src, &dest, "m", 1, None, Some(stop.as_ref()))
-            .unwrap_err();
+        let err =
+            translate_srt_file_with(client, &src, &dest, "m", 1, None, Some(stop.as_ref()), "zh")
+                .unwrap_err();
         assert_eq!(err, SrtTranslateError::Cancelled);
         // 首批的请求已发出（第二批在批间检查点被拦截）
         assert!(!dest.exists(), "取消路径不写目标文件");
@@ -1086,7 +1143,7 @@ mod tests {
             ]),
         ]));
         let client: Arc<dyn ChatTransport> = mock.clone();
-        translate_srt_file_with(client, &src, &dest, "m", 1, None, None).unwrap();
+        translate_srt_file_with(client, &src, &dest, "m", 1, None, None, "zh").unwrap();
         assert_eq!(mock.call_count(), 2, "16 段批应有 1 次重试");
         let out = std::fs::read_to_string(&dest).unwrap();
         assert!(out.contains("译16"));
@@ -1109,6 +1166,7 @@ mod tests {
             1,
             Some(&|m: &str| logs.lock().unwrap().push(m.to_string())),
             None,
+            "zh",
         )
         .unwrap();
         // 调用次数 = 1(64) + 1+1(32×2) + 2×4(16，重试态) + 2×8(8，重试态) = 27
@@ -1143,6 +1201,7 @@ mod tests {
             1,
             Some(&|m: &str| logs.lock().unwrap().push(m.to_string())),
             None,
+            "zh",
         )
         .unwrap();
         assert_eq!(mock.call_count(), 1, "fatal 错误不应拆分或重试");
@@ -1166,11 +1225,11 @@ mod tests {
             "1. 甲", "2. 乙", "3. 丙",
         ])]));
         let client: Arc<dyn ChatTransport> = mock.clone();
-        translate_srt_file_with(client, &src, &dest, "m", 1, None, None).unwrap();
+        translate_srt_file_with(client, &src, &dest, "m", 1, None, None, "zh").unwrap();
         assert_eq!(mock.call_count(), 1);
         // prompt 含行数头 + 编号行 + 原文（首批无 prev_ctx：无上文参考段）
         let prompt = mock.prompts()[0].clone();
-        assert!(prompt.starts_with("###请翻译以下内容（共 3 行，编号 1~3；保持编号对齐，结果用 <textarea> 包裹）\n<textarea>\n1. t1\n2. t2\n3. t3\n</textarea>"));
+        assert!(prompt.starts_with("### 请逐行翻译（共 3 行，编号 1~3，结果用 <textarea> 包裹）：\n<textarea>\n1. t1\n2. t2\n3. t3\n</textarea>"));
         let out = std::fs::read_to_string(&dest).unwrap();
         assert_eq!(out, "1\r\n00:00:01,000 --> 00:00:01,500\r\n甲\r\n\r\n2\r\n00:00:02,000 --> 00:00:02,500\r\n乙\r\n\r\n3\r\n00:00:03,000 --> 00:00:03,500\r\n丙\r\n");
     }

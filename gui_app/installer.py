@@ -486,15 +486,23 @@ def _push_install_progress(pct: float) -> None:
 
 
 class InstallSteps:
-    """按步骤等分段推送安装进度。"""
+    """按步骤权重推送安装进度（默认等分）。"""
 
-    def __init__(self, total: int):
+    def __init__(self, total: int, weights: Optional[List[float]] = None):
         self.total = max(1, total)
+        weights = list(weights) if weights else [1.0] * self.total
+        total_w = sum(weights) or 1.0
+        self._ends: List[float] = []
+        acc = 0.0
+        for w in weights[:self.total]:
+            acc += w
+            self._ends.append(acc / total_w)
 
     def push(self, step: int, frac: float = 0.0) -> None:
         step = max(1, min(self.total, step))
         frac = max(0.0, min(1.0, frac))
-        _push_install_progress(((step - 1) + frac) / self.total * 100)
+        start = self._ends[step - 2] if step > 1 else 0.0
+        _push_install_progress((start + (self._ends[step - 1] - start) * frac) * 100)
 
 
 # ── UV 管理 ──

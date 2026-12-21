@@ -160,11 +160,18 @@ def _build_messages(frames: List[Frame], config: Config, video_path: str,
                     extra_meta: str = "", recall_section: str = "") -> list:
     """构建 API 请求消息；recall_section 为首轮注入的字面召回标签段落（无命中传空）。"""
     vid_name = Path(video_path).name
-    dur_str = _fmt_hms(duration) if duration > 0 else "未知"
-    meta_parts = [f"- 原始文件名: {vid_name}", f"- 视频总时长: {dur_str}"]
-    if container_title:
-        meta_parts.append(f"- 容器标题: {container_title}")
-    meta_info = "\n\n[辅助参考信息]\n" + "\n".join(meta_parts)
+    en = str(getattr(config, "prompt_language", "zh")).lower() == "en"
+    dur_str = _fmt_hms(duration) if duration > 0 else ("Unknown" if en else "未知")
+    if en:
+        meta_parts = [f"- Original filename: {vid_name}", f"- Video duration: {dur_str}"]
+        if container_title:
+            meta_parts.append(f"- Container title: {container_title}")
+        meta_info = "\n\n[Auxiliary Reference Info]\n" + "\n".join(meta_parts)
+    else:
+        meta_parts = [f"- 原始文件名: {vid_name}", f"- 视频总时长: {dur_str}"]
+        if container_title:
+            meta_parts.append(f"- 容器标题: {container_title}")
+        meta_info = "\n\n[辅助参考信息]\n" + "\n".join(meta_parts)
     if extra_meta:
         meta_info += "\n\n" + extra_meta
 
@@ -248,9 +255,6 @@ def _call_and_parse(client: OpenAIClient, model: str, messages: list,
         "model": model,
         "messages": messages,
         "timeout": config.ai_timeout,
-        "max_tokens": config.max_tokens,
-        "temperature": config.temperature,
-        "top_p": config.top_p,
     }
     if slot_id is not None:
         kwargs["extra_body"] = {"id_slot": int(slot_id)}
@@ -364,15 +368,30 @@ def _handle_retryable_error(e: Exception, attempt: int, max_attempts: int,
     return None
 
 
-_REFINE_INSTRUCTION = (
-    "请结合画面对首轮 JSON 做整体修订，候选词条仅供参考，一切以画面为准：\n"
-    "1. tags：角色/IP 等专名确实出现时采用词条中文名写法，"
-    "与词条同义的首轮自造表述统一为词条写法。\n"
-    "2. plot：仅当词条用词确实更准确时，用它润色与补充首轮 plot；"
-    "不得提及候选列表或检索来源本身。\n"
-    "3. title：可用词条优化用词。\n"
-)
-_REFINE_TAIL = "输出修订后的完整 JSON（结构、字段顺序与首轮要求完全一致），不要输出任何其他内容。"
+_REFINE_INSTRUCTION = {
+    "zh": (
+        "请以画面为最高依据，对首轮 JSON 进行修订：\n"
+        "1. tags：仅当对应角色/IP/概念确实出现时，采用词条中文名并统一首轮同义自造词；严禁塞入未出现词条。\n"
+        "2. plot：仅在词条用词更准确时微调润色，保持150—300字与原约束，严禁提及词条或检索来源。\n"
+        "3. title：仅在词条明显更准确时优化用词。\n"
+    ),
+    "en": (
+        "Refine the round-1 JSON using the keyframes as ultimate truth (keep all text fields in Simplified Chinese):\n"
+        "1. tags: Only when a candidate's character/IP/concept genuinely appears, adopt its Chinese name and "
+        "unify round-1 synonyms; never add unconfirmed terms.\n"
+        "2. plot: Polish only when a term improves accuracy; keep the 150-300 Chinese-character limit and "
+        "never mention the glossary or retrieval source.\n"
+        "3. title: Update wording only if a candidate clearly improves accuracy.\n"
+    ),
+}
+_REFINE_THUMB = {
+    "zh": "4. thumb_time：保持首轮结果不变。\n",
+    "en": "4. thumb_time: Keep the round-1 value unchanged.\n",
+}
+_REFINE_TAIL = {
+    "zh": "输出完整修订后 JSON（结构、字段顺序与首轮一致），勿输出任何其他内容。",
+    "en": "Output the complete revised JSON matching the exact round-1 schema and field order, with no extra text.",
+}
 
 
 def _refine_round(client: OpenAIClient, model: str, messages: list,
@@ -399,12 +418,15 @@ def _refine_round(client: OpenAIClient, model: str, messages: list,
     keywords = [it["keyword"] for it in candidates]
 
     # frame_time_tags==2 时提示词模板才含 thumb_time 字段
-    thumb_line = "4. thumb_time：保持首轮结果不变。\n" if config.frame_time_tags == 2 else ""
+    language = "en" if str(getattr(config, "prompt_language", "zh")).lower() == "en" else "zh"
+    thumb_line = _REFINE_THUMB[language] if config.frame_time_tags == 2 else ""
+    instruction = _REFINE_INSTRUCTION[language]
+    tail = _REFINE_TAIL[language]
     cand_sec = term_recall.build_candidates_section(candidates)
-    refine_prompt = cand_sec + "\n\n" + _REFINE_INSTRUCTION + thumb_line + _REFINE_TAIL
+    refine_prompt = cand_sec + "\n\n" + instruction + thumb_line + tail
     if config.debug_log:
         n_img = sum(1 for b in messages[-1]["content"] if b.get("type") == "image_url")
-        instr_len = len(_REFINE_INSTRUCTION) + len(thumb_line) + len(_REFINE_TAIL)
+        instr_len = len(instruction) + len(thumb_line) + len(tail)
         logger.info("[debug] LLM 二轮修订 ━━ " + Path(video_path).name + "\n"
                     + f"[沿用首轮输入：{n_img} 图片 + 预设]\n"
                     + f"[assistant 首轮回复 {len(result.raw)} 字]:\n{result.raw}\n"

@@ -148,9 +148,6 @@ def build_engine_config(cfg_dict: Dict[str, Any],
         cfg.api_key = ov["api_key"]
         cfg.llama_slots = max(1, safe_get(ov, "ai_workers", 1))
 
-    cfg.max_tokens = safe_get(ai, "max_tokens", cfg.max_tokens)
-    cfg.temperature = safe_get(ai, "temperature", cfg.temperature, cast=float)
-    cfg.top_p = safe_get(ai, "top_p", cfg.top_p, cast=float)
     cfg.retry_times = safe_get(ai, "retry_times", cfg.retry_times)
     cfg.ai_timeout = safe_get(ai, "ai_timeout", cfg.ai_timeout)
     cfg.ai_workers = safe_get(ai, "ai_workers", cfg.ai_workers)
@@ -172,6 +169,7 @@ def build_engine_config(cfg_dict: Dict[str, Any],
 
     naming = _section("naming")
     cfg.naming_mode = str(naming.get("naming_mode", cfg.naming_mode) or "date")
+    cfg.prompt_language = str(cfg_dict.get("prompt_language") or "zh")
 
     active = prompts.get_active(with_thumb_time=(cfg.frame_time_tags == 2))
     cfg.prompt = active["prompt"]
@@ -181,6 +179,7 @@ def build_engine_config(cfg_dict: Dict[str, Any],
     cfg.debug_log = bool(cfg_dict.get("debug_log", False))
 
     # NFO 输出：默认写缓存目录，开启自动导出后直接写视频目录
+    # 设置项已从界面移除（默认手动导出），自动导出功能暂留待改造
     if not cfg_dict.get("nfo_auto_export", False):
         cfg.nfo_target_dir = str(NFO_DIR)
     else:
@@ -265,7 +264,8 @@ class PipelineRunner:
                 result[vp] = (hits, q)
         return result
 
-    def _build_transcribe_meta_map(self, paths: List[str], wcfg: Dict[str, Any]) -> Dict[str, str]:
+    def _build_transcribe_meta_map(self, paths: List[str], wcfg: Dict[str, Any],
+                                   prompt_language: str = "zh") -> Dict[str, str]:
         """构建语音转写上下文映射（已有 SRT；缺失视频由 ASR worker 逐视频交付）。"""
         if not wcfg.get("enabled", False):
             return {}
@@ -293,7 +293,7 @@ class PipelineRunner:
                 continue
             text = srt_to_text(srt_content, inject_ts)
             lang = store.get(vid, {}).get("language", "")
-            block = format_transcribe_block(text, lang, max_chars)
+            block = format_transcribe_block(text, lang, max_chars, prompt_language)
             if block:
                 result[vp] = block
         return result
@@ -471,8 +471,9 @@ class PipelineRunner:
                 prefill: Dict[str, Dict[str, Any]] = {}
                 if asr_active:
                     max_chars = max(100, safe_get(wcfg, "max_chars", 2000))
-                    aux_workers.append(AsrInjectWorker(asr_missing, max_chars,
-                                                       _log_cb, self._stop))
+                    aux_workers.append(AsrInjectWorker(
+                        asr_missing, max_chars, _log_cb, self._stop,
+                        prompt_language=engine_cfg.prompt_language))
                     aux_stages.add("asr")
                 if tagger_active:
                     threshold = tcfg.get("threshold")
@@ -490,7 +491,8 @@ class PipelineRunner:
                 for vp, pair in self._build_tagger_meta_map(paths, tcfg).items():
                     prefill.setdefault(vp, {})["tagger_hits"] = pair[0]
                     prefill.setdefault(vp, {})["literal_meta"] = pair[1]
-                for vp, block in self._build_transcribe_meta_map(paths, wcfg).items():
+                for vp, block in self._build_transcribe_meta_map(
+                        paths, wcfg, engine_cfg.prompt_language).items():
                     prefill.setdefault(vp, {})["extra_meta"] = block
                 if tagger_active:
                     tags_store = read_json(TAGGER_TAGS_FILE, {})
@@ -539,7 +541,8 @@ class PipelineRunner:
                                            top_k=engine_cfg.rag_top_k,
                                            dense=dense,
                                            vec_threshold=engine_cfg.rag_vec_threshold,
-                                           vec_top_n=engine_cfg.rag_vec_top_n)
+                                           vec_top_n=engine_cfg.rag_vec_top_n,
+                                           prompt_language=engine_cfg.prompt_language)
                     warm_thread: Optional[threading.Thread] = None
                     if dense is not None:
                         engine_logger.debug(f"[RAG] 正在后台加载嵌入模型: {dense.model_title}"

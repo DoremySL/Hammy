@@ -112,7 +112,7 @@ class TestGetActiveThumbTime(unittest.TestCase):
     def test_appends_field_only(self):
         r = self._get(True)
         self.assertIn('"thumb_time":', r["prompt"])
-        self.assertIn("截图时间戳", r["prompt"])
+        self.assertIn("仅从上方截图前标注的 HH:MM:SS 时间戳中", r["prompt"])
         self.assertNotIn("thumb_time", r["system_prompt"])
 
     def test_default_untouched(self):
@@ -150,7 +150,7 @@ class TestBuildEngineConfigTriState(unittest.TestCase):
 
     def test_invalid_falls_back(self):
         eng, _ = self._build("x")
-        self.assertEqual(eng.frame_time_tags, 2)
+        self.assertEqual(eng.frame_time_tags, 0)
 
 
 if __name__ == "__main__":

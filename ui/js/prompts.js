@@ -36,10 +36,10 @@ function renderPromptsTab(presets, activePreset) {
 
       <div class="group">
       <h3><span class="tip-text" data-tip="定义 AI 的角色与行为准则，作用于所有字段的生成。">系统提示词（System Prompt）</span></h3>
-      <div class="field"><textarea id="preset-system_prompt" data-field="system_prompt" rows="2" style="min-height:0">${esc(activePreset.system_prompt || '')}</textarea></div>
+      <div class="field"><textarea id="preset-system_prompt" data-field="system_prompt" rows="3" style="min-height:0">${esc(activePreset.system_prompt || '')}</textarea></div>
     </div>
     <div class="group">
-      <div class="field"><label>plot 描述要求</label><textarea data-field="plot_guidance">${esc(activePreset.fields.plot_guidance)}</textarea></div>
+      <div class="field"><label>plot 描述要求</label><textarea data-field="plot_guidance" rows="2" style="min-height:0">${esc(activePreset.fields.plot_guidance)}</textarea></div>
       <div class="field" style="margin-top:14px"><label>title 字数/格式要求</label><input type="text" data-field="title_guidance" value="${esc(activePreset.fields.title_guidance)}"/></div>
       <div class="field" style="margin-top:14px"><label>tags 维度要求</label><input type="text" data-field="tags_dim" value="${esc(activePreset.fields.tags_dim)}"/></div>
       <div class="field" id="pv-thumb-guide-field" style="margin-top:14px;${state.thumbOptimize ? '' : 'display:none'}">

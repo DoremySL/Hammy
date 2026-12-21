@@ -541,7 +541,7 @@ function _renderLlamaSection(llamaStatus) {
             ${_boolDd('llama-autorun-dd', !!cfg.auto_run)}
           </div>
           <div class="field">
-            <label data-tip="自动重命名、字幕翻译与连接检测统一走本地服务；AI 配置页仅基础连接设置暂不生效，进阶采样参数依然生效">本地推理集成</label>
+            <label data-tip="自动重命名、字幕翻译与连接检测统一走本地服务；AI 配置页仅基础连接设置暂不生效，其余参数依然生效">本地推理集成</label>
             ${_boolDd('llama-integrate-dd', !!cfg.integrate)}
           </div>
         </div>
@@ -1968,9 +1968,6 @@ function renderLlamaTab(llamaStatus) {
   state.xargSelected = new Set();
   state.xargSelAnchor = null;
 
-  const curModel = running && llamaStatus.model
-    ? String(llamaStatus.model).split(/[\\/]/).pop() : '';
-
   const ctxMax = (curModelData && curModelData.ctx > 0) ? curModelData.ctx : 65536;
   const nglMax = (curModelData && curModelData.layers > 0) ? curModelData.layers : 999;
   const ctxInit = _clampInt(pv('ctx', d.ctx), 512, ctxMax, d.ctx);
@@ -1982,10 +1979,10 @@ function renderLlamaTab(llamaStatus) {
   const starting = !!llamaStatus.starting || !!state.llamaPendingLaunch;
   const portConflict = !running && !starting && ready && !!llamaStatus.port_conflict;
   const statusMeta = running
-    ? `当前模型：<strong>${esc(curModel)}</strong> · PID ${esc(String(llamaStatus.pid))} · 端口 <code>${esc(String(llamaStatus.port || ''))}</code>`
+    ? `PID ${esc(String(llamaStatus.pid))} · 端口 <code>${esc(String(llamaStatus.port || ''))}</code>`
     : starting ? '服务正在启动，模型加载中…'
     : portConflict ? `端口 <code>${esc(String(llamaStatus.port_conflict))}</code> 已被占用，请更换端口后重试`
-    : (ready ? '服务未运行' : '请先到「扩展功能」页安装该模块或下载手动解压至本程序目录 llama.cpp 文件夹');
+    : (ready ? '' : '请到「扩展功能」页安装该模块');
   const conflictBadge = portConflict
     ? `<span class="exp-badge err" data-tip="端口 ${esc(String(llamaStatus.port_conflict))} 已被其他程序占用">${icon('warning')} 端口冲突</span>`
     : '';
@@ -1994,7 +1991,7 @@ function renderLlamaTab(llamaStatus) {
     : starting
       ? `<span class="exp-badge warn">${icon('refresh')} 正在启动</span>`
       : (ready
-          ? `<span class="exp-badge dim">已停止</span>${conflictBadge}`
+          ? `<span class="exp-badge dim">未运行</span>${conflictBadge}`
           : `<span class="exp-badge warn">${icon('warning')} 未安装</span>`);
 
   body.innerHTML = `
@@ -2004,7 +2001,7 @@ function renderLlamaTab(llamaStatus) {
       <div class="llama-hero-left">
         <div class="llama-hero-main">
           <div class="llama-hero-title">本地推理服务 ${stateBadge}</div>
-          <div class="llama-hero-meta" data-tip="${running ? esc(curModel) : ''}">${statusMeta}</div>
+          <div class="llama-hero-meta">${statusMeta}</div>
         </div>
       </div>
       <div class="llama-hero-actions">

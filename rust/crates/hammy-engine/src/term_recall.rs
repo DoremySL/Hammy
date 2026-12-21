@@ -16,11 +16,23 @@ use crate::utils::{py_is_space, py_trim};
 /// 段落连接符（Python 对位 `_FIELD_SEP = "\x00"`）。
 const FIELD_SEP: &str = "\x00";
 
-/// 全分组共用注入头（Python 对位 `_LITERAL_HEADER`，逐字符保留，含全角标点）。
-const LITERAL_HEADER: &str = "【词条参考】\n以下为词条库检索结果：前段是视觉模型确认的识别项（按置信度降序），后段为根据视频信息检索的参考词条。词条仅用于辅助识别与命名：角色/IP 等专名可采用词条中的中文名写法：";
+/// 全分组共用注入头（Python 对位 `_LITERAL_HEADER` 中/英）。
+const LITERAL_HEADER_ZH: &str = "【词条参考】\n以下为词条库检索结果（前段为视觉模型高置信度识别项，后段为元数据匹配候选）。仅在画面或上下文明确印证时用于规范角色/IP/专名的中文写法；严禁硬塞无关词条：";
+const LITERAL_HEADER_EN: &str = "[Term Reference]\nGlossary matches below (visual-model detections by confidence first, metadata matches second). Use only to standardize Simplified Chinese names for confirmed characters/IPs/proper nouns; never force irrelevant terms into output:";
 
-/// Python 对位 `_CAND_HEADER`（逐字符保留，含全角标点）。
-const CAND_HEADER: &str = "【词条参考·召回候选】\n以下为根据首轮分析结果与视频信息从词条库检索的参考词条，可能包含与画面无关的条目，仅作识别与命名参考：";
+/// Python 对位 `_CAND_HEADER` 中/英。
+const CAND_HEADER_ZH: &str =
+    "【词条参考·召回候选】\n以下为召回的候选词条（可能含无关噪音），仅作识别与中文专名标准化参考：";
+const CAND_HEADER_EN: &str = "[Term Reference · Recalled Candidates]\nRetrieved candidate terms below (may include irrelevant noise); use strictly as reference for recognition and Chinese name standardization:";
+
+/// Python 对位 `str(prompt_language or "").strip().lower() == "en"`。
+fn norm_language(value: &str) -> &'static str {
+    if value.trim().to_lowercase() == "en" {
+        "en"
+    } else {
+        "zh"
+    }
+}
 
 /// CJK 词边界字符类（Python 对位 `_CJK_CHARS`）：命中段两侧不得邻接这些字符。
 fn is_cjk_boundary_char(c: char) -> bool {
@@ -429,6 +441,8 @@ pub struct TermRecall {
     dense_present: AtomicBool,
     /// on/enhanced 的预计算匹配索引（Python 对位 `self._entries`）
     entries: Vec<Entry>,
+    /// 提示词语言 zh/en（Python 对位 `self.prompt_language`）
+    prompt_language: &'static str,
 }
 
 impl TermRecall {
@@ -508,7 +522,14 @@ impl TermRecall {
             }),
             dense_present: AtomicBool::new(dense_present),
             entries,
+            prompt_language: "zh",
         }
+    }
+
+    /// 设置提示词语言（Python `TermRecall(..., prompt_language=...)` 对位）。
+    pub fn with_prompt_language(mut self, prompt_language: &str) -> Self {
+        self.prompt_language = norm_language(prompt_language);
+        self
     }
 
     /// enhanced 档两轮生效的前提：向量后端存在（Python `has_dense` property）。
@@ -573,7 +594,12 @@ impl TermRecall {
             return (String::new(), Vec::new());
         }
         let keywords = items.iter().map(|it| it.keyword.clone()).collect();
-        (build_section(&items, LITERAL_HEADER), keywords)
+        let header = if self.prompt_language == "en" {
+            LITERAL_HEADER_EN
+        } else {
+            LITERAL_HEADER_ZH
+        };
+        (build_section(&items, header), keywords)
     }
 
     /// 第二轮纯向量召回：排除 exclude 关键词后取最多 vec_top_n 条；失败返回 []（跳过第二轮）；Python 对位 `recall_dense`。
@@ -673,7 +699,12 @@ impl TermRecall {
 
     /// 候选条目 → 第二轮提示词段落。Python 对位 `build_candidates_section`。
     pub fn build_candidates_section(&self, candidates: &[TagItem]) -> String {
-        build_section(candidates, CAND_HEADER)
+        let header = if self.prompt_language == "en" {
+            CAND_HEADER_EN
+        } else {
+            CAND_HEADER_ZH
+        };
+        build_section(candidates, header)
     }
 }
 

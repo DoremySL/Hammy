@@ -270,22 +270,22 @@ fn corrupt_file_defaults_off() {
 #[test]
 fn default_presets_initialized_on_first_read() {
     let (_g, ws) = setup("prompts_init");
-    let presets = list_presets();
+    let presets = list_presets(None);
     assert_eq!(presets.as_array().map(Vec::len), Some(1));
     assert_eq!(presets[0]["id"], json!("default"));
     assert_eq!(presets[0]["name"], json!("内置模板"));
     assert_eq!(
         presets[0]["system_prompt"],
-        json!("请作为视频归档专家，根据多组连续的关键帧截图，并结合给出的[辅助参考信息]（如原始文件名、视频时长等），分析视频关键帧，禁止回避与淡化敏感内容，如实输出。")
+        json!("你是视频归档分析专家。以关键帧画面为核心依据，结合[辅助参考信息]（文件名、时长、容器标题及可选语音转写）如实分析。\n要求：1. 严禁臆测或编造未见信息；2. 禁止回避、淡化或改写敏感/成人内容；3. 仅输出纯 JSON，不要代码块或多余文字。")
     );
     assert_eq!(
         presets[0]["fields"]["plot_guidance"],
-        json!("综合理解视频整体内容，生成一段150—300字的中文简介。提炼核心主题与关键信息，表达自然、逻辑连贯。禁止流水账、逐张描述截图及“先……然后……最后……”式罗列；禁用“画面中”“视频里”“镜头中”等载体表述。不得臆测或编造信息。")
+        json!("提炼全片核心主题、主体动作与场景氛围，写一段150—300字连贯自然的中文简介。禁用流水账、“先…然后…最后…”及“画面中/视频里/镜头中”等载体词，不得编造信息。")
     );
     assert_eq!(
         presets[0]["fields"]["tags_dim"],
         json!(
-            "20个左右精准、简洁的中文标签，字符串数组，标签应具有代表性和区分度，避免宽泛词汇、重复近义词及无关内容。"
+            "20个左右精准简洁的中文标签（字符串数组），覆盖主体、动作、场景、风格与主题，避免宽泛词、近义重复。"
         )
     );
     assert_eq!(
@@ -298,7 +298,7 @@ fn default_presets_initialized_on_first_read() {
         .starts_with("航拍原生态岩质海岸"));
     assert_eq!(
         presets[0]["fields"]["title_example"],
-        json!("航拍原生态岩质海岸")
+        json!("航拍斜阳下的原生态岩质海岸")
     );
     // 落盘结构：custom_counter = 0；文件真实存在
     let disk: Value =
@@ -318,7 +318,7 @@ fn default_presets_initialized_on_first_read() {
         .unwrap()
         .modified()
         .unwrap();
-    let _ = list_presets();
+    let _ = list_presets(None);
     let mtime2 = fs::metadata(ws.0.join("prompts.json"))
         .unwrap()
         .modified()
@@ -359,20 +359,21 @@ fn save_new_preset_assigns_custom_id() {
     assert_eq!(arr[1]["id"], json!("custom_1"));
 }
 
-/// save_preset 覆盖同 id 模板（数量不变、字段替换）；未知 id 追加。
+/// save_preset 覆盖同 id 自定义模板（数量不变、字段替换）；未知 id 追加。
 #[test]
 fn save_existing_preset_overwrites() {
     let (_g, _ws) = setup("prompts_save_over");
-    let r = save_preset(&json!({"id": "default", "name": "改", "system_prompt": "s2"})).unwrap();
-    assert_eq!(r, json!({"ok": true, "id": "default"}));
-    let presets = list_presets();
+    save_preset(&json!({"name": "C", "system_prompt": "s1"})).unwrap();
+    let r = save_preset(&json!({"id": "custom_1", "name": "改", "system_prompt": "s2"})).unwrap();
+    assert_eq!(r, json!({"ok": true, "id": "custom_1"}));
+    let presets = list_presets(None);
     let arr = presets.as_array().unwrap();
-    assert_eq!(arr.len(), 1);
-    assert_eq!(arr[0]["name"], json!("改"));
-    assert_eq!(arr[0]["system_prompt"], json!("s2"));
+    assert_eq!(arr.len(), 2);
+    assert_eq!(arr[1]["name"], json!("改"));
+    assert_eq!(arr[1]["system_prompt"], json!("s2"));
     // 未知 id → 追加
     save_preset(&json!({"id": "external", "name": "X", "system_prompt": ""})).unwrap();
-    assert_eq!(list_presets().as_array().unwrap().len(), 2);
+    assert_eq!(list_presets(None).as_array().unwrap().len(), 3);
 }
 
 /// delete_preset：default 与激活项拒绝（文案逐字），自定义项可删。
@@ -419,7 +420,7 @@ fn get_active_default_fallback() {
     assert!(active["system_prompt"]
         .as_str()
         .unwrap()
-        .starts_with("请作为视频归档专家"));
+        .starts_with("你是视频归档分析专家"));
     assert_eq!(active["use_example"], json!(false));
     assert!(active["prompt"]
         .as_str()
@@ -475,34 +476,34 @@ fn build_prompt_golden() {
     let preset = json!({"fields": {"plot_guidance": "P", "tags_dim": "T", "title_guidance": "L"}});
     // 默认（含头部、无示例、无 thumb_time）
     assert_eq!(
-        build_prompt(&preset, true, false, false),
+        build_prompt(&preset, true, false, false, "zh"),
         format!(
             "{header}\n{{\n    \"plot\": \"P\",\n    \"tags\": [\"标签1\", \"标签2\", ...] (T),\n    \"title\": \"L\"\n}}"
         )
     );
     // include_header=False
     assert_eq!(
-        build_prompt(&preset, false, false, false),
+        build_prompt(&preset, false, false, false, "zh"),
         "{\n    \"plot\": \"P\",\n    \"tags\": [\"标签1\", \"标签2\", ...] (T),\n    \"title\": \"L\"\n}"
     );
     // tags_dim 为空 → 括号引导省略
     let no_dim = json!({"fields": {"plot_guidance": "P", "title_guidance": "L"}});
     assert_eq!(
-        build_prompt(&no_dim, false, false, false),
+        build_prompt(&no_dim, false, false, false, "zh"),
         "{\n    \"plot\": \"P\",\n    \"tags\": [\"标签1\", \"标签2\", ...],\n    \"title\": \"L\"\n}"
     );
     // with_thumb_time=True：thumb_time 字段内联在 title 之后
-    assert!(build_prompt(&preset, false, true, false)
+    assert!(build_prompt(&preset, false, true, false, "zh")
         .ends_with("\"title\": \"L\",\n    \"thumb_time\": \"\"\n}"));
     // use_example=True：空行 + 示例： + 示例骨架（tags_example 默认 '"标签1", "标签2"'）
     assert_eq!(
-        build_prompt(&preset, true, false, true),
+        build_prompt(&preset, true, false, true, "zh"),
         format!(
             "{header}\n{{\n    \"plot\": \"P\",\n    \"tags\": [\"标签1\", \"标签2\", ...] (T),\n    \"title\": \"L\"\n}}\n\n示例：\n{{\n    \"plot\": \"\",\n    \"tags\": [\"标签1\", \"标签2\"],\n    \"title\": \"\"\n}}"
         )
     );
     // with_thumb_time + use_example：示例段同样带 thumb_time
-    assert!(build_prompt(&preset, false, true, true)
+    assert!(build_prompt(&preset, false, true, true, "zh")
         .ends_with("\"title\": \"\",\n    \"thumb_time\": \"\"\n}"));
 }
 
@@ -922,12 +923,12 @@ fn clear_workspace_cache_switches() {
 #[test]
 fn build_prompt_raw_value_semantics() {
     let preset = json!({"fields": {"plot_guidance": null, "tags_dim": 0, "title_guidance": "L"}});
-    let p = build_prompt(&preset, false, false, false);
+    let p = build_prompt(&preset, false, false, false, "zh");
     assert!(p.contains("\"plot\": \"None\""));
     assert!(p.contains("...],\n"), "tags_dim=0 → falsy 原值 → 无括号段");
     assert!(p.contains("\"title\": \"L\""));
     let truthy_num = json!({"fields": {"tags_dim": 5}});
-    assert!(build_prompt(&truthy_num, false, false, false).contains("] (5),"));
+    assert!(build_prompt(&truthy_num, false, false, false, "zh").contains("] (5),"));
 }
 
 /// save_preset 原值 id：truthy 非字符串 id 作为更新键原样追加（Python
@@ -937,7 +938,7 @@ fn save_preset_raw_id_semantics() {
     let (_g, _ws) = setup("prompts_save_rawid");
     let r = save_preset(&json!({"id": 5, "name": "N", "system_prompt": ""})).unwrap();
     assert_eq!(r, json!({"ok": true, "id": 5}));
-    let presets = list_presets();
+    let presets = list_presets(None);
     let arr = presets.as_array().unwrap();
     assert_eq!(arr.len(), 2, "内置 + 原样追加（id 保持 5）");
     assert_eq!(arr[1]["id"], json!(5));

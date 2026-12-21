@@ -36,15 +36,13 @@ pub struct Config {
     pub ai_workers: i64,
     pub retry_times: i64,
     pub ai_timeout: i64,
-    pub max_tokens: i64,
-    pub temperature: f64,
-    pub top_p: f64,
     pub enforce_json_mode: bool,
     pub nfo_target_dir: Option<String>,
     /// prompt / system_prompt 由 GUI 注入激活预设
     pub system_prompt: String,
     pub prompt: String,
     pub naming_mode: NamingMode,
+    pub prompt_language: String,
     pub rag_top_k: i64,
     pub llama_slots: i64,
     pub rag_vec_enabled: bool,
@@ -67,18 +65,16 @@ impl Default for Config {
             sampling_points: 11,
             frames_per_point: 2,
             frame_max_side: 672,
-            frame_time_tags: 2,
+            frame_time_tags: 0,
             ai_workers: 4,
             retry_times: 2,
             ai_timeout: 60,
-            max_tokens: 500,
-            temperature: 0.6,
-            top_p: 0.8,
             enforce_json_mode: true,
             nfo_target_dir: None,
             system_prompt: String::new(),
             prompt: String::new(),
             naming_mode: NamingMode::Date,
+            prompt_language: "zh".into(),
             rag_top_k: 40,
             llama_slots: 0,
             rag_vec_enabled: false,
@@ -104,9 +100,6 @@ impl Config {
     /// 钳制所有数值参数到有效范围（Python `validate()` 逐项对照）。
     pub fn validate(&mut self) {
         // Python max/min 对 NaN 返回上界，f64::clamp 会传播 NaN
-        self.temperature = py_max(0.0, py_min(2.0, self.temperature));
-        self.top_p = py_max(0.0, py_min(1.0, self.top_p));
-        self.max_tokens = self.max_tokens.max(1);
         self.sampling_points = self.sampling_points.max(1);
         // 错位探针每点位目标封顶 12 → per_point 有效上限 11
         self.frames_per_point = self.frames_per_point.clamp(1, 11);
@@ -114,6 +107,11 @@ impl Config {
         self.ai_workers = self.ai_workers.max(1);
         self.ai_timeout = self.ai_timeout.max(1);
         self.retry_times = self.retry_times.max(0);
+        self.prompt_language = if self.prompt_language.to_lowercase() == "en" {
+            "en".into()
+        } else {
+            "zh".into()
+        };
         self.rag_top_k = self.rag_top_k.max(1);
         self.llama_slots = self.llama_slots.max(0);
         self.rag_vec_threshold = py_max(0.0, py_min(1.0, self.rag_vec_threshold));
@@ -132,54 +130,6 @@ mod tests {
         fn validated(mut c: Config) -> Config {
             c.validate();
             c
-        }
-
-        #[test]
-        fn temperature_clamp_high() {
-            assert_eq!(
-                validated(Config {
-                    temperature: 5.0,
-                    ..Config::default()
-                })
-                .temperature,
-                2.0
-            );
-        }
-
-        #[test]
-        fn temperature_clamp_low() {
-            assert_eq!(
-                validated(Config {
-                    temperature: -1.0,
-                    ..Config::default()
-                })
-                .temperature,
-                0.0
-            );
-        }
-
-        #[test]
-        fn top_p_clamp() {
-            assert_eq!(
-                validated(Config {
-                    top_p: 2.0,
-                    ..Config::default()
-                })
-                .top_p,
-                1.0
-            );
-        }
-
-        #[test]
-        fn max_tokens_min() {
-            assert_eq!(
-                validated(Config {
-                    max_tokens: 0,
-                    ..Config::default()
-                })
-                .max_tokens,
-                1
-            );
         }
 
         #[test]
@@ -254,18 +204,34 @@ mod tests {
             );
         }
 
-        /// Python 语义锁定：max(0.0, min(2.0, nan)) == 2.0（NaN 不传播）。
+        #[test]
+        fn prompt_language_normalized() {
+            for (raw, want) in [
+                ("EN", "en"),
+                ("en", "en"),
+                ("zh", "zh"),
+                ("", "zh"),
+                ("xx", "zh"),
+            ] {
+                assert_eq!(
+                    validated(Config {
+                        prompt_language: raw.into(),
+                        ..Config::default()
+                    })
+                    .prompt_language,
+                    want
+                );
+            }
+        }
+
+        /// Python 语义锁定：max(0.0, min(1.0, nan)) == 1.0（NaN 不传播）。
         #[test]
         fn nan_clamps_to_upper_bound() {
             let mut c = Config {
-                temperature: f64::NAN,
-                top_p: f64::NAN,
                 rag_vec_threshold: f64::NAN,
                 ..Config::default()
             };
             c.validate();
-            assert_eq!(c.temperature, 2.0);
-            assert_eq!(c.top_p, 1.0);
             assert_eq!(c.rag_vec_threshold, 1.0);
         }
 
@@ -273,15 +239,14 @@ mod tests {
         #[test]
         fn inf_clamps() {
             let mut c = Config {
-                temperature: f64::INFINITY,
-                top_p: f64::NEG_INFINITY,
                 rag_vec_threshold: f64::INFINITY,
                 ..Config::default()
             };
             c.validate();
-            assert_eq!(c.temperature, 2.0);
-            assert_eq!(c.top_p, 0.0);
             assert_eq!(c.rag_vec_threshold, 1.0);
+            c.rag_vec_threshold = f64::NEG_INFINITY;
+            c.validate();
+            assert_eq!(c.rag_vec_threshold, 0.0);
         }
     }
 
@@ -295,18 +260,16 @@ mod tests {
         assert_eq!(c.sampling_points, 11);
         assert_eq!(c.frames_per_point, 2);
         assert_eq!(c.frame_max_side, 672);
-        assert_eq!(c.frame_time_tags, 2);
+        assert_eq!(c.frame_time_tags, 0);
         assert_eq!(c.ai_workers, 4);
         assert_eq!(c.retry_times, 2);
         assert_eq!(c.ai_timeout, 60);
-        assert_eq!(c.max_tokens, 500);
-        assert_eq!(c.temperature, 0.6);
-        assert_eq!(c.top_p, 0.8);
         assert!(c.enforce_json_mode);
         assert_eq!(c.nfo_target_dir, None);
         assert_eq!(c.system_prompt, "");
         assert_eq!(c.prompt, "");
         assert_eq!(c.naming_mode, NamingMode::Date);
+        assert_eq!(c.prompt_language, "zh");
         assert_eq!(c.rag_top_k, 40);
         assert_eq!(c.llama_slots, 0);
         assert!(!c.rag_vec_enabled);

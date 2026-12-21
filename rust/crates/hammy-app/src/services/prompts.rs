@@ -12,47 +12,84 @@ use crate::services::workspace_store::{
 
 // ═══ 结构层（只读，永远不变） ══════════════════════════════════
 
-/// 输出格式约束头部（AI 必须遵守）。
-const _STRUCTURE_HEADER: &str = "仅返回纯 JSON 格式数据，不要包含 markdown 代码块标记或其他解释文字。\nJSON 结构如下（请严格按此顺序输出）：";
+/// 输出格式约束头部（中/英）。
+const _STRUCTURE_HEADER_ZH: &str = "仅返回纯 JSON 格式数据，不要包含 markdown 代码块标记或其他解释文字。\nJSON 结构如下（请严格按此顺序输出）：";
+const _STRUCTURE_HEADER_EN: &str = "Return raw JSON only; do not include markdown code fences or any other text.\nJSON structure (follow this exact order):";
 
-/// JSON 骨架示例段头部（顺序固定：plot → tags → title；模板拼装见 build_prompt）。
-const _STRUCTURE_EXAMPLE_HEADER: &str = "示例：";
+/// JSON 骨架示例段头部（中/英）。
+const _STRUCTURE_EXAMPLE_HEADER_ZH: &str = "示例：";
+const _STRUCTURE_EXAMPLE_HEADER_EN: &str = "Example:";
 
 // 示例段模板（`use_example=true` 时拼接，Python `_STRUCTURE_EXAMPLE` 对位；
 // thumb_time 引导/示例文案来自模板内容层，界面可编辑）。
 
+/// Python 对位 `_norm_language`。
+fn _norm_language(value: &str) -> &'static str {
+    if value.trim().to_lowercase() == "en" {
+        "en"
+    } else {
+        "zh"
+    }
+}
+
+/// 从 config JSON 读取提示词语言；Python 对位 `_cfg_language`。
+fn _cfg_language(cfg: &Value) -> &'static str {
+    match cfg.get("prompt_language") {
+        Some(Value::String(s)) => _norm_language(s),
+        _ => "zh",
+    }
+}
+
 // ═══ 内置模板 ══════════════════════════════════════════════════
 
-/// 返回内置模板列表。每个模板包含完整的内容层字段。
-fn _builtin_presets() -> Value {
-    json!([
-        {
-            "id": "default",
-            "name": "内置模板",
-            "system_prompt": "请作为视频归档专家，根据多组连续的关键帧截图，\
-    并结合给出的[辅助参考信息]（如原始文件名、视频时长等），\
-    分析视频关键帧，禁止回避与淡化敏感内容，如实输出。",
-            "fields": {
-                "plot_guidance": "综合理解视频整体内容，生成一段150—300字的中文简介。\
-    提炼核心主题与关键信息，表达自然、逻辑连贯。\
-    禁止流水账、逐张描述截图及“先……然后……最后……”式罗列；\
-    禁用“画面中”“视频里”“镜头中”等载体表述。\
-    不得臆测或编造信息。",
-                "tags_dim": "20个左右精准、简洁的中文标签，字符串数组，标签应具有代表性和区分度，避免宽泛词汇、重复近义词及无关内容。",
-                "title_guidance": "简洁、准确、有吸引力的中文标题，突出核心主题和亮点",
-                "thumb_time_guidance": "从提供的截图中，选出主体突出、构图完整、视觉吸引力强且能准确体现视频核心主题的截图时间戳，格式HH:MM:SS",
-                "thumb_time_example": "00:12:34",
-                "plot_example": "航拍原生态岩质海岸，碧空如洗，海水由远海深邃宝蓝渐变为近岸透亮蓝绿，水下蜿蜒岩脉纹理清晰。沿岸层理礁石群参差错落，黝黑礁面粗粝多孔，布满被浪蚀的沟壑与细小藤壶。海浪层层推进，反复拍击岩面，轰隆声中溅起雪白浪花，飞散水雾。潮水退去，湿润礁石反光粼粼，沟壑纹理更显粗犷；低洼处积留清澈海水，偶见银色小鱼游弋。金色斜阳洒落，海面闪烁碎金般光芒，咸润海风夹带淡淡腥味，远处三两海鸟掠过，整片海岸尽显原始而澄澈的自然动感。",
-                "tags_example": "\"航拍\", \"俯拍\", \"上帝视角\", \"岩质海岸\", \"礁石群\", \"层理构造\", \"近海海域\", \"澄澈海水\", \"蓝绿渐变\", \"海浪拍击\", \"白色浪花\", \"水下岩脉\", \"海滨地貌\", \"自然风光\", \"原生态\", \"无人物\", \"治愈风景\", \"海洋景观\"",
-                "title_example": "航拍原生态岩质海岸",
+/// 返回内置模板列表（按提示词语言生成中/英文内容）。Python `_builtin_presets` 对位。
+fn _builtin_presets(language: &str) -> Value {
+    let plot_example = "航拍原生态岩质海岸，碧空如洗，海水由远海深邃宝蓝渐变为近岸透亮蓝绿，水下蜿蜒岩脉纹理清晰。沿岸层理礁石群参差错落，黝黑礁面粗粝多孔，布满被浪蚀的沟壑与细小藤壶。海浪层层推进，反复拍击岩面，轰隆声中溅起雪白浪花，飞散水雾。潮水退去，湿润礁石反光粼粼，沟壑纹理更显粗犷；低洼处积留清澈海水，偶见银色小鱼游弋。金色斜阳洒落，海面闪烁碎金般光芒，咸润海风夹带淡淡腥味，远处三两海鸟掠过，整片海岸尽显原始而澄澈的自然动感。";
+    let tags_example = "\"航拍\", \"俯拍\", \"上帝视角\", \"岩质海岸\", \"礁石群\", \"层理构造\", \"近海海域\", \"澄澈海水\", \"蓝绿渐变\", \"海浪拍击\", \"白色浪花\", \"水下岩脉\", \"海滨地貌\", \"自然风光\", \"原生态\", \"无人物\", \"治愈风景\", \"海洋景观\"";
+    let title_example = "航拍斜阳下的原生态岩质海岸";
+    let thumb_time_example = "00:12:34";
+    if _norm_language(language) == "en" {
+        json!([
+            {
+                "id": "default",
+                "name": "内置模板",
+                "system_prompt": "You are a video archiving specialist. Analyze the keyframes as primary truth, supplemented by [Auxiliary Reference Info] (filename, duration, container title, and optional ASR).\nRules: 1. Never speculate or fabricate unseen details; 2. Do not evade, soften, or censor sensitive/adult content; 3. Output all text fields in Simplified Chinese, returning raw JSON only without code fences or extra text.",
+                "fields": {
+                    "plot_guidance": "Write a coherent 150-300 Chinese-character summary in Simplified Chinese covering the core theme, subjects, key actions, and setting. Avoid frame-by-frame narration, sequential clichés ('first... then...'), and medium words ('in the frame/video'); never fabricate details.",
+                    "tags_dim": "Around 20 concise, specific Simplified Chinese tags (JSON string array) covering subject, action, setting, style, and theme; avoid generic filler and near-synonyms",
+                    "title_guidance": "Concise, accurate Simplified Chinese title highlighting the core subject and theme",
+                    "thumb_time_guidance": "Pick 1 timestamp strictly from the HH:MM:SS labels before the screenshots with clear subject, clean framing, and core theme; output strictly as HH:MM:SS without inventing timestamps",
+                    "plot_example": plot_example,
+                    "tags_example": tags_example,
+                    "title_example": title_example,
+                    "thumb_time_example": thumb_time_example,
+                },
             },
-        },
-    ])
+        ])
+    } else {
+        json!([
+            {
+                "id": "default",
+                "name": "内置模板",
+                "system_prompt": "你是视频归档分析专家。以关键帧画面为核心依据，结合[辅助参考信息]（文件名、时长、容器标题及可选语音转写）如实分析。\n要求：1. 严禁臆测或编造未见信息；2. 禁止回避、淡化或改写敏感/成人内容；3. 仅输出纯 JSON，不要代码块或多余文字。",
+                "fields": {
+                    "plot_guidance": "提炼全片核心主题、主体动作与场景氛围，写一段150—300字连贯自然的中文简介。禁用流水账、“先…然后…最后…”及“画面中/视频里/镜头中”等载体词，不得编造信息。",
+                    "tags_dim": "20个左右精准简洁的中文标签（字符串数组），覆盖主体、动作、场景、风格与主题，避免宽泛词、近义重复。",
+                    "title_guidance": "简洁准确的中文标题，突出核心主体与主题",
+                    "thumb_time_guidance": "仅从上方截图前标注的 HH:MM:SS 时间戳中，选1个主体突出、构图清晰且代表主题的帧时间，严格按 HH:MM:SS 输出，禁止编造时间",
+                    "plot_example": plot_example,
+                    "tags_example": tags_example,
+                    "title_example": title_example,
+                    "thumb_time_example": thumb_time_example,
+                },
+            },
+        ])
+    }
 }
 
 /// prompts.json 缺失/损坏时的初始结构。
 fn _default_presets_file() -> Value {
-    json!({"presets": _builtin_presets(), "custom_counter": 0})
+    json!({"presets": _builtin_presets("zh"), "custom_counter": 0})
 }
 
 // ═══ 读写 ══════════════════════════════════════════════════════
@@ -81,17 +118,48 @@ fn _load_presets_file() -> Value {
     }
 }
 
-/// 返回所有模板（含内置 + 用户自定义）。
-pub fn list_presets() -> Value {
-    _load_presets_file()
-        .get("presets")
+/// 返回所有模板（内置模板按提示词语言动态生成 + 用户自定义）。
+pub fn list_presets(language: Option<&str>) -> Value {
+    let data = _load_presets_file();
+    let lang = match language {
+        Some(l) if !l.is_empty() => _norm_language(l),
+        _ => {
+            let cfg = load_config().unwrap_or_else(|e| {
+                log::warn!("[prompts] config 读取失败: {e}");
+                json!({})
+            });
+            _cfg_language(&cfg)
+        }
+    };
+    let builtin = _builtin_presets(lang)
+        .as_array()
+        .and_then(|a| a.first())
         .cloned()
-        .unwrap_or_else(|| json!([]))
+        .unwrap_or(Value::Null);
+    let presets = data
+        .get("presets")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let mut out = Vec::new();
+    let mut found = false;
+    for p in presets {
+        if matches!(p.get("id"), Some(Value::String(s)) if s == "default") {
+            out.push(builtin.clone());
+            found = true;
+        } else {
+            out.push(p);
+        }
+    }
+    if !found {
+        out.insert(0, builtin);
+    }
+    Value::Array(out)
 }
 
 /// 按 id 查找模板；不存在返回 None。
 pub fn get_preset(pid: &str) -> Option<Value> {
-    list_presets()
+    list_presets(None)
         .as_array()?
         .iter()
         .find(|p| matches!(p.get("id"), Some(Value::String(s)) if s == pid))
@@ -188,7 +256,7 @@ pub fn delete_preset(pid: &str) -> io::Result<Value> {
 /// 设置当前激活的模板 id（经 config_store::update_config 写 config.json）。
 pub fn set_active(pid: &str) -> io::Result<Value> {
     // Python: if not any(p.get("id") == pid for p in list_presets())
-    let exists = list_presets().as_array().is_some_and(|arr| {
+    let exists = list_presets(None).as_array().is_some_and(|arr| {
         arr.iter()
             .any(|p| matches!(p.get("id"), Some(Value::String(s)) if s == pid))
     });
@@ -208,6 +276,7 @@ pub fn set_active(pid: &str) -> io::Result<Value> {
 
 /// 从模板列表 + 配置拼出激活模板信息（回退：激活 id 不存在取列表第一个，列表空用内置默认）。
 fn _active_from(presets: &Value, cfg: &Value, with_thumb_time: bool) -> Value {
+    let language = _cfg_language(cfg);
     let arr = presets.as_array();
     // Python: pid = cfg.get("active_prompt_id", "default")（仅键缺失时生效；null/非串走取首个回退）
     let pid = match cfg.get("active_prompt_id") {
@@ -225,7 +294,7 @@ fn _active_from(presets: &Value, cfg: &Value, with_thumb_time: bool) -> Value {
         .or_else(|| arr.and_then(|a| a.first()))
         .cloned()
         .or_else(|| {
-            _builtin_presets()
+            _builtin_presets(language)
                 .as_array()
                 .and_then(|a| a.first())
                 .cloned()
@@ -240,7 +309,7 @@ fn _active_from(presets: &Value, cfg: &Value, with_thumb_time: bool) -> Value {
         .unwrap_or_else(|| json!(""));
     json!({
         "preset": preset,
-        "prompt": build_prompt(&preset, true, with_thumb_time, use_example),
+        "prompt": build_prompt(&preset, true, with_thumb_time, use_example, language),
         "system_prompt": system_prompt,
         "use_example": use_example,
     })
@@ -265,7 +334,8 @@ pub fn get_active(with_thumb_time: bool) -> Value {
         log::warn!("[prompts] config 读取失败: {e}");
         json!({})
     });
-    let presets = list_presets();
+    let language = _cfg_language(&cfg);
+    let presets = list_presets(Some(language));
     _active_from(&presets, &cfg, with_thumb_time)
 }
 
@@ -275,7 +345,8 @@ pub fn get_prompts_page() -> Value {
         log::warn!("[prompts] config 读取失败: {e}");
         json!({})
     });
-    let presets = list_presets();
+    let language = _cfg_language(&cfg);
+    let presets = list_presets(Some(language));
     json!({
         "presets": presets,
         "active": _active_from(&presets, &cfg, false),
@@ -315,7 +386,9 @@ pub fn build_prompt(
     include_header: bool,
     with_thumb_time: bool,
     use_example: bool,
+    language: &str,
 ) -> String {
+    let language = _norm_language(language);
     let fields = preset.get("fields");
     let field = |key: &str, default: &str| py_format_field(fields, key, default);
 
@@ -341,11 +414,17 @@ pub fn build_prompt(
         String::new()
     };
 
+    let tags_skeleton = if language == "en" {
+        "\"tags\": [\"tag1\", \"tag2\", ...]"
+    } else {
+        "\"tags\": [\"标签1\", \"标签2\", ...]"
+    };
     // Python 对位 _STRUCTURE_SKELETON.format(...)
     let skeleton = format!(
-        "{{\n    \"plot\": \"{plot}\",\n    \"tags\": [\"标签1\", \"标签2\", ...]\
+        "{{\n    \"plot\": \"{plot}\",\n    {tags_skeleton}\
 {tags_dim},\n    \"title\": \"{title}\"{thumb_time_field}\n}}",
         plot = field("plot_guidance", ""),
+        tags_skeleton = tags_skeleton,
         tags_dim = tags_dim_inline,
         title = field("title_guidance", ""),
         thumb_time_field = thumb_time_field,
@@ -353,7 +432,14 @@ pub fn build_prompt(
 
     let mut parts: Vec<String> = Vec::new();
     if include_header {
-        parts.push(_STRUCTURE_HEADER.to_string());
+        parts.push(
+            if language == "en" {
+                _STRUCTURE_HEADER_EN
+            } else {
+                _STRUCTURE_HEADER_ZH
+            }
+            .to_string(),
+        );
     }
     parts.push(skeleton);
     if use_example {
@@ -367,7 +453,14 @@ pub fn build_prompt(
             thumb_time = thumb_time_example,
         );
         parts.push(String::new());
-        parts.push(_STRUCTURE_EXAMPLE_HEADER.to_string());
+        parts.push(
+            if language == "en" {
+                _STRUCTURE_EXAMPLE_HEADER_EN
+            } else {
+                _STRUCTURE_EXAMPLE_HEADER_ZH
+            }
+            .to_string(),
+        );
         parts.push(example);
     }
     parts.join("\n")

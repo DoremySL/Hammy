@@ -441,7 +441,7 @@ pub fn install_dependencies(
     } else {
         "onnxruntime"
     };
-    let steps = InstallSteps::new(4, events);
+    let steps = InstallSteps::new(4, None, events);
     let dyn_log: Option<&dyn Fn(&str)> = log_fn.as_ref().map(|a| a.as_ref() as &dyn Fn(&str));
     let stop_flag: Option<&dyn CancelFlag> = stop.as_ref().map(|a| a.as_ref() as &dyn CancelFlag);
     let dbg = crate::services::installer::dbg_logger();

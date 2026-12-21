@@ -14,27 +14,59 @@ use crate::services::workspace_paths::stable_id;
 // ═══ 共用工具（Python `format_transcribe_block`） ═══════════════════
 
 /// 转录文本 → 提示词辅助上下文块（截断 + 固定声明头，手动/集成共用）。
-pub fn format_transcribe_block(text: &str, lang: &str, max_chars: usize) -> String {
+pub fn format_transcribe_block(
+    text: &str,
+    lang: &str,
+    max_chars: usize,
+    prompt_language: &str,
+) -> String {
     // Python: text = (text or "").strip()
     let text = text.trim();
     if text.is_empty() {
         return String::new();
     }
+    let en = prompt_language.trim().to_lowercase() == "en";
     let max_chars = max_chars.max(100);
     let mut text = text.to_string();
     if text.chars().count() > max_chars {
         let head: String = text.chars().take(max_chars).collect();
-        text = format!("{head}…（已截断）");
+        text = format!(
+            "{head}{}",
+            if en {
+                "… (truncated)"
+            } else {
+                "…（已截断）"
+            }
+        );
     }
-    let mut parts = vec![
-        "【语音辅助参考】".to_string(),
-        "以下结果可能混入ASR模型幻觉，仅供参考，请结合视频画面与其他辅助信息判断，人名部分未获得其他信息佐证不要用于输出：".to_string(),
-    ];
+    let mut parts = if en {
+        vec![
+            "[Speech Auxiliary Reference]".to_string(),
+            "The ASR transcript below may contain errors or hallucinations; treat as weak context and verify against visuals/metadata. Never output uncorroborated person names, proper nouns, or plot claims:".to_string(),
+        ]
+    } else {
+        vec![
+            "【语音辅助参考】".to_string(),
+            "以下 ASR 转写可能含错词或幻觉，仅作弱参考，须结合画面与元数据判断；未获佐证的人名、专名及剧情一律不得输出：".to_string(),
+        ]
+    };
     if !lang.is_empty() {
-        parts.push(format!("- 语言: {lang}"));
+        parts.push(if en {
+            format!("- Language: {lang}")
+        } else {
+            format!("- 语言: {lang}")
+        });
     }
-    parts.push(format!("- 转写文本: {text}"));
-    parts.push("过长的转写文本可能被截断，注意判断".to_string());
+    parts.push(if en {
+        format!("- Transcript: {text}")
+    } else {
+        format!("- 转写文本: {text}")
+    });
+    parts.push(if en {
+        "Note: Long transcripts may be truncated; do not extrapolate from fragments.".to_string()
+    } else {
+        "注意：过长文本可能已截断，勿凭残缺片段推断。".to_string()
+    });
     parts.join("\n")
 }
 
@@ -47,6 +79,7 @@ pub struct AsrInjectWorker {
     pub max_chars: i64,
     pub on_log: crate::runner::LogCb,
     pub stop: Arc<hammy_engine::similarity::AtomicCancel>,
+    pub prompt_language: String,
 }
 
 impl AsrInjectWorker {
@@ -76,7 +109,7 @@ impl AsrInjectWorker {
                 String::new()
             };
             *ctx.extra_meta.lock().unwrap_or_else(|e| e.into_inner()) =
-                format_transcribe_block(&text, "", self.max_chars as usize);
+                format_transcribe_block(&text, "", self.max_chars as usize, &self.prompt_language);
             ctx.complete_stage("asr");
         };
 
@@ -445,18 +478,18 @@ mod tests {
 
     #[test]
     fn format_transcribe_block_cases() {
-        assert_eq!(format_transcribe_block("  ", "", 2000), "");
-        let b = format_transcribe_block("你好", "ja", 2000);
+        assert_eq!(format_transcribe_block("  ", "", 2000, "zh"), "");
+        let b = format_transcribe_block("你好", "ja", 2000, "zh");
         assert!(b.starts_with("【语音辅助参考】"));
         assert!(b.contains("- 语言: ja"));
         assert!(b.contains("- 转写文本: 你好"));
-        assert!(b.contains("过长的转写文本可能被截断，注意判断"));
-        let long = format_transcribe_block(&"字".repeat(2100), "", 2000);
+        assert!(b.contains("注意：过长文本可能已截断，勿凭残缺片段推断。"));
+        let long = format_transcribe_block(&"字".repeat(2100), "", 2000, "zh");
         assert!(long.contains("…（已截断）"));
         assert!(!long.contains(&"字".repeat(2001)));
-        let b2 = format_transcribe_block(&"a".repeat(150), "", 50);
+        let b2 = format_transcribe_block(&"a".repeat(150), "", 50, "zh");
         assert!(b2.contains("…（已截断）"));
-        let b3 = format_transcribe_block("x", "", 2000);
+        let b3 = format_transcribe_block("x", "", 2000, "zh");
         assert!(!b3.contains("- 语言:"));
     }
 }

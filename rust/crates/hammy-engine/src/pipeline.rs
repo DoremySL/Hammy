@@ -1487,7 +1487,10 @@ mod tests {
         client: Arc<dyn ChatTransport>,
         stop: Arc<dyn CancelFlag>,
     ) -> (AIWorker, Arc<PipelineStats>, Arc<Captured>) {
-        let config = Config::default();
+        let config = Config {
+            frame_time_tags: 2,
+            ..Config::default()
+        };
         let stats = Arc::new(PipelineStats::new(1));
         let (tx, rx) = bounded::<Task>(4);
         let captured = Captured::new();

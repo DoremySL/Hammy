@@ -19,22 +19,6 @@ class TestConfigValidate(unittest.TestCase):
         c = Config()
         self.assertEqual((c.sampling_points, c.frames_per_point), (11, 2))
 
-    def test_temperature_clamp_high(self):
-        c = Config(temperature=5.0); c.validate()
-        self.assertEqual(c.temperature, 2.0)
-
-    def test_temperature_clamp_low(self):
-        c = Config(temperature=-1.0); c.validate()
-        self.assertEqual(c.temperature, 0.0)
-
-    def test_top_p_clamp(self):
-        c = Config(top_p=2.0); c.validate()
-        self.assertEqual(c.top_p, 1.0)
-
-    def test_max_tokens_min(self):
-        c = Config(max_tokens=0); c.validate()
-        self.assertEqual(c.max_tokens, 1)
-
     def test_frame_max_side_min(self):
         c = Config(frame_max_side=10); c.validate()
         self.assertEqual(c.frame_max_side, 64)

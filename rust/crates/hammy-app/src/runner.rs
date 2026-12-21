@@ -78,9 +78,6 @@ pub fn build_engine_config(
         cfg.llama_slots = safe_int(ov, "ai_workers", 1).max(1);
     }
 
-    cfg.max_tokens = safe_int(&ai, "max_tokens", cfg.max_tokens);
-    cfg.temperature = safe_float(&ai, "temperature", cfg.temperature);
-    cfg.top_p = safe_float(&ai, "top_p", cfg.top_p);
     cfg.retry_times = safe_int(&ai, "retry_times", cfg.retry_times);
     cfg.ai_timeout = safe_int(&ai, "ai_timeout", cfg.ai_timeout);
     cfg.ai_workers = safe_int(&ai, "ai_workers", cfg.ai_workers);
@@ -131,6 +128,11 @@ pub fn build_engine_config(
         "none" => NamingMode::None,
         // 未知值两段都不加（Python `in (...)` 落空语义）
         _ => NamingMode::None,
+    };
+
+    cfg.prompt_language = match cfg_dict.get("prompt_language") {
+        Some(v) if truthy(Some(v)) => value_to_str(v),
+        _ => "zh".to_string(),
     };
 
     let active = prompts::get_active(cfg.frame_time_tags == 2);
@@ -319,7 +321,11 @@ fn build_tagger_meta_map(
 }
 
 /// 转录上下文映射（Python `_build_transcribe_meta_map` 对位）。
-fn build_transcribe_meta_map(paths: &[String], wcfg: &Value) -> HashMap<String, String> {
+fn build_transcribe_meta_map(
+    paths: &[String],
+    wcfg: &Value,
+    prompt_language: &str,
+) -> HashMap<String, String> {
     let mut result = HashMap::new();
     // Python: if not wcfg.get("enabled", False): return {}
     if !truthy(wcfg.get("enabled")) {
@@ -355,7 +361,12 @@ fn build_transcribe_meta_map(paths: &[String], wcfg: &Value) -> HashMap<String, 
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string();
-        let block = crate::services::rename_aux::format_transcribe_block(&text, &lang, max_chars);
+        let block = crate::services::rename_aux::format_transcribe_block(
+            &text,
+            &lang,
+            max_chars,
+            prompt_language,
+        );
         if !block.is_empty() {
             result.insert(vp.clone(), block);
         }
@@ -817,6 +828,7 @@ fn run_pipeline(
             max_chars,
             on_log: _log_cb.clone().unwrap_or_else(|| Arc::new(|_, _| {})),
             stop: stop.clone(),
+            prompt_language: engine_cfg.prompt_language.clone(),
         }));
         aux_stages.insert("asr".to_string());
     }
@@ -849,7 +861,7 @@ fn run_pipeline(
         pf.tagger_hits = hits;
         pf.literal_meta = Some(q);
     }
-    for (vp, block) in build_transcribe_meta_map(paths, &wcfg) {
+    for (vp, block) in build_transcribe_meta_map(paths, &wcfg, &engine_cfg.prompt_language) {
         prefill.entry(vp).or_default().extra_meta = block;
     }
     let tagged_skip: std::collections::HashSet<String> = if tagger_active {
@@ -952,7 +964,8 @@ fn run_pipeline(
         Some(engine_cfg.rag_vec_threshold),
         engine_cfg.rag_vec_top_n.max(0) as usize,
         pt_mode,
-    );
+    )
+    .with_prompt_language(&engine_cfg.prompt_language);
     // 预热在后台线程，管线结束后 join（至多 2s）
     let term_recall = Arc::new(term_recall);
     let (warm_tx, warm_rx) = std::sync::mpsc::channel::<()>();
@@ -1445,12 +1458,12 @@ mod tests {
         let cfg = build_engine_config(
             &json!({
                 "ai": {"model": "m", "base_url": "http://x/v1", "api_key": "k",
-                       "max_tokens": 100, "temperature": 0.5, "top_p": 0.9,
                        "retry_times": 1, "ai_timeout": 60, "ai_workers": 2,
                        "enforce_json_mode": false, "rag_top_k": 10},
                 "video": {"sampling_points": 3, "frames_per_point": 2,
                           "frame_max_side": 320, "frame_time_tags": 0},
                 "naming": {"naming_mode": "both"},
+                "prompt_language": "en",
                 "experimental": {"rag_vec_enabled": true, "rag_vec_device": "cuda",
                                  "rag_vec_threshold": 0.3, "rag_vec_top_n": 5}
             }),
@@ -1458,9 +1471,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(cfg.model, "m");
-        assert_eq!(cfg.max_tokens, 100);
-        assert_eq!(cfg.temperature, 0.5);
         assert_eq!(cfg.ai_workers, 2);
+        assert_eq!(cfg.prompt_language, "en");
         assert!(!cfg.enforce_json_mode);
         assert_eq!(cfg.rag_top_k, 10);
         assert_eq!(cfg.sampling_points, 3);
@@ -1550,18 +1562,18 @@ mod tests {
     fn transcribe_meta_map_requires_enabled_and_data() {
         // Python tests/test_runner_meta_map.py 直译
         let exp = json!({"enabled": false});
-        assert!(build_transcribe_meta_map(&["x.mp4".to_string()], &exp).is_empty());
+        assert!(build_transcribe_meta_map(&["x.mp4".to_string()], &exp, "zh").is_empty());
         let _g = crate::services::test_util::test_lock();
         crate::services::workspace_paths::set_workspace_root_for_tests(temp_ws("transcribe_ws"));
         crate::services::workspace_store::reset_for_tests();
         let exp = json!({"enabled": true});
-        assert!(build_transcribe_meta_map(&["x.mp4".to_string()], &exp).is_empty());
+        assert!(build_transcribe_meta_map(&["x.mp4".to_string()], &exp, "zh").is_empty());
         let srt_dir = crate::services::workspace_paths::transcribe_srt_dir();
         std::fs::create_dir_all(&srt_dir).unwrap();
-        assert!(build_transcribe_meta_map(&["x.mp4".to_string()], &exp).is_empty());
+        assert!(build_transcribe_meta_map(&["x.mp4".to_string()], &exp, "zh").is_empty());
         let vid = crate::services::workspace_paths::stable_id("x.mp4");
         std::fs::write(srt_dir.join(format!("{vid}.srt")), "").unwrap();
-        assert!(build_transcribe_meta_map(&["x.mp4".to_string()], &exp).is_empty());
+        assert!(build_transcribe_meta_map(&["x.mp4".to_string()], &exp, "zh").is_empty());
         std::fs::write(
             srt_dir.join(format!("{vid}.srt")),
             "1\r\n00:00:00,000 --> 00:00:02,000\r\nこんにちは、世界。\r\n",
@@ -1574,7 +1586,7 @@ mod tests {
             json!({vid.clone(): {"language": "ja"}}).to_string(),
         )
         .unwrap();
-        let got = build_transcribe_meta_map(&["x.mp4".to_string()], &exp);
+        let got = build_transcribe_meta_map(&["x.mp4".to_string()], &exp, "zh");
         assert_eq!(got.len(), 1);
         let txt = got.get("x.mp4").unwrap();
         assert!(txt.contains("こんにちは、世界。"));
@@ -1589,7 +1601,7 @@ mod tests {
             ),
         )
         .unwrap();
-        let got = build_transcribe_meta_map(&["x.mp4".to_string()], &exp200);
+        let got = build_transcribe_meta_map(&["x.mp4".to_string()], &exp200, "zh");
         let txt = got.get("x.mp4").unwrap();
         assert!(txt.contains("…（已截断）"));
         assert!(!txt.contains(&"字".repeat(801)));

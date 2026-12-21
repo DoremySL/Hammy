@@ -93,7 +93,7 @@ pub const AUTO_PROXIES: [&str; 5] = [
     "https://gh.monlor.com",
     "https://ghproxy.monkeyray.net",
 ];
-const PROXY_PROBE_BYTES: u64 = 1 << 20;
+const PROXY_PROBE_BYTES: u64 = 8 << 20;
 const PROXY_PROBE_WINDOW: f64 = 3.0;
 const PROXY_PROBE_TIMEOUT: u64 = 5;
 
@@ -316,6 +316,7 @@ pub fn get_stable_release_assets() -> Value {
 #[derive(Debug, Clone)]
 struct ProbeState {
     n: u64,
+    first_at: Option<Instant>,
     done_at: Option<Instant>,
     err: String,
 }
@@ -347,6 +348,7 @@ fn rank_proxies(
                     p.clone(),
                     ProbeState {
                         n: 0,
+                        first_at: None,
                         done_at: None,
                         err: String::new(),
                     },
@@ -398,6 +400,7 @@ fn rank_proxies(
                 let mut head = Vec::with_capacity(4);
                 let mut buf = vec![0u8; 64 * 1024];
                 let mut n: u64 = 0;
+                let mut first_at: Option<Instant> = None;
                 loop {
                     if n >= PROXY_PROBE_BYTES || abort.load(AtomicOrdering::Acquire) {
                         break;
@@ -410,6 +413,10 @@ fn rank_proxies(
                                 head.extend_from_slice(&buf[..k.min(need)]);
                             }
                             n += k as u64;
+                            if first_at.is_none() {
+                                first_at = Some(Instant::now());
+                                set(&state, &|s| s.first_at = first_at);
+                            }
                             set(&state, &|s| s.n = n);
                         }
                         Err(e) => {
@@ -424,12 +431,12 @@ fn rank_proxies(
                 let invalid_head = head.as_slice() != b"PK\x03\x04";
                 if n > 0 && invalid_head {
                     set(&state, &|s| s.err = "响应非 zip".to_string());
+                } else if n >= PROXY_PROBE_BYTES {
+                    set(&state, &|s| s.done_at = Some(Instant::now()));
                 } else if abort.load(AtomicOrdering::Acquire) {
                     return;
-                } else if n < PROXY_PROBE_BYTES {
-                    set(&state, &|s| s.err = "响应提前结束".to_string());
                 } else {
-                    set(&state, &|s| s.done_at = Some(Instant::now()));
+                    set(&state, &|s| s.err = "响应提前结束".to_string());
                 }
             })
         })
@@ -459,11 +466,16 @@ fn rank_proxies(
     }
     let snap = state.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let speed = |st: &ProbeState| -> f64 {
-        let elapsed = (st.done_at.unwrap_or(end))
-            .saturating_duration_since(start)
-            .as_secs_f64()
-            .max(1e-6);
-        st.n as f64 / elapsed
+        if let Some(done_at) = st.done_at {
+            let elapsed = done_at
+                .saturating_duration_since(st.first_at.unwrap_or(start))
+                .as_secs_f64()
+                .max(1e-6);
+            st.n as f64 / elapsed
+        } else {
+            let elapsed = end.saturating_duration_since(start).as_secs_f64().max(1e-6);
+            st.n as f64 / elapsed
+        }
     };
     let mut ok: Vec<(String, f64)> = proxies
         .iter()
@@ -1379,17 +1391,9 @@ pub fn install(
         return json!({"ok": false, "error": format!("未找到版本渠道: {channel}")});
     }
 
-    let (steps, dl_step, extract_step) = if channel == "stable" {
-        (
-            crate::services::installer::InstallSteps::new(2, push.clone()),
-            1usize,
-            2usize,
-        )
-    } else {
-        let steps = crate::services::installer::InstallSteps::new(3, push.clone());
-        steps.push(1, 0.0);
-        (steps, 2usize, 3usize)
-    };
+    let steps = crate::services::installer::InstallSteps::new(2, Some(&[90.0, 10.0]), push.clone());
+    let dl_step = 1usize;
+    let extract_step = 2usize;
     let ch: Value = if channel == "stable" {
         json!({
             "tag": format!("{STABLE_VERSION} · {STABLE_BUILD_TAG}"),

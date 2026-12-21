@@ -902,11 +902,13 @@
   .exp-badge.err{color:var(--err);background:var(--err-soft)}
 
   /* ── AI 配置页 ── */
-  .ai-mask-wrap{position:relative;margin:-14px -16px;padding:14px 16px}
+  .ai-conn{position:relative;margin:-14px -16px 0;padding:14px 16px}
+  .ai-params,.cfg-sep{border-top:1px solid var(--border);padding-top:14px}
+  .cfg-sep{margin-top:14px}
   .ai-mask{position:absolute;inset:0;z-index:5;display:flex;flex-direction:column;
     align-items:center;justify-content:center;gap:6px;text-align:center;
     background:rgba(17,24,39,.55);backdrop-filter:blur(2px);
-    border-radius:calc(var(--r-xl) - 1px);
+    border-radius:calc(var(--r-xl) - 1px) calc(var(--r-xl) - 1px) 0 0;
     color:#fff;padding:12px 16px}
   .ai-mask-title{display:flex;align-items:center;justify-content:center;gap:6px;
     font-size:13.5px;font-weight:600}
@@ -918,7 +920,7 @@
   .modal-body:has(> .llama-wrap){padding:0}
   .llama-wrap{padding:20px 12px}
   .llama-hero{position:sticky;top:0;z-index:10;display:flex;align-items:center;gap:14px;flex-wrap:wrap;
-    padding:16px 18px;border-radius:var(--r-xl);border:1px solid var(--border);
+    padding:12px 18px;border-radius:var(--r-xl);border:1px solid var(--border);
     background:linear-gradient(135deg,var(--panel-2),var(--panel));margin-bottom:14px;
     transition:border-color .25s,background .25s}
   .llama-hero::after{content:'';position:absolute;left:0;right:0;top:calc(100% + 1px);height:28px;
@@ -928,14 +930,13 @@
   .llama-hero.is-running{border-color:color-mix(in srgb,var(--ok) 45%,transparent);
     background:linear-gradient(135deg,var(--ok-soft),var(--panel-2))}
   .llama-hero-left{display:flex;align-items:center;gap:12px;flex:1;min-width:0}
-  .llama-hero-main{flex:1;min-width:0;display:flex;flex-direction:column;gap:4px}
-  .llama-hero-title{display:flex;align-items:center;gap:9px;flex-wrap:wrap;
+  .llama-hero-main{flex:1;min-width:0;display:flex;align-items:center;gap:10px}
+  .llama-hero-title{display:flex;align-items:center;gap:9px;flex-shrink:0;
     font-size:14.5px;font-weight:700;color:var(--text)}
-  .llama-hero-meta{font-size:11.5px;color:var(--muted);line-height:1.5;
+  .llama-hero-meta{font-size:11.5px;color:var(--muted);line-height:1.5;min-width:0;
     overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
   .llama-hero-meta code{font-size:11px;color:var(--text);background:var(--bar-bg);
     padding:1px 5px;border-radius:var(--r-xs)}
-  .llama-hero-meta strong{color:var(--text)}
   .llama-hero-actions{display:flex;gap:8px;flex-wrap:wrap}
 
   .llama-model-dd{flex:1;min-width:0;width:auto}

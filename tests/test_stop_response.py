@@ -36,9 +36,6 @@ class TestAnalyzeFramesCancel(unittest.TestCase):
 
         config = MagicMock()
         config.ai_timeout = 60
-        config.max_tokens = 100
-        config.temperature = 0.3
-        config.top_p = 1.0
         config.enforce_json_mode = False
         config.retry_times = 0
         config.system_prompt = ""

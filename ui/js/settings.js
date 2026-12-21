@@ -147,36 +147,35 @@ function animateModalBody() {
   body.classList.add('fade-in');
 }
 
-const CFG_FIELDS_AI = [
-  { group: 'AI 服务', noTitle: true, cols: 4, connectBtn: true, fields: [
+const CFG_FIELDS_AI = {
+  conn: [
     { sec: 'ai', key: 'model', label: '模型名称', type: 'text', span: 2, help: '需支持多模态', default: 'model' },
     { sec: 'ai', key: 'base_url', label: 'API 地址', type: 'url', span: 2, help: 'OpenAI 兼容 /v1', default: 'http://localhost:8080/v1' },
     { sec: 'ai', key: 'api_key', label: 'API 密钥', type: 'password', span: 2, help: '本地 AI 服务通常无需填写', default: 'not-needed' },
     { sec: 'ai', key: 'ai_workers', label: '并发数', type: 'number', min: 1, help: '同时发起的 AI 请求数，越大越快但更占内存/显存；开启本地推理集成后由「并发线程 -np」接管', default: 4 },
-  ]},
-  { group: 'AI 生成参数', noTitle: true, cols: 3, fields: [
-    { sec: 'ai', key: 'max_tokens', label: '最大生成长度', type: 'number', min: 1, help: '单次 AI 输出的 Token 上限，改动提示词或开启思考时可按需加大', default: 10240 },
-    { sec: 'ai', key: 'temperature', label: '温度', type: 'number', min: 0, max: 2, step: 0.1, help: '越高模型输出越有创意但可能偏离主题', default: 0.6 },
-    { sec: 'ai', key: 'top_p', label: 'Top-p', type: 'number', min: 0, max: 1, step: 0.05, help: '核采样阈值，与温度共同控制输出多样性', default: 0.8 },
+  ],
+  params: [
     { sec: 'ai', key: 'retry_times', label: '重试次数', type: 'number', min: 0, help: '请求失败后的重试次数', default: 2 },
     { sec: 'ai', key: 'ai_timeout', label: '超时(秒)', type: 'number', min: 1, help: '单次 AI 请求的超时时间', default: 300 },
     { sec: 'ai', key: 'enforce_json_mode', label: 'JSON 模式', type: 'select', options: [['1', '开启'], ['0', '关闭']], default: '1', help: '增加模型以预期结构输出的几率，部分模型不支持' },
-  ]},
-];
-const CFG_FIELDS_PROCESSING = [
-  { group: '视频抽帧', noTitle: true, cols: 3, fields: [
+  ],
+};
+const CFG_FIELDS_PROCESSING = {
+  video: [
     { sec: 'video', key: 'sampling_points', label: '采样点位', type: 'number', min: 1, help: '均匀分布的关键帧取样位置数；采样点位*每点帧数=抽取的最大关键帧数量', default: 11 },
     { sec: 'video', key: 'frames_per_point', label: '每点帧数', type: 'number', min: 1, max: 11, help: '每个点位抽取的最大关键帧数量（上限 11），增大此项可给AI提供连续的画面信息；同点位近似帧会自动去重，关键帧不足时数量会更少', default: 2 },
     { sec: 'video', key: 'frame_max_side', label: '长边像素', type: 'number', min: 64, help: '抽帧图片长边上限', default: 672 },
-  ]},
-  { group: '命名与输出', noTitle: true, cols: 3, fields: [
+  ],
+  output: [
     { sec: 'naming', key: 'naming_mode', label: '日期与初始文件名', type: 'select',
       options: [['date', '添加日期前缀'], ['original', '添加初始文件名后缀'], ['both', '添加两者'], ['none', '都不添加']], default: 'date',
       help: '请至少添加一项，降低重名几率' },
-    { sec: '__gui', key: 'nfo_auto_export', label: 'NFO输出', type: 'bool', onText: '自动导出至同目录', offText: '手动导出', help: '自动导出：自动重命名完成即写入视频同目录' },
+    { sec: '__gui', key: 'prompt_language', label: '提示词语言', type: 'select',
+      options: [['zh', '中文'], ['en', '英文']], default: 'zh',
+      help: '切换内置提示词模板与内部注入提示词的语言' },
     { sec: '__gui', key: 'animation_enabled', label: '动画效果', type: 'bool', default: true, help: '关闭后停用界面动画与过渡效果' },
-  ]},
-];
+  ],
+};
 
 function collectConfigData() {
   const data = { ai: {}, video: {}, naming: {} };
@@ -246,44 +245,54 @@ function renderConfigTab(cfg) {
   const body = $('#modal-body');
   body.replaceChildren();
   const aiMasked = !!(state.llamaEnabled && state.llamaIntegration);
-  for (const g of CFG_FIELDS_AI) {
-    const gd = renderCfgGroup(g, cfg);
-    if (g.connectBtn) {
-      const btnField = document.createElement('div');
-      btnField.className = 'field';
-      btnField.style.justifyContent = 'flex-end';
-      const saveTestBtn = document.createElement('button');
-      saveTestBtn.className = 'btn';
-      saveTestBtn.id = 'btn-save-and-test';
-      saveTestBtn.textContent = '测试连接';
-      saveTestBtn.style.width = '100%';
-      saveTestBtn.onclick = saveConfigAndTest;
-      btnField.appendChild(saveTestBtn);
-      gd.querySelector('.grid-4, .grid-3, .grid-2').appendChild(btnField);
+
+  const aiGroup = document.createElement('div');
+  aiGroup.className = 'group';
+
+  const connGrid = renderCfgGrid(CFG_FIELDS_AI.conn, 4, cfg);
+  const btnField = document.createElement('div');
+  btnField.className = 'field';
+  btnField.style.justifyContent = 'flex-end';
+  const saveTestBtn = document.createElement('button');
+  saveTestBtn.className = 'btn';
+  saveTestBtn.id = 'btn-save-and-test';
+  saveTestBtn.textContent = '测试连接';
+  saveTestBtn.style.width = '100%';
+  saveTestBtn.onclick = saveConfigAndTest;
+  btnField.appendChild(saveTestBtn);
+  connGrid.appendChild(btnField);
+
+  const connWrap = document.createElement('div');
+  connWrap.className = 'ai-conn';
+  connWrap.appendChild(connGrid);
+  if (aiMasked) {
+    const w = connGrid.querySelector('input[data-key="ai_workers"]');
+    if (w) {
+      w.value = Math.max(1, Number(state.llamaParallel) || 1);
+      w.disabled = true;
     }
-    if (aiMasked && g.connectBtn) {
-      const w = gd.querySelector('input[data-key="ai_workers"]');
-      if (w) {
-        w.value = Math.max(1, Number(state.llamaParallel) || 1);
-        w.disabled = true;
-      }
-      const mainGrid = gd.querySelector('.grid-4, .grid-3, .grid-2');
-      const wrap = document.createElement('div');
-      wrap.className = 'ai-mask-wrap';
-      gd.replaceChild(wrap, mainGrid);
-      wrap.appendChild(mainGrid);
-      const mask = document.createElement('div');
-      mask.className = 'ai-mask';
-      mask.innerHTML =
-        '<div class="ai-mask-title">' + icon('warning') + ' 已优先使用本地推理</div>' +
-        '<div class="ai-mask-sub">AI 请求改走本地服务，基础连接设置暂不生效，下方的参数依然生效。</div>';
-      wrap.appendChild(mask);
-    }
-    body.appendChild(gd);
+    const mask = document.createElement('div');
+    mask.className = 'ai-mask';
+    mask.innerHTML =
+      '<div class="ai-mask-title">' + icon('warning') + ' 已优先使用本地推理</div>' +
+      '<div class="ai-mask-sub">AI 请求改走本地服务，基础连接设置暂不生效。</div>';
+    connWrap.appendChild(mask);
   }
-  for (const g of CFG_FIELDS_PROCESSING) {
-    body.appendChild(renderCfgGroup(g, cfg));
-  }
+  aiGroup.appendChild(connWrap);
+
+  const paramsGrid = renderCfgGrid(CFG_FIELDS_AI.params, 3, cfg);
+  paramsGrid.classList.add('ai-params');
+  aiGroup.appendChild(paramsGrid);
+  bindEyeButtons(aiGroup);
+  body.appendChild(aiGroup);
+
+  const procGroup = document.createElement('div');
+  procGroup.className = 'group';
+  procGroup.appendChild(renderCfgGrid(CFG_FIELDS_PROCESSING.video, 3, cfg));
+  const outputGrid = renderCfgGrid(CFG_FIELDS_PROCESSING.output, 3, cfg);
+  outputGrid.classList.add('cfg-sep');
+  procGroup.appendChild(outputGrid);
+  body.appendChild(procGroup);
   if (state.settings_scroll_to === 'ai') {
     setTimeout(() => {
       const target = body.querySelector('.group');
@@ -299,60 +308,57 @@ function renderConfigTab(cfg) {
   }
 }
 
-function renderCfgGroup(g, cfg) {
-  const gd = document.createElement('div');
-  gd.className = 'group';
-  gd.innerHTML = g.noTitle ? '' : `<h3>${g.group}</h3>`;
-  const buildGrid = (fields, cols) => {
-    const grid = document.createElement('div');
-    grid.className = cols === 4 ? 'grid-4' : (cols === 3 ? 'grid-3' : 'grid-2');
-    for (const f of fields) {
-      let val;
-      if (f.sec === '__gui') val = cfg[f.key];
-      else val = cfg[f.sec] ? cfg[f.sec][f.key] : '';
-      const field = document.createElement('div');
-      field.className = 'field';
-      if (f.full) field.style.gridColumn = '1 / -1';
-      else if (f.span) field.style.gridColumn = `span ${f.span}`;
-      if (f.type === 'bool') {
-        const on = (val === undefined || val === null || val === '') ? !!f.default : !!val;
-        const onT = f.onText || '开启', offT = f.offText || '关闭';
-        field.innerHTML = `<label ${f.help ? `data-tip="${esc(f.help)}"` : ''}>${f.label}</label>` +
-          `<div class="dd" data-bool="1" data-sec="${f.sec}" data-key="${f.key}" data-value="${on ? '1' : '0'}">` +
-          `<button class="dd-btn" type="button"><span class="dd-label">${on ? onT : offT}</span>${ddArrow()}</button>` +
-          `<div class="dd-panel">` +
-          `<div class="dd-opt${on ? ' active' : ''}" data-value="1">${onT}</div>` +
-          `<div class="dd-opt${on ? '' : ' active'}" data-value="0">${offT}</div></div></div>`;
-        const dd = field.querySelector('.dd');
-        initDropdown(dd, v => { dd.dataset.value = v; scheduleConfigSave(true); });
-      } else if (f.type === 'select') {
-        const raw = (val === undefined || val === null || val === '') ? f.default : val;
-        const cur = (raw === true || raw === '1') ? '1' : (raw === false || raw === '0') ? '0' : String(raw);
-        const opts = (f.options || []).map(([v, t]) =>
-          `<div class="dd-opt${cur === String(v) ? ' active' : ''}" data-value="${esc(v)}">${esc(t)}</div>`).join('');
-        const curLabel = ((f.options || []).find(([v]) => cur === String(v)) || [])[1] || '';
-        field.innerHTML = `<label ${f.help ? `data-tip="${esc(f.help)}"` : ''}>${f.label}</label>` +
-          `<div class="dd" data-bool="1" data-sec="${f.sec}" data-key="${f.key}" data-value="${esc(cur)}">` +
-          `<button class="dd-btn" type="button"><span class="dd-label">${esc(curLabel)}</span>${ddArrow()}</button>` +
-          `<div class="dd-panel">${opts}</div></div>`;
-        const dd = field.querySelector('.dd');
-        initDropdown(dd, v => { dd.dataset.value = v; scheduleConfigSave(true); });
+function renderCfgGrid(fields, cols, cfg) {
+  const grid = document.createElement('div');
+  grid.className = cols === 4 ? 'grid-4' : (cols === 3 ? 'grid-3' : 'grid-2');
+  for (const f of fields) {
+    let val;
+    if (f.sec === '__gui') val = cfg[f.key];
+    else val = cfg[f.sec] ? cfg[f.sec][f.key] : '';
+    const field = document.createElement('div');
+    field.className = 'field';
+    if (f.full) field.style.gridColumn = '1 / -1';
+    else if (f.span) field.style.gridColumn = `span ${f.span}`;
+    if (f.type === 'bool') {
+      const on = (val === undefined || val === null || val === '') ? !!f.default : !!val;
+      const onT = f.onText || '开启', offT = f.offText || '关闭';
+      field.innerHTML = `<label ${f.help ? `data-tip="${esc(f.help)}"` : ''}>${f.label}</label>` +
+        `<div class="dd" data-bool="1" data-sec="${f.sec}" data-key="${f.key}" data-value="${on ? '1' : '0'}">` +
+        `<button class="dd-btn" type="button"><span class="dd-label">${on ? onT : offT}</span>${ddArrow()}</button>` +
+        `<div class="dd-panel">` +
+        `<div class="dd-opt${on ? ' active' : ''}" data-value="1">${onT}</div>` +
+        `<div class="dd-opt${on ? '' : ' active'}" data-value="0">${offT}</div></div></div>`;
+      const dd = field.querySelector('.dd');
+      initDropdown(dd, v => { dd.dataset.value = v; scheduleConfigSave(true); });
+    } else if (f.type === 'select') {
+      const raw = (val === undefined || val === null || val === '') ? f.default : val;
+      const cur = (raw === true || raw === '1') ? '1' : (raw === false || raw === '0') ? '0' : String(raw);
+      const opts = (f.options || []).map(([v, t]) =>
+        `<div class="dd-opt${cur === String(v) ? ' active' : ''}" data-value="${esc(v)}">${esc(t)}</div>`).join('');
+      const curLabel = ((f.options || []).find(([v]) => cur === String(v)) || [])[1] || '';
+      field.innerHTML = `<label ${f.help ? `data-tip="${esc(f.help)}"` : ''}>${f.label}</label>` +
+        `<div class="dd" data-bool="1" data-sec="${f.sec}" data-key="${f.key}" data-value="${esc(cur)}">` +
+        `<button class="dd-btn" type="button"><span class="dd-label">${esc(curLabel)}</span>${ddArrow()}</button>` +
+        `<div class="dd-panel">${opts}</div></div>`;
+      const dd = field.querySelector('.dd');
+      initDropdown(dd, v => { dd.dataset.value = v; scheduleConfigSave(true); });
+    } else {
+      const ph = f.default != null ? ` placeholder="${esc(String(f.default))}"` : '';
+      const a = `type="${f.type}" data-sec="${f.sec}" data-key="${f.key}" value="${esc(val == null ? '' : val)}"` +
+        (f.min != null ? ` min="${f.min}"` : '') + (f.max != null ? ` max="${f.max}"` : '') + (f.step != null ? ` step="${f.step}"` : '') + ph;
+      if (f.type === 'password') {
+        field.innerHTML = `<label ${f.help ? `data-tip="${esc(f.help)}"` : ''}>${f.label}</label><div class="input-wrap"><input ${a}/><button type="button" class="eye-btn" data-tip="显示/隐藏">${icon('eye')}</button></div>`;
       } else {
-        const ph = f.default != null ? ` placeholder="${esc(String(f.default))}"` : '';
-        const a = `type="${f.type}" data-sec="${f.sec}" data-key="${f.key}" value="${esc(val == null ? '' : val)}"` +
-          (f.min != null ? ` min="${f.min}"` : '') + (f.max != null ? ` max="${f.max}"` : '') + (f.step != null ? ` step="${f.step}"` : '') + ph;
-        if (f.type === 'password') {
-          field.innerHTML = `<label ${f.help ? `data-tip="${esc(f.help)}"` : ''}>${f.label}</label><div class="input-wrap"><input ${a}/><button type="button" class="eye-btn" data-tip="显示/隐藏">${icon('eye')}</button></div>`;
-        } else {
-          field.innerHTML = `<label ${f.help ? `data-tip="${esc(f.help)}"` : ''}>${f.label}</label><input ${a}/>`;
-        }
+        field.innerHTML = `<label ${f.help ? `data-tip="${esc(f.help)}"` : ''}>${f.label}</label><input ${a}/>`;
       }
-      grid.appendChild(field);
     }
-    return grid;
-  };
-  gd.appendChild(buildGrid(g.fields, g.cols));
-  gd.querySelectorAll('.eye-btn').forEach(btn => {
+    grid.appendChild(field);
+  }
+  return grid;
+}
+
+function bindEyeButtons(root) {
+  root.querySelectorAll('.eye-btn').forEach(btn => {
     btn.addEventListener('click', () => {
       const inp = btn.parentElement.querySelector('input');
       const show = inp.type === 'password';
@@ -360,7 +366,6 @@ function renderCfgGroup(g, cfg) {
       btn.innerHTML = icon(show ? 'eye-off' : 'eye');
     });
   });
-  return gd;
 }
 
 async function renderTabWithLoading(bodyEl, fetchFn, renderFn, retryFn) {

@@ -83,6 +83,7 @@ fn test_load_config_missing_file_writes_defaults_in_order() {
             "video",
             "naming",
             "active_prompt_id",
+            "prompt_language",
             "theme",
             "nfo_auto_export",
             "animation_enabled",
@@ -99,9 +100,6 @@ fn test_load_config_missing_file_writes_defaults_in_order() {
             "model",
             "base_url",
             "api_key",
-            "max_tokens",
-            "temperature",
-            "top_p",
             "retry_times",
             "ai_timeout",
             "ai_workers",
@@ -138,9 +136,10 @@ fn test_load_config_fills_missing_and_keeps_user_values() {
     assert_eq!(cfg["theme"], json!("dark"));
     // 缺失段/键补全
     assert_eq!(cfg["ai"]["base_url"], json!("http://localhost:8080/v1"));
-    assert_eq!(cfg["ai"]["max_tokens"], json!(10240));
+    assert_eq!(cfg["video"]["frame_time_tags"], json!(0));
     assert_eq!(cfg["video"]["sampling_points"], json!(11));
     assert_eq!(cfg["active_prompt_id"], json!("default"));
+    assert_eq!(cfg["prompt_language"], json!("zh"));
     assert_eq!(cfg["nfo_auto_export"], json!(false));
     // experimental 段保持空对象（模块配置不合成进此段）
     assert_eq!(cfg["experimental"], json!({}));
@@ -155,6 +154,7 @@ fn test_load_config_fills_missing_and_keeps_user_values() {
             "video",
             "naming",
             "active_prompt_id",
+            "prompt_language",
             "nfo_auto_export",
             "animation_enabled",
             "experimental",
@@ -169,8 +169,6 @@ fn test_load_config_fills_missing_and_keeps_user_values() {
             "temperature",
             "base_url",
             "api_key",
-            "max_tokens",
-            "top_p",
             "retry_times",
             "ai_timeout",
             "ai_workers",

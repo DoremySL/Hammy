@@ -82,7 +82,7 @@ GITHUB_API = "https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=
 # 自动模式加速站（直连失败后测速选源）
 _AUTO_PROXIES = ("https://ghproxy.felicity.land", "https://cfgh.ikgy.top",
                  "https://ghgo.de5.net", "https://gh.monlor.com", "https://ghproxy.monkeyray.net")
-_PROXY_PROBE_BYTES = 1 << 20
+_PROXY_PROBE_BYTES = 8 << 20
 _PROXY_PROBE_WINDOW = 3.0
 _PROXY_PROBE_TIMEOUT = 5.0
 
@@ -219,7 +219,7 @@ def _rank_proxies(target_url: str, stop_event: Optional[threading.Event] = None,
     proxies = list(_AUTO_PROXIES)
     if stop_event is not None and stop_event.is_set():
         raise InstallCancelled()
-    state = {p: {"n": 0, "done_at": None, "err": ""} for p in proxies}
+    state = {p: {"n": 0, "first_at": None, "done_at": None, "err": ""} for p in proxies}
     lock = threading.Lock()
     abort = threading.Event()
 
@@ -230,6 +230,7 @@ def _rank_proxies(target_url: str, stop_event: Optional[threading.Event] = None,
     def _worker(proxy: str) -> None:
         head = bytearray()
         n = 0
+        first_at: Optional[float] = None
         try:
             req = urllib.request.Request(
                 _proxy_url(proxy, target_url),
@@ -247,6 +248,9 @@ def _rank_proxies(target_url: str, stop_event: Optional[threading.Event] = None,
                         if len(head) < 4:
                             head.extend(chunk[:4 - len(head)])
                         n += len(chunk)
+                        if first_at is None:
+                            first_at = time.monotonic()
+                            _set(proxy, first_at=first_at)
                         _set(proxy, n=n)
                 finally:
                     stop_watch()
@@ -256,12 +260,12 @@ def _rank_proxies(target_url: str, stop_event: Optional[threading.Event] = None,
             return
         if n > 0 and bytes(head) != b"PK\x03\x04":
             _set(proxy, err="响应非 zip")
+        elif n >= _PROXY_PROBE_BYTES:
+            _set(proxy, done_at=time.monotonic())
         elif abort.is_set():
             return
-        elif n < _PROXY_PROBE_BYTES:
-            _set(proxy, err="响应提前结束")
         else:
-            _set(proxy, done_at=time.monotonic())
+            _set(proxy, err="响应提前结束")
 
     start = time.monotonic()
     threads = [threading.Thread(target=_worker, args=(p,), daemon=True,
@@ -287,7 +291,9 @@ def _rank_proxies(target_url: str, stop_event: Optional[threading.Event] = None,
     ok = [(p, st) for p, st in snap.items() if not st["err"] and st["n"] > 0]
 
     def _speed(st: Dict[str, Any]) -> float:
-        return st["n"] / max((st["done_at"] or end) - start, 1e-6)
+        if st["done_at"] is not None:
+            return st["n"] / max(st["done_at"] - (st["first_at"] or start), 1e-6)
+        return st["n"] / max(end - start, 1e-6)
 
     ok.sort(key=lambda item: -_speed(item[1]))
     ranked = [p for p, _ in ok]
@@ -1006,14 +1012,11 @@ def install(build_sel: str, log_fn=None, proxy: str = "",
     if channel not in ("stable", "pre"):
         return {"ok": False, "error": f"未找到版本渠道: {channel}"}
 
+    steps = InstallSteps(2, weights=[90, 10])
+    dl_step, extract_step = 1, 2
     if channel == "stable":
-        steps = InstallSteps(2)
-        dl_step, extract_step = 1, 2
         ch = {"tag": f"{STABLE_VERSION} · {STABLE_BUILD_TAG}", "builds": _stable_builds()}
     else:
-        steps = InstallSteps(3)
-        dl_step, extract_step = 2, 3
-        steps.push(1)
         try:
             _check_cancel()
             release = get_latest_release_assets(stop_event=stop_event)

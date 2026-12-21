@@ -552,7 +552,7 @@ pub fn install_dependencies(
     let is_trt = backend == "trt";
     let is_webgpu = backend == "webgpu";
     let total_steps = if is_trt { 5 } else { 3 };
-    let steps = InstallSteps::new(total_steps, events);
+    let steps = InstallSteps::new(total_steps, None, events);
     let dyn_log = as_dyn_log(&log_fn);
     let dbg = crate::services::installer::dbg_logger();
 

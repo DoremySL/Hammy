@@ -43,18 +43,33 @@ const SDK_MAX_RETRY_DELAY: f64 = 8.0;
 /// Python 对位 `0 < retry_after <= 60`（_base_client.py 内联字面量）。
 const SDK_MAX_RETRY_AFTER_DELAY: f64 = 60.0;
 
-/// 第二轮修订指令。Python 对位 `_REFINE_INSTRUCTION`（逐字符保留）。
-const REFINE_INSTRUCTION: &str = concat!(
-    "请结合画面对首轮 JSON 做整体修订，候选词条仅供参考，一切以画面为准：\n",
-    "1. tags：角色/IP 等专名确实出现时采用词条中文名写法，",
-    "与词条同义的首轮自造表述统一为词条写法。\n",
-    "2. plot：仅当词条用词确实更准确时，用它润色与补充首轮 plot；",
-    "不得提及候选列表或检索来源本身。\n",
-    "3. title：可用词条优化用词。\n",
+/// 第二轮修订指令（中/英）。Python 对位 `_REFINE_INSTRUCTION`。
+const REFINE_INSTRUCTION_ZH: &str = concat!(
+    "请以画面为最高依据，对首轮 JSON 进行修订：\n",
+    "1. tags：仅当对应角色/IP/概念确实出现时，采用词条中文名并统一首轮同义自造词；严禁塞入未出现词条。\n",
+    "2. plot：仅在词条用词更准确时微调润色，保持150—300字与原约束，严禁提及词条或检索来源。\n",
+    "3. title：仅在词条明显更准确时优化用词。\n",
 );
+const REFINE_INSTRUCTION_EN: &str = concat!(
+    "Refine the round-1 JSON using the keyframes as ultimate truth (keep all text fields in Simplified Chinese):\n",
+    "1. tags: Only when a candidate's character/IP/concept genuinely appears, adopt its Chinese name and ",
+    "unify round-1 synonyms; never add unconfirmed terms.\n",
+    "2. plot: Polish only when a term improves accuracy; keep the 150-300 Chinese-character limit and ",
+    "never mention the glossary or retrieval source.\n",
+    "3. title: Update wording only if a candidate clearly improves accuracy.\n",
+);
+/// Python 对位 `_REFINE_THUMB`。
+const REFINE_THUMB_ZH: &str = "4. thumb_time：保持首轮结果不变。\n";
+const REFINE_THUMB_EN: &str = "4. thumb_time: Keep the round-1 value unchanged.\n";
 /// Python 对位 `_REFINE_TAIL`。
-const REFINE_TAIL: &str =
-    "输出修订后的完整 JSON（结构、字段顺序与首轮要求完全一致），不要输出任何其他内容。";
+const REFINE_TAIL_ZH: &str =
+    "输出完整修订后 JSON（结构、字段顺序与首轮一致），勿输出任何其他内容。";
+const REFINE_TAIL_EN: &str = "Output the complete revised JSON matching the exact round-1 schema and field order, with no extra text.";
+
+/// Python 对位 `str(getattr(config, "prompt_language", "zh")).lower() == "en"`。
+fn prompt_is_en(config: &Config) -> bool {
+    config.prompt_language.to_lowercase() == "en"
+}
 
 // ═══ 上下文溢出检测 ═════════════════════════════════════════════
 
@@ -499,21 +514,40 @@ fn build_messages(
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_default();
+    let en = prompt_is_en(config);
     // Python 对位 `if duration > 0`（显式比较；NaN > 0 为假 → "未知"，同 Python）
     let dur_str = if duration > 0.0 {
         fmt_hms(duration)
+    } else if en {
+        "Unknown".to_string()
     } else {
         "未知".to_string()
     };
-    let mut meta_parts = vec![
-        format!("- 原始文件名: {vid_name}"),
-        format!("- 视频总时长: {dur_str}"),
-    ];
+    let mut meta_parts = if en {
+        vec![
+            format!("- Original filename: {vid_name}"),
+            format!("- Video duration: {dur_str}"),
+        ]
+    } else {
+        vec![
+            format!("- 原始文件名: {vid_name}"),
+            format!("- 视频总时长: {dur_str}"),
+        ]
+    };
     // Python 对位 `if container_title:`（非空串真值）
     if !container_title.is_empty() {
-        meta_parts.push(format!("- 容器标题: {container_title}"));
+        if en {
+            meta_parts.push(format!("- Container title: {container_title}"));
+        } else {
+            meta_parts.push(format!("- 容器标题: {container_title}"));
+        }
     }
-    let mut meta_info = format!("\n\n[辅助参考信息]\n{}", meta_parts.join("\n"));
+    let meta_header = if en {
+        "[Auxiliary Reference Info]"
+    } else {
+        "[辅助参考信息]"
+    };
+    let mut meta_info = format!("\n\n{meta_header}\n{}", meta_parts.join("\n"));
     if !extra_meta.is_empty() {
         meta_info.push_str("\n\n");
         meta_info.push_str(extra_meta);
@@ -1042,9 +1076,6 @@ fn call_and_parse(
     let mut body = Map::new();
     body.insert("model".into(), json!(model));
     body.insert("messages".into(), Value::Array(messages.to_vec()));
-    body.insert("max_tokens".into(), json!(config.max_tokens));
-    body.insert("temperature".into(), json!(config.temperature));
-    body.insert("top_p".into(), json!(config.top_p));
     if let Some(id) = slot_id {
         // Python 对位 kwargs["extra_body"] = {"id_slot": ...}：SDK 合并进请求体顶层（llama-server 扩展字段）
         body.insert("id_slot".into(), json!(id));
@@ -1202,17 +1233,21 @@ fn refine_round(
     }
     let keywords: Vec<String> = candidates.iter().map(|it| it.keyword.clone()).collect();
 
+    let en = prompt_is_en(config);
+    let instruction = if en {
+        REFINE_INSTRUCTION_EN
+    } else {
+        REFINE_INSTRUCTION_ZH
+    };
+    let tail = if en { REFINE_TAIL_EN } else { REFINE_TAIL_ZH };
     // frame_time_tags==2 时提示模板才含 thumb_time 字段，修订项随之插入
     let thumb_line = if config.frame_time_tags == 2 {
-        "4. thumb_time：保持首轮结果不变。\n"
+        if en { REFINE_THUMB_EN } else { REFINE_THUMB_ZH }
     } else {
         ""
     };
     let cand_sec = term_recall.build_candidates_section(&candidates);
-    let refine_prompt = format!(
-        "{}\n\n{}{}{}",
-        cand_sec, REFINE_INSTRUCTION, thumb_line, REFINE_TAIL,
-    );
+    let refine_prompt = format!("{}\n\n{}{}{}", cand_sec, instruction, thumb_line, tail,);
     // Python 对位 debug 模式：二轮修订上下文（沿用首轮输入 + 首轮回复 + 候选段）
     if config.debug_log {
         let n_img = messages
@@ -1225,9 +1260,8 @@ fn refine_round(
                     .count()
             })
             .unwrap_or(0);
-        let instr_len = REFINE_INSTRUCTION.chars().count()
-            + thumb_line.chars().count()
-            + REFINE_TAIL.chars().count();
+        let instr_len =
+            instruction.chars().count() + thumb_line.chars().count() + tail.chars().count();
         info!(
             "[debug] LLM 二轮修订 ━━ {}\n[沿用首轮输入：{} 图片 + 预设]\n[assistant 首轮回复 {} 字]:\n{}\n{}\n[修订指令 {} 字]",
             Path::new(video_path)

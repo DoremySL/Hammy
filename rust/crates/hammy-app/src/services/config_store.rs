@@ -18,9 +18,6 @@ fn _default_config() -> Value {
             "model": "model",
             "base_url": "http://localhost:8080/v1",
             "api_key": "not-needed",
-            "max_tokens": 10240,
-            "temperature": 0.6,
-            "top_p": 0.8,
             "retry_times": 2,
             "ai_timeout": 300,
             "ai_workers": 4,
@@ -30,14 +27,16 @@ fn _default_config() -> Value {
             "sampling_points": 11,
             "frames_per_point": 2,
             "frame_max_side": 672,
-            "frame_time_tags": 2,
+            "frame_time_tags": 0,
         },
         "naming": {
             "naming_mode": "date",
         },
 
         "active_prompt_id": "default",
+        "prompt_language": "zh",
         "theme": "",
+        // NFO 输出设置项已移除（默认手动导出）；自动导出功能暂留，后续改造
         "nfo_auto_export": false,
         "animation_enabled": true,
         "experimental": {},

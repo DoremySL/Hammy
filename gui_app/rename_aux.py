@@ -8,21 +8,33 @@ from batch_rename.env import logger
 from .workspace_paths import stable_id
 
 
-def format_transcribe_block(text: str, lang: str = "", max_chars: int = 2000) -> str:
+def format_transcribe_block(text: str, lang: str = "", max_chars: int = 2000,
+                            prompt_language: str = "zh") -> str:
     """转写文本 → 提示词辅助上下文块（截断 + 固定声明头，手动/集成共用）。"""
     text = (text or "").strip()
     if not text:
         return ""
+    en = str(prompt_language or "").strip().lower() == "en"
     max_chars = max(100, max_chars)
     if len(text) > max_chars:
-        text = text[:max_chars] + "…（已截断）"
-    parts = ["【语音辅助参考】",
-             "以下结果可能混入ASR模型幻觉，仅供参考，请结合视频画面与其他辅助信息判断，"
-             "人名部分未获得其他信息佐证不要用于输出："]
-    if lang:
-        parts.append(f"- 语言: {lang}")
-    parts.append(f"- 转写文本: {text}")
-    parts.append("过长的转写文本可能被截断，注意判断")
+        text = text[:max_chars] + ("… (truncated)" if en else "…（已截断）")
+    if en:
+        parts = ["[Speech Auxiliary Reference]",
+                 "The ASR transcript below may contain errors or hallucinations; treat as weak context "
+                 "and verify against visuals/metadata. Never output uncorroborated person names, "
+                 "proper nouns, or plot claims:"]
+        if lang:
+            parts.append(f"- Language: {lang}")
+        parts.append(f"- Transcript: {text}")
+        parts.append("Note: Long transcripts may be truncated; do not extrapolate from fragments.")
+    else:
+        parts = ["【语音辅助参考】",
+                 "以下 ASR 转写可能含错词或幻觉，仅作弱参考，须结合画面与元数据判断；"
+                 "未获佐证的人名、专名及剧情一律不得输出："]
+        if lang:
+            parts.append(f"- 语言: {lang}")
+        parts.append(f"- 转写文本: {text}")
+        parts.append("注意：过长文本可能已截断，勿凭残缺片段推断。")
     return "\n".join(parts)
 
 
@@ -32,11 +44,13 @@ class AsrInjectWorker:
     stage_key = "asr"
 
     def __init__(self, missing: List[str], max_chars: int,
-                 on_log: Callable[[str, str], None], stop_event: threading.Event):
+                 on_log: Callable[[str, str], None], stop_event: threading.Event,
+                 prompt_language: str = "zh"):
         self.missing = missing
         self.max_chars = max(100, int(max_chars))
         self.on_log = on_log
         self.stop_event = stop_event
+        self.prompt_language = prompt_language
 
     def run(self, pipeline) -> None:
         try:
@@ -55,7 +69,8 @@ class AsrInjectWorker:
             if ctx is None:
                 return
             text = (entry.get("text") or "").strip() if entry.get("ok") else ""
-            ctx.extra_meta = format_transcribe_block(text, "", self.max_chars)
+            ctx.extra_meta = format_transcribe_block(
+                text, "", self.max_chars, self.prompt_language)
             ctx.complete_stage(self.stage_key)
 
         r = transcribe_cpp.run_inject_batch(

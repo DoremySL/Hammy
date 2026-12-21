@@ -18,16 +18,40 @@ _RETRY_SIZES = {16, 8}   # 这些批次大小有 1 次重试机会，其余失�
 _REQUEST_TIMEOUT = 60    # 单次请求超时（秒）：整批 64 行翻译响应可能较慢
 _TEMPERATURE = 0.2       # 翻译用低温：输出更稳定、措辞更一致
 
-_SYSTEM_PROMPT = """你是一个字幕翻译专家。用户会提供语音转写生成的带编号字幕文本，你必须逐行翻译为简体中文（必须使用简体字，禁止使用繁体字）。
-翻译要求：
-1. 忠实准确，允许直白或粗俗的描述，不删减、不回避，保持作品原貌。
-2. 修正转写错误的部分，译文口语自然、简短，适合屏幕显示，符合中文表达习惯。
-3. 人名、地名等专有名词前后译法保持一致。
-4. 每行独立翻译，不合并、不拆分、不调换顺序；即使某行很短或只是语气词，也必须翻译，不得跳过。
+_SYSTEM_PROMPT = {
+    "zh": """你是专业字幕翻译专家，将带编号的语音转写文本逐行译为自然口语化的简体中文（严禁繁体字）。
+要求：
+1. 忠实原貌，允许直白或粗俗表达，不删减不回避；
+2. 结合语境修正明显转写错词，译文简短适合屏幕显示；
+3. 专名与称呼结合上文保持前后一致；
+4. 严禁合并、拆分、调换或跳过任何行（含极短句与语气词）。
 输出格式：
-1. 每行输入对应一行输出，保持编号和行数完全一致
-2. 将翻译结果包裹在 <textarea> 标签内输出
-3. 标签内只输出“编号. 翻译”格式，不要添加解释或注释"""
+1. 行数与编号 1~n 必须与输入完全一致；
+2. 全部结果包裹在 <textarea>...</textarea> 内；
+3. 每行仅输出“编号. 译文”，不要原文、注释或多余文字。""",
+    "en": """You are a subtitle translator. Translate the numbered ASR lines line by line into natural, concise Simplified Chinese (Traditional Chinese is forbidden).
+Rules:
+1. Stay faithful—preserve blunt or explicit phrasing without censoring or omitting;
+2. Fix obvious ASR errors via context; keep lines short for on-screen reading;
+3. Keep proper nouns and terms consistent with prior context;
+4. Never merge, split, reorder, or skip any line (including short fragments or interjections).
+Output format:
+1. Match the exact input line count and numbering (1 to n);
+2. Wrap all output inside <textarea>...</textarea>;
+3. Output strictly "Number. Translation" per line, with no source text or commentary.""",
+}
+_CONTEXT_HEADER = {
+    "zh": "### 上文参考（仅作语境与译名参考，勿翻译或输出）：",
+    "en": "### Prior Context (reference only; do NOT translate or output):",
+}
+_TRANSLATE_HEADER = {
+    "zh": "### 请逐行翻译（共 {n} 行，编号 1~{n}，结果用 <textarea> 包裹）：",
+    "en": "### Translate line by line ({n} lines, numbered 1~{n}; wrap in <textarea>, output Simplified Chinese):",
+}
+
+
+def _norm_language(value: object) -> str:
+    return "en" if str(value or "").strip().lower() == "en" else "zh"
 
 
 class TranslationCancelled(Exception):
@@ -94,13 +118,14 @@ def _get_client(api_key: str, base_url: str):
         return client
 
 
-def _call_ai(prompt: str, api_key: str, base_url: str, model: str) -> str:
+def _call_ai(prompt: str, api_key: str, base_url: str, model: str,
+             prompt_language: str = "zh") -> str:
     """调用 OpenAI 兼容 API（同步，SDK 实现），参数用本模块专用常量。"""
     client = _get_client(api_key, base_url)
     resp = client.chat.completions.create(
         model=model,
         messages=[
-            {'role': 'system', 'content': _SYSTEM_PROMPT},
+            {'role': 'system', 'content': _SYSTEM_PROMPT[_norm_language(prompt_language)]},
             {'role': 'user', 'content': prompt},
         ],
         timeout=_REQUEST_TIMEOUT,
@@ -153,7 +178,8 @@ def translate_srt_file(src_path: str, dest_path: str,
                        api_key: str, base_url: str, model: str,
                        workers: int = 4,
                        log_fn: Optional[Callable[[str], None]] = None,
-                       stop_event: Optional[object] = None) -> None:
+                       stop_event: Optional[object] = None,
+                       prompt_language: str = "zh") -> None:
     """翻译 SRT 为简体中文并保存；按 workers 拆分并行，批内按 _BATCH_SIZE 分批。
 
     stop_event 置位后在下一批翻译前抛 TranslationCancelled（进行中的批完成后生效）。
@@ -183,7 +209,8 @@ def translate_srt_file(src_path: str, dest_path: str,
             _check_stop()
             prev_ctx = _translate_batch_with_retry(chunk[i:i + _BATCH_SIZE],
                                                    api_key, base_url, model, log_fn,
-                                                   prev_ctx=prev_ctx)
+                                                   prev_ctx=prev_ctx,
+                                                   prompt_language=prompt_language)
 
     if chunk_count <= 1:
         _translate_chunk(segments)
@@ -202,6 +229,7 @@ def _translate_batch_with_retry(
     api_key: str, base_url: str, model: str,
     log_fn: Callable[[str], None],
     prev_ctx: Optional[list] = None,
+    prompt_language: str = "zh",
 ) -> Optional[list]:
     """翻译单个批次，带行数校验 + 分级重试/拆分。
 
@@ -216,8 +244,8 @@ def _translate_batch_with_retry(
 
     for attempt in range(max_attempts):
         try:
-            prompt = _build_prompt(batch, prev_ctx)
-            raw_response = _call_ai(prompt, api_key, base_url, model)
+            prompt = _build_prompt(batch, prev_ctx, prompt_language)
+            raw_response = _call_ai(prompt, api_key, base_url, model, prompt_language)
             trans_map = _extract_translation(raw_response)
 
             if len(trans_map) == size:
@@ -244,9 +272,9 @@ def _translate_batch_with_retry(
     if size > 8:
         mid = size // 2
         ctx1 = _translate_batch_with_retry(batch[:mid], api_key, base_url, model,
-                                           log_fn, prev_ctx)
+                                           log_fn, prev_ctx, prompt_language)
         ctx2 = _translate_batch_with_retry(batch[mid:], api_key, base_url, model,
-                                           log_fn, ctx1)
+                                           log_fn, ctx1, prompt_language)
         return ctx2 or ctx1
     log_fn(f"  片段 {batch[0]['idx']}~{batch[-1]['idx']} 翻译失败（重试耗尽），保留原文")
     return None
@@ -254,15 +282,18 @@ def _translate_batch_with_retry(
 
 # ── 提示词构建 & 响应解析 ──
 
-def _build_prompt(batch: List[dict], prev_ctx: Optional[list] = None) -> str:
+def _build_prompt(batch: List[dict], prev_ctx: Optional[list] = None,
+                  prompt_language: str = "zh") -> str:
     """构建翻译提示词；prev_ctx 为上一批结尾的 (原文, 译文) 参考，用于延续语境与译名。"""
+    language = _norm_language(prompt_language)
     parts = []
     if prev_ctx:
-        parts.append("###上文参考（仅供理解语境与统一译名，不要翻译，不要输出）：")
+        parts.append(_CONTEXT_HEADER[language])
         for src, dst in prev_ctx:
             parts.append(f"{src} → {dst}")
+        parts.append("")
     n = len(batch)
-    parts.append(f"###请翻译以下内容（共 {n} 行，编号 1~{n}；保持编号对齐，结果用 <textarea> 包裹）")
+    parts.append(_TRANSLATE_HEADER[language].format(n=n))
     parts.append("<textarea>")
     for j, seg in enumerate(batch):
         parts.append(f"{j+1}. {seg['text']}")
