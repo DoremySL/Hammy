@@ -1,19 +1,21 @@
 """工具函数：文件 I/O、终端显示。"""
 import os
-import platform
 import shutil
 import stat
+import sys
 from pathlib import Path
 from typing import Tuple, Union
 
 from .env import LONG_PATH_PREFIX, SEP_CHAR, SEP_CHAR_SOFT, SEP_WIDTH, SEP_INDENT, logger
 from .types import SummaryStats
 
+_IS_WIN = sys.platform == "win32"
+
 
 # ── 文件操作 ──
 def to_long_path(path: str) -> str:
     """Windows 长路径前缀，突破 260 字符限制。"""
-    if platform.system() == "Windows":
+    if _IS_WIN:
         if path.startswith(LONG_PATH_PREFIX):
             return path
         abs_path = os.path.abspath(path)

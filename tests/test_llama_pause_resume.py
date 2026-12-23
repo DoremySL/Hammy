@@ -123,7 +123,7 @@ class TestTaskHooks(unittest.TestCase):
                 stack.enter_context(p)
             r = api.detect_ip_tags([["vid1", "C:/v.mp4"]])
         self.assertTrue(r["ok"])                          # 单视频异常不影响整体
-        self.assertEqual(r["results"]["vid1"]["error"], "抽帧失败")
+        self.assertEqual(r["results"]["vid1"]["error"], "抽帧异常: boom")
         pause_mock.assert_called_once()   # 开始前让出显存
 
     def test_detect_speech_pauses(self):
@@ -454,7 +454,8 @@ class TestReaderThreadExitCleanup(unittest.TestCase):
         with mock.patch("gui_app.llama_cpp._llama_proc", proc), \
              mock.patch("gui_app.llama_cpp._llama_state", state), \
              mock.patch("gui_app.llama_cpp.unregister_subprocess"):
-            llama_cpp._reader_thread(proc, lambda m: None)
+            import threading
+            llama_cpp._reader_thread(proc, lambda m: None, [], threading.Lock())
         return proc, state
 
     def test_pipe_waits_with_short_timeout(self):

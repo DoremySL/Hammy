@@ -10,7 +10,7 @@ use log::{info, warn};
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::collector::mpegts_packet_size;
+use crate::collector::{_SKIP_DIRS, mpegts_packet_size};
 use crate::dedup::DUPLICATES_DIR;
 use crate::dependencies::FFmpegTools;
 use crate::env::CREATE_NO_WINDOW;
@@ -20,8 +20,6 @@ use crate::similarity::{AtomicCancel, CancelFlag};
 use crate::utils::{
     is_junction, normcase_normpath, path_exists, path_stat, py_path_str, rename_file, to_long_path,
 };
-
-const _SKIP_DIRS: [&str; 2] = ["_failed", DUPLICATES_DIR];
 
 const _PROBE_TIMEOUT_SEC: f64 = 30.0;
 const _VALIDATE_TIMEOUT_SEC: f64 = 30.0;
@@ -110,7 +108,10 @@ impl FormatFixer {
         }
         let mut child = match command.spawn() {
             Ok(c) => c,
-            Err(_) => return None, // Python 对位 except OSError → None
+            Err(e) => {
+                warn!("格式修复: 启动子进程失败: {e}");
+                return None;
+            }
         };
         let stdout_pipe = child.stdout.take();
         let stderr_pipe = child.stderr.take();
@@ -340,7 +341,7 @@ fn mp4_complete(path: &str) -> bool {
             return true;
         }
         if box_size < 8 {
-            return true;
+            return false;
         }
         pos = match pos.checked_add(box_size as usize) {
             Some(p) => p,
@@ -588,9 +589,16 @@ impl FormatFixer {
             return (None, "目标重名无法避让".to_string());
         }
         let dest = dest.expect("status Ok implies dest");
-        let (ok, _err) = rename_file(path, &dest);
+        let (ok, err) = rename_file(path, &dest);
         if !ok {
-            return (None, "重命名失败".to_string());
+            return (
+                None,
+                if err.is_empty() {
+                    "重命名失败".to_string()
+                } else {
+                    err
+                },
+            );
         }
         (Some(dest.to_string_lossy().to_string()), String::new())
     }
@@ -978,13 +986,13 @@ mod tests {
         std::fs::write(&p, &content2).unwrap();
         assert!(mp4_complete(&path));
 
-        // 非法 box_size（<8）→ 视为完整（Python 语义）
+        // 非法 box_size（<8）→ 损坏/不完整
         let mut content3: Vec<u8> = Vec::new();
         content3.extend(4u32.to_be_bytes());
         content3.extend(b"junk");
         content3.extend([0u8; 10]);
         std::fs::write(&p, &content3).unwrap();
-        assert!(mp4_complete(&path));
+        assert!(!mp4_complete(&path));
     }
 
     #[test]

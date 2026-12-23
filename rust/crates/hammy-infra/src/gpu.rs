@@ -19,7 +19,6 @@ pub struct GpuInfo {
     pub driver_version: String,
     /// 驱动支持的最高 CUDA 版本（nvidia-smi 表头）
     pub cuda_max: String,
-    pub vram_mb: i64,
     /// 推荐档位："cpu" / "cu132" / "cu126"
     pub recommended: String,
 }
@@ -32,7 +31,6 @@ impl Default for GpuInfo {
             gpu_name: String::new(),
             driver_version: String::new(),
             cuda_max: String::new(),
-            vram_mb: 0,
             recommended: "cpu".to_string(),
         }
     }
@@ -109,15 +107,17 @@ impl NvidiaSmiRunner for RealNvidiaSmiRunner {
                     }
                     thread::sleep(Duration::from_millis(25));
                 }
-                Err(e) => return Err(e.to_string()),
+                Err(e) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(e.to_string());
+                }
             }
         }
     }
 }
 
 // ═══ 检测主体 ═══════════════════════════════════════════════════
-
-static RE_VRAM: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(\d+)").expect("static regex"));
 
 /// Python 对位 `detect_gpu`。
 pub fn detect_gpu() -> GpuInfo {
@@ -137,10 +137,9 @@ pub fn detect_gpu_cached() -> GpuInfo {
 /// [`detect_gpu`] 的测试 seam 版（对位 Python mock Popen）。
 pub fn detect_gpu_with(runner: &dyn NvidiaSmiRunner) -> GpuInfo {
     let mut result = GpuInfo::default();
-    // Python: nvidia-smi --query-gpu=name,driver_version,memory.total --format=csv,noheader
     let out = match runner.run(
         &[
-            "--query-gpu=name,driver_version,memory.total",
+            "--query-gpu=name,driver_version",
             "--format=csv,noheader",
         ],
         5.0,
@@ -166,12 +165,6 @@ pub fn detect_gpu_with(runner: &dyn NvidiaSmiRunner) -> GpuInfo {
     result.has_nvidia = true;
     result.gpu_name = parts[0].to_string();
     result.driver_version = parts[1].to_string();
-    if parts.len() >= 3 {
-        // Python: re.search(r"(\d+)") → int；溢出回 0（显存值实际不出现）
-        if let Some(m) = RE_VRAM.captures(parts[2]) {
-            result.vram_mb = m[1].parse().unwrap_or(0);
-        }
-    }
     result.cuda_max = query_cuda_version_with(runner);
     result.recommended = recommend_cuda(&result.cuda_max);
     result
@@ -208,11 +201,8 @@ pub fn query_cuda_version_with(runner: &dyn NvidiaSmiRunner) -> String {
     String::new()
 }
 
-/// GPU 档位表（Python `_CUDA_TIERS`）：cu132 驱动≥580 / cu126 560-579。
-pub const CUDA_TIERS: &[(&str, &str, &str)] = &[
-    ("cu132", "CUDA 13.2", "驱动 580 及以上"),
-    ("cu126", "CUDA 12.6", "驱动 560 ~ 579"),
-];
+/// GPU 档位表（Python `_CUDA_TIERS`）。
+pub const CUDA_TIERS: &[(&str, &str)] = &[("cu132", "13.2"), ("cu126", "12.6")];
 
 /// Python `_CUDA_CANDIDATES` 对位（已按 CUDA 版本降序）。
 pub const CUDA_CANDIDATES: &[(&str, &str)] = &[("cu132", "13.2"), ("cu126", "12.6")];
@@ -310,15 +300,13 @@ mod tests {
         assert!(g.has_nvidia);
         assert_eq!(g.gpu_name, "NVIDIA GeForce RTX 4070");
         assert_eq!(g.driver_version, "580.88");
-        assert_eq!(g.vram_mb, 12288);
         assert_eq!(g.cuda_max, "13.3");
         assert_eq!(g.recommended, "cu132");
-        // 字段序 = Python dict 构造序
         let json = serde_json::to_string(&g).unwrap();
         assert_eq!(
             json,
             "{\"has_nvidia\":true,\"gpu_name\":\"NVIDIA GeForce RTX 4070\",\
-             \"driver_version\":\"580.88\",\"cuda_max\":\"13.3\",\"vram_mb\":12288,\
+             \"driver_version\":\"580.88\",\"cuda_max\":\"13.3\",\
              \"recommended\":\"cu132\"}"
         );
     }
@@ -331,7 +319,6 @@ mod tests {
         );
         let g = detect_gpu_with(&fake);
         assert_eq!(g.gpu_name, "GPU A");
-        assert_eq!(g.vram_mb, 8192);
         assert_eq!(g.recommended, "cu126");
     }
 
@@ -399,21 +386,8 @@ mod tests {
         });
         let g = detect_gpu_with(&fake);
         assert!(g.has_nvidia);
-        assert_eq!(g.vram_mb, 0);
         assert_eq!(g.cuda_max, "13.3");
         assert_eq!(g.recommended, "cu132");
-    }
-
-    #[test]
-    fn detect_gpu_vram_without_digits_zero() {
-        let mut fake = FakeRunner::ok("RTX 4070, 580.88, unknown MiB", "CUDA Version: 13.3");
-        fake.query_out = Ok(SmiOutput {
-            code: 0,
-            stdout: "RTX 4070, 580.88, unknown MiB".to_string(),
-        });
-        let g = detect_gpu_with(&fake);
-        assert_eq!(g.vram_mb, 0);
-        assert!(g.has_nvidia);
     }
 
     #[test]
@@ -515,13 +489,7 @@ mod tests {
     #[test]
     fn cuda_tiers_table_locked() {
         // 档位表逐项对位 installer._CUDA_TIERS / _CUDA_CANDIDATES
-        assert_eq!(
-            CUDA_TIERS,
-            &[
-                ("cu132", "CUDA 13.2", "驱动 580 及以上"),
-                ("cu126", "CUDA 12.6", "驱动 560 ~ 579"),
-            ]
-        );
+        assert_eq!(CUDA_TIERS, &[("cu132", "13.2"), ("cu126", "12.6")]);
         assert_eq!(CUDA_CANDIDATES, &[("cu132", "13.2"), ("cu126", "12.6")]);
     }
 

@@ -25,7 +25,9 @@ def move_with_companion(full_path: str, subdir: str) -> Tuple[bool, Optional[Pat
             return False, None, "系统重命名失败"
         src_nfo = p.with_suffix(".nfo")
         if path_exists(str(src_nfo)):
-            rename_file(str(src_nfo), str(dest.with_suffix(".nfo")))
+            nfo_ok, nfo_err = rename_file(str(src_nfo), str(dest.with_suffix(".nfo")))
+            if not nfo_ok:
+                logger.warning(f"移动伴随 NFO 失败: {src_nfo.name}: {nfo_err}")
         return True, dest, ""
     except Exception as e:
         return False, None, str(e)

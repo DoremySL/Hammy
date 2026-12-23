@@ -117,8 +117,8 @@ class TestApiLayer(unittest.TestCase):
         self.assertIn("recursive=true", url)
 
     def test_resolve_download_url(self):
-        url = md.resolve_download_url("hf", "unsloth/Qwen-GGUF",
-                                      "Qwen-GGUF-Q4_K_M.gguf")
+        url = md.get_source("hf").file_url("unsloth/Qwen-GGUF",
+                                           "Qwen-GGUF-Q4_K_M.gguf", "main")
         self.assertEqual(url, md.HF_ENDPOINT
                          + "/unsloth/Qwen-GGUF/resolve/main/Qwen-GGUF-Q4_K_M.gguf")
 
@@ -196,7 +196,7 @@ class TestModelScopeSource(unittest.TestCase):
         self.assertIn("/api/v1/models/org/repo/repo/files", url)
 
     def test_ms_urls_use_master(self):
-        self.assertEqual(md.resolve_download_url("ms", "org/repo", "f.gguf"),
+        self.assertEqual(md.get_source("ms").file_url("org/repo", "f.gguf", "master"),
                          md.MS_ENDPOINT + "/models/org/repo/resolve/master/f.gguf")
         self.assertEqual(md.repo_page_url("ms", "org/repo"),
                          md.MS_ENDPOINT + "/models/org/repo")

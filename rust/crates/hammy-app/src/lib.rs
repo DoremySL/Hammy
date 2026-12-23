@@ -82,10 +82,6 @@ fn dispatch(
             let data = args.first().cloned().unwrap_or(Value::Null);
             services::config_store::save_config(&data).map_err(|e| format!("保存配置失败: {e}"))
         }
-        "check_startup" => {
-            // Python gui_app/env.py check_all_startup_deps 对位
-            Ok(services::env::check_all_startup_deps())
-        }
         "scan" => Ok(services::discovery::scan_all()),
         "add_sources" => add_sources(args),
         "remove_source" => {
@@ -247,8 +243,10 @@ fn dispatch(
             let (moved, errors) = hammy_engine::dedup::move_to_duplicates(&remove_paths);
             let mut hist_removed = 0usize;
             for p in &moved {
-                if services::workspace_service::remove_history_for_path(p).unwrap_or(false) {
-                    hist_removed += 1;
+                match services::workspace_service::remove_history_for_path(p) {
+                    Ok(true) => hist_removed += 1,
+                    Ok(false) => {}
+                    Err(e) => eprintln!("[sources] 清理 history 失败 ({p}): {e}"),
                 }
             }
             let mut result = services::discovery::scan_all();
@@ -573,10 +571,6 @@ fn dispatch(
         "get_tagger_tagged_ids" => Ok(services::tagger::get_tagger_tagged_ids()),
         "get_tagger_category_ids" => Ok(services::tagger::get_tagger_category_ids()),
         // ── RAG 向量检索（experimental.py rag_vec 段对位） ──
-        "get_rag_vec_status" => {
-            let exp = args.first().cloned().filter(|v| !v.is_null());
-            Ok(services::ort_embedding::get_rag_vec_status(exp.as_ref()))
-        }
         "get_rag_vec_mirrors" => Ok(services::ort_embedding::get_rag_vec_mirrors()),
         "install_rag_vec" => {
             let device = args.first().and_then(Value::as_str).unwrap_or("gpu");
@@ -672,10 +666,6 @@ fn dispatch(
             services::gates::download_controls().set_cancel();
             services::llama_cpp::push_log("正在停止安装…", "info");
             Ok(json!({"ok": true}))
-        }
-        "get_uv_status" => {
-            let env = hammy_infra::uv_env::UvEnv::new(&services::env::app_root());
-            Ok(serde_json::to_value(env.get_uv_status()).unwrap_or(Value::Null))
         }
         "clean_uv_cache" => {
             let Some(_g) = services::gates::try_install_lock() else {
@@ -847,25 +837,6 @@ fn dispatch(
             let dark = args.first().and_then(Value::as_bool).unwrap_or(false);
             Ok(set_titlebar_dark(app, dark))
         }
-        // Bing 搜索（Python open_bing_search 对位）
-        "open_bing_search" => {
-            let query = arg_str(args, 0, "query")?;
-            // urllib.parse.quote 对位：非保留字符按 UTF-8 百分号编码
-            let mut encoded = String::new();
-            for b in query.bytes() {
-                match b {
-                    b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                        encoded.push(b as char)
-                    }
-                    _ => encoded.push_str(&format!("%{b:02X}")),
-                }
-            }
-            let url = format!("https://bing.com/search?q={encoded}");
-            if let Err(e) = shell_integrations::open_url_default_browser(&url) {
-                return Ok(json!({"ok": false, "error": format!("打开浏览器失败: {e}")}));
-            }
-            Ok(json!({"ok": true}))
-        }
         // 未知方法显式报错（禁静默假成功）
         other => Err(format!("未实现的 API 方法: {other}")),
     }
@@ -1020,7 +991,13 @@ fn add_sources(args: &[Value]) -> Result<Value, String> {
         }
         valid.push(p.to_string());
     }
-    let import_counts = services::nfo_import::import_from_sources(&valid).ok();
+    let import_counts = match services::nfo_import::import_from_sources(&valid) {
+        Ok(c) => Some(c),
+        Err(e) => {
+            eprintln!("[sources] NFO 导入失败: {e}");
+            None
+        }
+    };
     let mut result = services::discovery::scan_all();
     if let Some(counts) = import_counts {
         result["nfo_import"] = counts;
@@ -1037,22 +1014,6 @@ fn process_cmd(
     let paths = arg_str_list(args, 0, "paths")?;
     // Python _process_lock 语义由 runner.start_lock 提供
 
-    // [N/M] 进度行解析（Python `^\s*\[(\d+)/(\d+)\]` 对位）
-    let progress_re = |line: &str| -> Option<(i64, i64)> {
-        let t = line.trim_start();
-        let rest = t.strip_prefix('[')?;
-        let (a, rest) = rest.split_once('/')?;
-        let (b, _) = rest.split_once(']')?;
-        if a.is_empty()
-            || b.is_empty()
-            || !a.bytes().all(|c| c.is_ascii_digit())
-            || !b.bytes().all(|c| c.is_ascii_digit())
-        {
-            return None;
-        }
-        Some((a.parse::<i64>().ok()?, b.parse::<i64>().ok()?))
-    };
-
     let app_log = app.clone();
     let app_progress = app.clone();
     let app_file_done = app.clone();
@@ -1061,9 +1022,6 @@ fn process_cmd(
     let callbacks = runner::RunCallbacks {
         on_log: Some(Arc::new(move |level, line| {
             push_ui(&app_log, "appendLog", &[json!(line), json!(level)]);
-            if let Some((cur, tot)) = progress_re(line) {
-                push_ui(&app_log, "setProgress", &[json!(cur), json!(tot)]);
-            }
         })),
         on_progress: Some(Arc::new(move |cur, tot| {
             push_ui(&app_progress, "setProgress", &[json!(cur), json!(tot)]);
@@ -1114,7 +1072,7 @@ fn set_window_dark_titlebar(win: &tauri::WebviewWindow, dark: bool) -> Result<()
     // tauri HWND 与 windows-sys 裸指针同构
     let hwnd = win.hwnd().map_err(|e| e.to_string())?.0;
     let value: i32 = if dark { 1 } else { 0 };
-    let hr = unsafe {
+    let _ = unsafe {
         DwmSetWindowAttribute(
             hwnd,
             20,
@@ -1122,17 +1080,6 @@ fn set_window_dark_titlebar(win: &tauri::WebviewWindow, dark: bool) -> Result<()
             std::mem::size_of::<i32>() as u32,
         )
     };
-    if hr != 0 {
-        // 属性 20 在 Win10 < 1809 不存在，回退到旧的 19
-        unsafe {
-            DwmSetWindowAttribute(
-                hwnd,
-                19,
-                std::ptr::from_ref(&value).cast(),
-                std::mem::size_of::<i32>() as u32,
-            )
-        };
-    }
     Ok(())
 }
 

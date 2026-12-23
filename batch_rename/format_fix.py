@@ -3,13 +3,12 @@ from __future__ import annotations
 
 import json
 import os
-import subprocess
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from .collector import mpegts_packet_size
+from .collector import _SKIP_DIRS, mpegts_packet_size
 from .dedup import DUPLICATES_DIR
 from .dependencies import ffmpeg_tools
 from .env import logger
@@ -17,8 +16,6 @@ from .video import run_subprocess_with_cancel
 from .failed import move_with_companion
 from .naming import resolve_collision
 from .utils import norm_path, path_exists, path_stat, rename_file, to_long_path
-
-_SKIP_DIRS = frozenset({"_failed", DUPLICATES_DIR})
 
 _PROBE_TIMEOUT_SEC = 30.0
 _VALIDATE_TIMEOUT_SEC = 30.0
@@ -60,27 +57,28 @@ def reset_cancel() -> None:
     _cancel.clear()
 
 
-def _run(cmd: List[str], timeout: float) -> Optional[subprocess.CompletedProcess]:
+def _run(cmd: List[str], timeout: float) -> Optional[Tuple[int, str, str]]:
     """统一子进程运行（文本模式）；取消/超时/启动失败返回 None。"""
     if _cancel.is_set():
         return None
     try:
         rc, stdout, stderr = run_subprocess_with_cancel(cmd, timeout, _cancel, text=True)
-    except OSError:
+    except OSError as e:
+        logger.warning(f"格式修复: 启动子进程失败: {e}")
         return None
     if rc is None:
         return None
-    return subprocess.CompletedProcess(cmd, rc, stdout, stderr)
+    return rc, stdout, stderr
 
 
 def _probe_json(path: str) -> Optional[Dict[str, Any]]:
     r = _run([ffmpeg_tools.ffprobe, "-v", "quiet", "-print_format", "json",
               "-show_format", "-show_streams", to_long_path(path)],
              _PROBE_TIMEOUT_SEC)
-    if r is None or r.returncode != 0 or not r.stdout.strip():
+    if r is None or r[0] != 0 or not r[1].strip():
         return None
     try:
-        return json.loads(r.stdout)
+        return json.loads(r[1])
     except json.JSONDecodeError:
         return None
 
@@ -145,7 +143,7 @@ def _mp4_complete(path: str) -> bool:
                 elif box_size == 0:
                     return True
                 if box_size < 8:
-                    return True
+                    return False
                 pos += box_size
             return pos == fsize
     except OSError:
@@ -157,7 +155,7 @@ def _decodable(path: str) -> bool:
     r = _run([ffmpeg_tools.ffmpeg, "-v", "error", "-nostats",
               "-i", to_long_path(path), "-map", "0:v:0", "-frames:v", "1",
               "-f", "null", "-"], _VALIDATE_TIMEOUT_SEC)
-    return r is not None and r.returncode == 0
+    return r is not None and r[0] == 0
 
 
 def detect_video(path: str) -> Dict[str, Any]:
@@ -239,7 +237,7 @@ def add_extension(path: str, ext: str) -> Tuple[Optional[str], str]:
         return None, "目标重名无法避让"
     ok, err = rename_file(path, str(dest))
     if not ok:
-        return None, "重命名失败"
+        return None, err or "重命名失败"
     return str(dest), ""
 
 
@@ -280,8 +278,8 @@ def _remux(src: str, dest_dir: Path, stem: str, container: str) -> Dict[str, Any
         if r is None and _cancel.is_set():
             out["reason"] = "已取消"
             return out
-        if r is None or r.returncode != 0 or not tmp.exists() or tmp.stat().st_size == 0:
-            out["reason"] = _ffmpeg_reason(r.stderr) if r is not None else "ffmpeg 转换失败"
+        if r is None or r[0] != 0 or not tmp.exists() or tmp.stat().st_size == 0:
+            out["reason"] = _ffmpeg_reason(r[2]) if r is not None else "ffmpeg 转换失败"
             return out
         info = _probe_json(str(tmp))
         if not info or not any(s.get("codec_type") == "video"

@@ -31,7 +31,7 @@ pub fn dispatch_ext(
         "pick_files" => Some(pick_files_cmd(app)),
         "pick_folders" => Some(pick_folders_cmd(app)),
         "import_term_library" => Some(import_term_library_cmd(app)),
-        "export_term_library" => Some(export_term_library_cmd(app, args)),
+        "export_term_library" => Some(export_term_library_cmd(app)),
         "play_video" => Some(play_video_cmd(args)),
         "open_in_explorer" => Some(open_in_explorer_cmd(args)),
         "open_bing_search" => Some(open_bing_search_cmd(args)),
@@ -262,14 +262,11 @@ fn import_term_library_cmd(app: &AppHandle) -> Result<Value, String> {
 }
 
 /// `export_term_library` 命令体（Python config_presets.py 对位）。
-fn export_term_library_cmd(app: &AppHandle, args: &[Value]) -> Result<Value, String> {
-    let items = match args.first() {
-        Some(v) if !v.is_null() => v.clone(),
-        _ => prompts::load_term_library()
-            .get("items")
-            .cloned()
-            .unwrap_or_else(|| json!([])),
-    };
+fn export_term_library_cmd(app: &AppHandle) -> Result<Value, String> {
+    let items = prompts::load_term_library()
+        .get("items")
+        .cloned()
+        .unwrap_or_else(|| json!([]));
     let picked = file_dialog(app)
         .set_directory(initial_dir())
         .set_file_name("term_library.json")

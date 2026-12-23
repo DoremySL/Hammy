@@ -201,6 +201,7 @@ function tmFilteredIndices() {
 
 /* 列表虚拟窗口渲染：行高恒定（首帧行高校正），仅绘制可视区±缓冲 */
 let _tmRowH = 34;
+let _tmRowHCalibrated = false;
 let _tmWin = { start: -1, end: -1 };
 
 function renderTermRows() {
@@ -221,11 +222,11 @@ function renderTermRows() {
 }
 
 function tmRenderWindow() {
-  const list = $('#tm-list'), win = $('#tm-list-win');
-  if (!win) return;
+  const list = $('#tm-list'), win = $('#tm-list-win'), spacer = $('#tm-list-spacer');
+  if (!win || !spacer) return;
   const idxs = state.tmIdxs;
-  // 先定 spacer 高，再读 scrollTop：否则内容为空时布局会把滚动位置卡到 0
-  $('#tm-list-spacer').style.height = (idxs.length * _tmRowH) + 'px';
+  const totalH = (idxs.length * _tmRowH) + 'px';
+  if (spacer.style.height !== totalH) spacer.style.height = totalH;
   const start = Math.max(0, Math.floor(list.scrollTop / _tmRowH) - 10);
   const end = Math.min(idxs.length, start + Math.ceil(list.clientHeight / _tmRowH) + 20);
   if (start === _tmWin.start && end === _tmWin.end) return;
@@ -233,11 +234,35 @@ function tmRenderWindow() {
   win.style.transform = `translateY(${start * _tmRowH}px)`;
   win.innerHTML = idxs.slice(start, end)
     .map((i, p) => tmRowHtml(i, idxs, p + start)).join('');
-  const h = win.firstElementChild && win.firstElementChild.offsetHeight;
-  if (h && Math.abs(h - _tmRowH) > 0.5) {  // 首帧行高校正
-    _tmRowH = h;
-    $('#tm-list-spacer').style.height = (idxs.length * _tmRowH) + 'px';
-    win.style.transform = `translateY(${start * _tmRowH}px)`;
+  if (!_tmRowHCalibrated) {
+    const h = win.firstElementChild && win.firstElementChild.offsetHeight;
+    if (h) {
+      _tmRowHCalibrated = true;
+      if (Math.abs(h - _tmRowH) > 0.5) {
+        _tmRowH = h;
+        spacer.style.height = (idxs.length * _tmRowH) + 'px';
+        win.style.transform = `translateY(${start * _tmRowH}px)`;
+      }
+    }
+  }
+}
+
+function _tmSyncVisibleSelection() {
+  const win = $('#tm-list-win');
+  if (!win) return;
+  const idxs = state.tmIdxs;
+  const rows = win.children;
+  for (let p = 0; p < rows.length; p++) {
+    const el = rows[p];
+    const gp = _tmWin.start + p;
+    const i = idxs[gp];
+    const sel = state.tmSelected.has(i);
+    el.classList.toggle('selected', sel);
+    const prev = sel && gp > 0 && state.tmSelected.has(idxs[gp - 1]);
+    const next = sel && gp + 1 < idxs.length && state.tmSelected.has(idxs[gp + 1]);
+    el.classList.toggle('sel-mid', prev && next);
+    el.classList.toggle('sel-start', !prev && next);
+    el.classList.toggle('sel-end', prev && !next);
   }
 }
 
@@ -260,7 +285,7 @@ function tmRowHtml(i, idxs, p) {
 function tmRowClick(e, idx) {
   if (e.ctrlKey || e.metaKey || e.shiftKey) {
     state.tmSelAnchor = pickSelection(state.tmSelected, state.tmSelAnchor, idx, e);
-    renderTermRows();
+    _tmSyncVisibleSelection();
     return;
   }
   tmOpenEdit(idx);
@@ -684,7 +709,9 @@ async function refreshTaggerSearchCache() {
     const m = await apiCall('get_tagger_all_tags');
     if (m) state.taggerTagNames = m;
   } catch (e) { /* 失败沿用旧缓存 */ }
-  if (typeof refreshGridData === 'function') refreshGridData();
+  if (state.search && state.searchMode === 'tagger' && typeof refreshGridData === 'function') {
+    refreshGridData();
+  }
   if (typeof renderDetailForSelection === 'function' && typeof findVideoById === 'function') {
     const v = state.primaryId ? findVideoById(state.primaryId) : null;
     if (v && state.selected.size === 1 &&

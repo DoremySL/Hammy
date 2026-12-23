@@ -22,7 +22,8 @@ use crate::similarity::CancelFlag;
 use crate::stats::{AI_FAILURE_THRESHOLD, CIRCUIT_WINDOW_SEC, Circuit, PipelineStats, StatKey};
 use crate::subprocess::SubprocessRunner;
 use crate::term_recall::{Mode, TagItem, TermRecall};
-use crate::types::{Frame, RecordStatus, SummaryStats};
+use crate::types::Frame;
+use crate::types::SummaryStats;
 use crate::utils::{print_summary, retry_hint};
 use crate::video::{VideoCtx, VideoMeta, probe_and_extract_keyframes};
 
@@ -245,8 +246,9 @@ impl TaskContext {
                 .unwrap_or_else(|e| e.into_inner())
                 .clone();
             if let Some(f) = hook {
-                // Python 对位 try/except Exception: pass
-                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f()));
+                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f())).is_err() {
+                    warn!("释放帧缓存额度失败");
+                }
             }
         }
         if aux {
@@ -256,7 +258,9 @@ impl TaskContext {
                 .unwrap_or_else(|e| e.into_inner())
                 .clone();
             if let Some(f) = hook {
-                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f()));
+                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f())).is_err() {
+                    warn!("释放辅助额度失败");
+                }
             }
         }
     }
@@ -410,7 +414,9 @@ impl FrameProducer {
                 Err(TrySendError::Disconnected(_)) => {}
             }
         }
-        ctx.complete_stage("tagger");
+        if ctx.stage_pending("tagger") {
+            ctx.complete_stage("tagger");
+        }
     }
 
     /// run-ahead 额度：集成 Tagger 只领先 LLM 消费有限个，消费后归还；Python 对位 `_acquire_aux_slot`。
@@ -561,8 +567,6 @@ pub struct AIWorker {
     /// on/enhanced/off 都下发给 analyze_frames（off 档也注入置顶条目）；
     /// 两轮耗时估算只看 enhanced+向量可用
     pub term_recall: Option<Arc<TermRecall>>,
-    /// 增强档且向量可用（两轮）
-    pub two_round: bool,
     /// llama 就绪门（None = 不检查）
     pub llama_gate: Option<ReadyGate>,
 }
@@ -581,8 +585,6 @@ impl AIWorker {
         term_recall: Option<Arc<TermRecall>>,
         llama_gate: Option<ReadyGate>,
     ) -> Self {
-        // Python 对位：off 档也下发（仅注入 tagger 置顶条目）
-        let two_round = term_recall.as_ref().is_some_and(|tr| tr.has_dense());
         Self {
             client,
             config,
@@ -593,7 +595,6 @@ impl AIWorker {
             on_file_done,
             slot_id,
             term_recall,
-            two_round,
             llama_gate,
         }
     }
@@ -669,15 +670,6 @@ impl AIWorker {
         if status == "error" {
             self.stats.add_error_file(vp);
         }
-        self.stats.add_result(
-            match status {
-                "ok" => RecordStatus::Ok,
-                "skipped" => RecordStatus::Skipped,
-                _ => RecordStatus::Error,
-            },
-            name.clone(),
-            Self::path_name(&new_path),
-        );
         self.stats.record_success(Circuit::Ai);
 
         // 每文件完成回调（GUI 用于写 history / 精确归类 / 缩略图缓存刷新）
@@ -709,14 +701,6 @@ impl AIWorker {
         }
         self.stats.inc(StatKey::Error);
         self.stats.add_error_file(vp);
-        // Python 对位 err_msg[:80]（字符数截断）
-        let short: String = err_msg.chars().take(80).collect();
-        self.stats.add_result_with_message(
-            RecordStatus::Error,
-            name.clone(),
-            name.clone(),
-            format!("AI 分析失败: {short}"),
-        );
         let tripped = self
             .stats
             .record_failure(self.stop.as_ref(), "处理失败", Circuit::Ai);
@@ -745,12 +729,6 @@ impl AIWorker {
         let name = Self::path_name(vp);
         self.stats.inc(StatKey::Error);
         self.stats.add_error_file(vp);
-        self.stats.add_result_with_message(
-            RecordStatus::Error,
-            name.clone(),
-            name.clone(),
-            "抽帧失败".to_string(),
-        );
         self.stats
             .record_failure(self.stop.as_ref(), "抽帧失败", Circuit::Frame);
         // 抽帧失败回调：status="frame_error"
@@ -771,12 +749,6 @@ impl AIWorker {
         let name = Self::path_name(vp);
         self.stats.inc(StatKey::Error);
         self.stats.add_error_file(vp);
-        self.stats.add_result_with_message(
-            RecordStatus::Error,
-            name.clone(),
-            name.clone(),
-            e.to_string(),
-        );
         self.stats
             .record_failure(self.stop.as_ref(), "处理异常", Circuit::Ai);
         self.emit_file_done(vp, vp, "error", &VideoMeta::default(), "", "", &[], None);

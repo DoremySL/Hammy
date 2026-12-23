@@ -98,22 +98,18 @@ def _parse_format(fmt: Dict[str, Any]) -> Dict[str, Any]:
     """解析 ffprobe format 部分，返回含 format 字段 + 空 video/audio 的 meta dict。"""
     meta: Dict[str, Any] = {
         "duration": 0.0, "start_time": 0.0, "creation_time": "",
-        "size": 0, "bit_rate": 0, "format_name": "",
-        "encoder": "", "container_title": "",
+        "size": 0, "container_title": "",
         "video": {}, "audio": [],
     }
     meta["duration"] = safe_float(fmt.get("duration"))
     # 流时间基（容器 pts = 内容时间 + start_time）
     meta["start_time"] = max(0.0, safe_float(fmt.get("start_time")))
     meta["size"] = safe_int(fmt.get("size"))
-    meta["bit_rate"] = safe_int(fmt.get("bit_rate"))
-    meta["format_name"] = fmt.get("format_name", "")
 
     tags = fmt.get("tags", {})
     ct = tags.get("creation_time", "")
     # 过滤 "0000-00-00..." 占位日期
     meta["creation_time"] = ct if ct and not ct.startswith("0000") else ""
-    meta["encoder"] = tags.get("encoder", "")
     meta["container_title"] = tags.get("title", "")
     return meta
 
@@ -168,8 +164,8 @@ def _parse_metadata(data: Dict[str, Any]) -> Dict[str, Any]:
 
 def _probe_meta(video_path: str, stop_event: threading.Event) -> Dict[str, Any]:
     """ffprobe 元数据 JSON → meta dict；失败/取消返回 {}。"""
-    entries = ("format=duration,start_time,size,bit_rate,format_name:"
-               "format_tags=creation_time,title,encoder:"
+    entries = ("format=duration,start_time,size:"
+               "format_tags=creation_time,title:"
                "stream=codec_name,codec_type,width,height,r_frame_rate,"
                "bit_rate,pix_fmt,profile,field_order,duration,"
                "display_aspect_ratio,color_space,color_range,color_transfer,"
@@ -548,14 +544,16 @@ def _extract_frames_concat(video_path: str, samples: List[Tuple[float, int]], co
             return None
         jpegs = _split_jpegs(stdout)
         # 开放 GOP HEVC 段边界可能错序：按重基 pts 升序还原段序
-        pts = [float(x) for x in _SHOWINFO_PTS_RE.findall(stderr or b"")]
+        stderr = stderr or b""
+        pts = [float(x) for x in _SHOWINFO_PTS_RE.findall(stderr)]
         if len(jpegs) != len(samples) or len(pts) != len(jpegs) or len(set(pts)) != len(pts):
             tail = " | ".join(stderr.decode("utf-8", "ignore").splitlines()[-3:])
             logger.debug(f"concat 帧序校验失败 ({Path(video_path).name}): "
                          f"jpegs={len(jpegs)} targets={len(samples)} pts={len(pts)} stderr={tail}")
             return None
         order = sorted(range(len(jpegs)), key=lambda i: pts[i])
-        return _pair_samples(video_path, samples, [jpegs[i] for i in order], stderr or b"")
+        return [Frame(t, base64.b64encode(jpegs[i]).decode(), pi)
+                for (t, pi), i in zip(samples, order)]
     finally:
         try:
             os.unlink(script)
@@ -655,7 +653,7 @@ def _key_ts_nokey_decode(video_path: str, stop_event: threading.Event) -> Option
     rc, _, stderr = run_subprocess_with_cancel(cmd, _PROBE_KEYFRAMES_TIMEOUT_SEC, stop_event)
     if rc != 0 or stderr is None:
         return None
-    found = {float(v) for v in _SHOWINFO_PTS_RE.findall(stderr or b"")}
+    found = {float(v) for v in _SHOWINFO_PTS_RE.findall(stderr)}
     return sorted(found) if found else None
 
 
@@ -727,7 +725,7 @@ def _probe_and_extract_slow(video_path: str, config: Config, stop_event: threadi
             key_ts = _key_ts_slow(video_path, stop_event, start_time)
             if stop_event.is_set():
                 return meta, []
-        if key_ts is not None and meta:
+        if key_ts is not None:
             _cache_store(video_path, config, "direct", meta, key_ts)
         key_ts = key_ts or []
     duration = meta.get("duration") or (meta.get("video") or {}).get("duration") or 0.0

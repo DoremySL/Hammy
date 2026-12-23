@@ -6,6 +6,8 @@ import threading
 import unicodedata
 from typing import Any, Dict, List, NamedTuple, Optional, Tuple
 
+from .env import logger
+
 KIND_SCORE = {"exact": 1.0, "compact": 0.9}
 
 _SEP_RE = re.compile(r"[\s_\-]+")
@@ -100,10 +102,10 @@ class TermRecall:
 
         self.total_items = len(norm_items)
         self.items = norm_items
-        self.top_k = max(1, int(top_k or 40))
+        self.top_k = max(1, int(40 if top_k is None else top_k))
         self.dense = dense
-        self.vec_threshold = max(0.0, min(1.0, float(vec_threshold if vec_threshold is not None else 0.45)))
-        self.vec_top_n = max(1, int(vec_top_n or 0))
+        self.vec_threshold = max(0.0, min(1.0, float(0.45 if vec_threshold is None else vec_threshold)))
+        self.vec_top_n = max(1, int(0 if vec_top_n is None else vec_top_n))
         self.prompt_language = "en" if str(prompt_language or "").strip().lower() == "en" else "zh"
         self._dense_built = False
         self._dense_lock = threading.Lock()
@@ -164,8 +166,9 @@ class TermRecall:
                 return []
             # 超额取回：排除首轮命中后仍能补足 vec_top_n 条
             vec = self.dense.search(parts, top_k=self.vec_top_n + len(ex))
-        except Exception:
-            return []  # 向量层失败：跳过第二轮，沿用首轮结果
+        except Exception as e:
+            logger.warning(f"向量召回失败，沿用首轮结果: {e}")
+            return []
         out, seen = [], set(ex)
         for m in vec:
             if float(m.get("score", 0.0)) < self.vec_threshold:
@@ -212,11 +215,10 @@ class TermRecall:
     def _match(e: _Entry, hay_n: str, hay_c: str) -> Optional[str]:
         """任一匹配目标（关键词或关联词）两级命中即召回：精确 → 紧凑。"""
         for t in e.targets:
-            if t.norm in hay_n and (t.exact_re is None or t.exact_re.search(hay_n)):
+            if t.norm in hay_n and t.exact_re.search(hay_n):
                 return "exact"
-            if t.compact and t.compact in hay_c:
-                if t.compact_re is None or t.compact_re.search(hay_n):
-                    return "compact"
+            if t.compact and t.compact in hay_c and t.compact_re.search(hay_n):
+                return "compact"
         return None
 
     def build_candidates_section(self, candidates: List[Dict[str, str]]) -> str:

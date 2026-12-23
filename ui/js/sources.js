@@ -82,7 +82,11 @@ $('#sourceBar').addEventListener('wheel', (e) => {
   e.preventDefault();
   sc.scrollLeft += e.deltaY + e.deltaX;
 }, { passive: false });
-window.addEventListener('resize', updateSrcFades);
+let _srcFadeRAF = null;
+window.addEventListener('resize', () => {
+  if (_srcFadeRAF) return;
+  _srcFadeRAF = requestAnimationFrame(() => { _srcFadeRAF = null; updateSrcFades(); });
+});
 function toggleSourceFilter(path) {
   state.sourceFilter = (state.sourceFilter === path) ? null : path;
   renderSources();
@@ -261,7 +265,7 @@ function makeDedupCard(it) {
   };
   card.oncontextmenu = (e) => showDedupCtxMenu(e, it);
   if (v && (!v.resolution || !v.duration || !v.codec || !v.audio_codec)) {
-    loadProbe(v).then(() => {
+    loadProbe(v, () => card.isConnected).then(() => {
       if (card.isConnected) card.querySelector('.dedup-meta').innerHTML = dedupMetaHtml(it);
     });
   }

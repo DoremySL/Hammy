@@ -420,7 +420,7 @@ impl FpCache<'_> {
         idxs: &[usize],
     ) -> Result<BTreeMap<usize, Vec<FrameHash>>, String> {
         let key = normcase_normpath(p);
-        let (mtime, size) = match path_stat(p) {
+        let (mtime, size, stat_ok) = match path_stat(p) {
             Ok(m) => (
                 m.modified()
                     .ok()
@@ -428,10 +428,11 @@ impl FpCache<'_> {
                     .map(|d| d.as_secs() as i64)
                     .unwrap_or(0),
                 m.len() as i64,
+                true,
             ),
-            Err(_) => (0, 0),
+            Err(_) => (0, 0, false),
         };
-        let ent = self.cache.get(&key);
+        let ent = if stat_ok { self.cache.get(&key) } else { None };
         let ent_ok = ent
             .map(|e| {
                 !e.is_null()
@@ -495,19 +496,21 @@ impl FpCache<'_> {
                 have.insert(*i, v.clone());
             }
             // 从 have（会话已抽+磁盘已有+本次新抽）全量合并，避免阶段 2 补抽覆盖丢弃阶段 1 窗口
-            let windows: Map<String, Value> = have
-                .iter()
-                .map(|(i, v)| (i.to_string(), windows_to_json(v)))
-                .collect();
-            live.new_fps.insert(
-                key.clone(),
-                json!({
-                    "mode": self.mode_key(),
-                    "mtime": mtime,
-                    "size": size,
-                    "windows": Value::Object(windows),
-                }),
-            );
+            if stat_ok {
+                let windows: Map<String, Value> = have
+                    .iter()
+                    .map(|(i, v)| (i.to_string(), windows_to_json(v)))
+                    .collect();
+                live.new_fps.insert(
+                    key.clone(),
+                    json!({
+                        "mode": self.mode_key(),
+                        "mtime": mtime,
+                        "size": size,
+                        "windows": Value::Object(windows),
+                    }),
+                );
+            }
         }
         // Python `{i: have.get(i, []) for i in need}`
         let out: BTreeMap<usize, Vec<FrameHash>> = need

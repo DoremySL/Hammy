@@ -29,6 +29,9 @@ _MIN_JOIN_TIMEOUT_SEC = 120.0
 _JOIN_SLACK_FACTOR = 1.5
 
 
+_MOVE_FAILED_HINT = "，稍后将移至 _failed"
+
+
 def _max_ai_seconds_per_video(config: Config) -> float:
     """单视频 AI 处理的最坏耗时估算。"""
     return (config.ai_timeout + _TIMEOUT_GRACE_SEC) * (config.retry_times + 1)
@@ -104,7 +107,7 @@ class TaskContext:
         self.thumb_lookup: Optional[Dict[int, Frame]] = None
         # 帧缓存额度（FrameProducer 信号量）：提交抽帧前置位，release 时归位
         self.cache_slot = False
-        self.release_hook: Optional[Callable[[Any], None]] = None
+        self.release_hook: Optional[Callable[[], None]] = None
         # 集成 Tagger run-ahead 额度：入 tagger 队列前置位，LLM 消费后归位
         self.aux_slot = False
         self.aux_release: Optional[Callable[[], None]] = None
@@ -163,13 +166,13 @@ class TaskContext:
         if owned and self.release_hook is not None:
             try:
                 self.release_hook()
-            except Exception:
-                pass
+            except Exception as e:
+                logger.warning(f"释放帧缓存额度失败: {e}")
         if aux and self.aux_release is not None:
             try:
                 self.aux_release()
-            except Exception:
-                pass
+            except Exception as e:
+                logger.warning(f"释放辅助额度失败: {e}")
 
 
 def _all_queued(contexts: List["TaskContext"]) -> bool:
@@ -238,7 +241,8 @@ class FrameProducer:
             except queue.Full:
                 # Tagger 积压达上限：本次集成未覆盖该视频（降级为无辅助标签）
                 logger.debug(f"Tagger 队列已满，跳过 {Path(ctx.vp).name} 的标签推理")
-        ctx.complete_stage("tagger")
+        if ctx.stage_pending("tagger"):
+            ctx.complete_stage("tagger")
 
     def _acquire_aux_slot(self, ctx: TaskContext, aux_sem) -> bool:
         """run-ahead 额度：集成 Tagger 只领先 LLM 消费有限个，消费后归还。"""
@@ -313,11 +317,6 @@ class AIWorker:
         self.slot_id = slot_id   # llama 集成时 worker i → slot i，两轮同槽命中缓存
         # off 档也下发：仅注入 tagger 置顶条目
         self.term_recall = term_recall
-        self.two_round = bool(self.term_recall is not None
-                              and getattr(self.term_recall, "has_dense", False))
-
-    def _move_failed_hint(self) -> str:
-        return "，稍后将移至 _failed"
 
     def _emit_file_done(self, vp: str, new_path, status: str, info: dict,
                         title: str = "", plot: str = "", tags: list = None,
@@ -337,12 +336,11 @@ class AIWorker:
                         thumb_lookup=None) -> str:
         name = Path(vp).name
         final_stem = build_new_stem(vp, info, title, self.config)
-        new_path, status = rename_video(vp, final_stem, self.config)
+        new_path, status = rename_video(vp, final_stem)
 
         self.stats.inc(status)
         if status == "error":
             self.stats.add_error_file(vp)
-        self.stats.add_result(status, name, Path(new_path).name)
         self.stats.record_success(category="ai")
 
         # 每文件完成回调（GUI 用于写 history / 精确归类 / 缩略图缓存刷新）
@@ -358,7 +356,7 @@ class AIWorker:
         elif status == "skipped":
             return f"{name}（文件名未变化）"
         else:
-            return f"{name} — 重命名失败{self._move_failed_hint()}"
+            return f"{name} — 重命名失败{_MOVE_FAILED_HINT}"
 
     def _handle_failure(self, vp: str, retries: int, err_msg: str, error_kind: str) -> str:
         name = Path(vp).name
@@ -367,7 +365,6 @@ class AIWorker:
             self.stats.show_context_warning(self.config)
         self.stats.inc("error")
         self.stats.add_error_file(vp)
-        self.stats.add_result("error", name, name, f"AI 分析失败: {err_msg[:80]}")
         tripped = self.stats.record_failure(self.stop_event, "处理失败", category="ai")
         if tripped:
             if ctx_error:
@@ -376,7 +373,7 @@ class AIWorker:
                 logger.critical("原因: AI 服务可能已崩溃或无响应。")
         # 失败回调：status="error"，new_path=原路径，info/title/plot/tags 为空
         self._emit_file_done(vp, vp, "error", {})
-        msg = f"{name} — AI失败{retry_hint(retries)}{self._move_failed_hint()}"
+        msg = f"{name} — AI失败{retry_hint(retries)}{_MOVE_FAILED_HINT}"
         # 格式类错误（JSON 解析失败 / 空内容）给用户提示
         if error_kind in ("format", "empty"):
             msg += f"（提示：{err_msg}）"
@@ -387,22 +384,20 @@ class AIWorker:
         name = Path(vp).name
         self.stats.inc("error")
         self.stats.add_error_file(vp)
-        self.stats.add_result("error", name, name, "抽帧失败")
         self.stats.record_failure(self.stop_event, "抽帧失败", category="frame")
         # 抽帧失败回调：status="frame_error"
         self._emit_file_done(vp, vp, "frame_error", {})
-        return f"{name} — 抽帧失败{self._move_failed_hint()}"
+        return f"{name} — 抽帧失败{_MOVE_FAILED_HINT}"
 
     def _handle_unexpected_error(self, vp: str, e: Exception) -> str:
         """意外异常处理：更新统计 + 触发回调，返回展示消息。"""
         name = Path(vp).name
         self.stats.inc("error")
         self.stats.add_error_file(vp)
-        self.stats.add_result("error", name, name, str(e))
         self.stats.record_failure(self.stop_event, "处理异常", category="ai")
         # 处理异常回调
         self._emit_file_done(vp, vp, "error", {})
-        return f"{name} — {e}{self._move_failed_hint()}"
+        return f"{name} — {e}{_MOVE_FAILED_HINT}"
 
     def _process_task(self, ctx: TaskContext) -> None:
         # 停止时已出队的任务不处理，计入 cancelled（保证计数可核对）
@@ -512,8 +507,8 @@ class BatchPipeline:
         self.producer: Optional[FrameProducer] = None
         self.producer_done = threading.Event()  # 抽帧生产者收尾信号
         # 两轮耗时估算：enhanced 且向量后端可用（不可用时增强档降级为单轮）
-        self._two_round = term_recall is not None and getattr(term_recall, "mode", "") == "enhanced" \
-            and getattr(term_recall, "has_dense", False)
+        self._two_round = term_recall is not None and term_recall.mode == "enhanced" \
+            and term_recall.has_dense
         # 暴露 stats 给外部（GUI 完成后读取真实计数）
         self.stats: Optional[PipelineStats] = None
         self._videos: List[str] = []
@@ -575,7 +570,7 @@ class BatchPipeline:
         """启动辅助 worker + 抽帧生产者 + 就绪队列收尾 + AI 消费者。"""
         videos = self._videos
         ai_max_per_video = _ai_seconds_per_video(self.config, self._two_round)
-        slots = max(0, int(getattr(self.config, "llama_slots", 0) or 0))
+        slots = max(0, int(self.config.llama_slots))
         conc = min(self.config.ai_workers, slots) if slots > 0 else self.config.ai_workers
         ready_queue: queue.Queue = queue.Queue(maxsize=self.config.ai_workers * _TASK_QUEUE_FACTOR)
         self.tagger_queue = (queue.Queue(maxsize=_TAGGER_QUEUE_MAX)

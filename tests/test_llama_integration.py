@@ -72,13 +72,15 @@ class TestAiOverride(unittest.TestCase):
         self.assertEqual(ov["ai_workers"], 4)
 
     def test_custom_host_port(self):
-        # 0.0.0.0 是监听地址，本机调用须归一为回环（_local_host）；端口仍取配置值
-        self.llama_cfg.return_value = {**_ACTIVE, "host": "0.0.0.0", "port": 11434}
-        ov = li.ai_override()
+        # 0.0.0.0 是监听地址，本机调用须归一为回环（_local_host）；端口取模型配置值
+        self.llama_cfg.return_value = {**_ACTIVE, "last_model": "C:/m.gguf"}
+        with mock.patch("gui_app.config_store.load_llama_model_configs",
+                        return_value={"C:/m.gguf": {"host": "0.0.0.0", "port": 11434}}):
+            ov = li.ai_override()
         self.assertEqual(ov["base_url"], "http://127.0.0.1:11434/v1")
-        # 非监听地址的自定义 host 原样保留
-        self.llama_cfg.return_value = {**_ACTIVE, "host": "192.168.1.5", "port": 8081}
-        ov = li.ai_override()
+        with mock.patch("gui_app.config_store.load_llama_model_configs",
+                        return_value={"C:/m.gguf": {"host": "192.168.1.5", "port": 8081}}):
+            ov = li.ai_override()
         self.assertEqual(ov["base_url"], "http://192.168.1.5:8081/v1")
 
 
@@ -93,7 +95,9 @@ class TestBuildEngineConfigOverride(unittest.TestCase):
              mock.patch("gui_app.llama_cpp.EXE_NAME", "llama-server.exe"), \
              mock.patch("pathlib.Path.is_file", return_value=True), \
              mock.patch("gui_app.config_store.load_llama_config",
-                        return_value={**_ACTIVE, "port": 9999}), \
+                        return_value={**_ACTIVE, "last_model": "C:/m.gguf"}), \
+             mock.patch("gui_app.config_store.load_llama_model_configs",
+                        return_value={"C:/m.gguf": {"port": 9999}}), \
              mock.patch("gui_app.runner.prompts.get_active",
                         return_value={"preset": {}, "prompt": "p", "system_prompt": "s"}):
             eng = runner.build_engine_config(c)

@@ -54,7 +54,9 @@ class SourcesMixin:
             return {"error": f"添加源失败: {e}"}
         try:
             import_counts = nfo_import.import_from_sources(valid)
-        except Exception:
+        except Exception as e:
+            import sys
+            sys.stderr.write(f"[sources] NFO 导入失败: {e}\n")
             import_counts = None
         result = self.scan()
         if import_counts is not None:
@@ -157,9 +159,11 @@ class SourcesMixin:
                 try:
                     st = path_stat(p)
                     mtime, size = int(st.st_mtime), st.st_size
+                    stat_ok = True
                 except OSError:
                     mtime, size = 0, 0
-                ent = fp_cache.get(key)
+                    stat_ok = False
+                ent = fp_cache.get(key) if stat_ok else None
                 ent_ok = bool(ent) and ent.get("mode") == mode \
                     and ent.get("mtime") == mtime and ent.get("size") == size
                 have = dict(session.get(key, {}))
@@ -173,10 +177,12 @@ class SourcesMixin:
                         p, metas[p]["duration"], miss, stop, mode=mode_cfg)
                     session.setdefault(key, {}).update(frames)
                     have.update(frames)
-                    base = {"mode": mode, "mtime": mtime, "size": size,
+                    if stat_ok:
+                        new_fps[key] = {
+                            "mode": mode, "mtime": mtime, "size": size,
                             "windows": {str(i): [list(f) for f in fl]
-                                        for i, fl in have.items()}}
-                    new_fps[key] = base
+                                        for i, fl in have.items()},
+                        }
                 return {i: have.get(i, []) for i in need}
 
             single = {p for p in cand
@@ -376,8 +382,9 @@ class SourcesMixin:
             try:
                 if workspace_service.remove_history_for_path(p):
                     hist_removed += 1
-            except Exception:
-                pass
+            except Exception as e:
+                import sys
+                sys.stderr.write(f"[sources] 清理 history 失败 ({p}): {e}\n")
         result = self.scan()
         result["dedup_moved"] = len(moved)
         result["dedup_failed"] = len(errors)

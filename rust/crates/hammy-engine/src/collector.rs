@@ -10,7 +10,7 @@ use crate::env::{VIDEO_EXTS_AMBIGUOUS, VIDEO_EXTS_CERTAIN};
 use crate::utils::{is_junction, normcase_normpath, to_long_path};
 
 /// 扫描时跳过的特殊子目录（_failed 由失败收尾创建，_duplicates 由去重创建）
-const _SKIP_DIRS: [&str; 2] = ["_failed", DUPLICATES_DIR];
+pub(crate) const _SKIP_DIRS: [&str; 2] = ["_failed", DUPLICATES_DIR];
 
 // ── MPEG-TS 魔数嗅探常量 ──
 const _TS_SYNC_BYTE: u8 = 0x47;

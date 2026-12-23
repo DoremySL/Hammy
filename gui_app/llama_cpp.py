@@ -46,11 +46,8 @@ def _abs_dir(d: str) -> str:
 
 def get_models_dir() -> Path:
     """返回模型文件夹路径。"""
-    try:
-        from .config_store import load_llama_config
-        return Path(_abs_dir(load_llama_config().get("models_dir", "")))
-    except Exception:
-        return MODELS_DIR
+    from .config_store import load_llama_config
+    return Path(_abs_dir(load_llama_config().get("models_dir", "")))
 
 
 # 稳定版构建信息（升级时同步更新）
@@ -141,11 +138,8 @@ def _stderr_log(m: str) -> None:
 
 
 def _notify_state_change():
-    """启动/停止状态变化后通知前端刷新顶部胶囊（集成模式下显示 4 态）。"""
-    try:
-        js_pusher.push("llamaStateChanged")
-    except Exception:
-        pass
+    """启动/停止状态变化后通知前端刷新顶部胶囊。"""
+    js_pusher.push("llamaStateChanged")
 
 
 # ── Release 抓取与解析 ──
@@ -770,21 +764,17 @@ def apply_model_configs(params: Dict[str, Any]) -> bool:
 
 def ensure_model_configs(models: List[Dict[str, Any]]) -> Dict[str, Any]:
     """为扫描到的新模型初始化 per-model 配置。"""
-    from .config_store import (load_llama_config, load_llama_model_configs,
-                               update_llama_model_configs)
+    from .config_store import load_llama_model_configs, update_llama_model_configs
     by_path = {str(m["path"]): m for m in models if m.get("path")}
     if not by_path:
         return {}
     mcfgs = load_llama_model_configs()
-    missing = [p for p in by_path
-               if p not in mcfgs and not any(_same_path(p, k) for k in mcfgs)]
+    missing = [p for p in by_path if p not in mcfgs]
     if missing:
-        llama = load_llama_config() or {}
 
         def _mutate(inner):
             for p in missing:
-                entry = {k: v for k, v in llama.items()
-                         if k not in _GLOBAL_ONLY_KEYS}
+                entry = dict(DEFAULTS)
                 mctx = safe_int(by_path[p].get("ctx"), 0)
                 entry["ctx"] = min(DEFAULTS["ctx"], mctx) if mctx > 0 else DEFAULTS["ctx"]
                 entry.pop("n_cpu_moe", None)
@@ -941,28 +931,25 @@ def _is_first_shard(name: str) -> bool:
 
 
 def _extract_model_info(meta: Dict[str, Any]) -> Dict[str, Any]:
-    """从 GGUF 元数据提取 ctx/层数/专家数/NextN 层数（键名带架构前缀，读不到返回 0）。"""
-    arch = meta.get("general.architecture")
-    if isinstance(arch, list):
-        arch = arch[0] if arch else ""
-    prefix = (str(arch) + ".") if arch else ""
+    """从 GGUF 元数据提取 ctx/层数/专家数/NextN 层数（读不到返回 0）。"""
+    arch = meta.get("general.architecture") or ""
+    if not arch:
+        return {"ctx": 0, "layers": 0, "experts": 0, "nextn": 0, "moe": False}
+    prefix = f"{arch}."
 
-    def g(*keys):
-        for k in keys:
-            if k in meta:
-                v = meta[k]
-                if isinstance(v, list):
-                    continue
-                try:
-                    return int(v)
-                except (ValueError, TypeError):
-                    return 0
-        return 0
+    def g(key: str) -> int:
+        v = meta.get(prefix + key)
+        if v is None or isinstance(v, list):
+            return 0
+        try:
+            return int(v)
+        except (ValueError, TypeError):
+            return 0
 
-    ctx = g(prefix + "context_length", "llama.context_length")
-    layers = g(prefix + "block_count", "llama.block_count")
-    experts = g(prefix + "expert_count", "llama.expert_count")
-    nextn = g(prefix + "nextn_predict_layers", "llama.nextn_predict_layers")
+    ctx = g("context_length")
+    layers = g("block_count")
+    experts = g("expert_count")
+    nextn = g("nextn_predict_layers")
     return {"ctx": ctx, "layers": layers, "experts": experts,
             "nextn": nextn, "moe": experts > 1}
 
@@ -985,7 +972,7 @@ def install(build_sel: str, log_fn=None, proxy: str = "",
         update_llama_config(lambda c: c.update(enabled=True, integrate=True))
 
     if not build_sel:
-        return {"ok": False, "error": "未指定构建（manual / cuda-<ver>）"}
+        return {"ok": False, "error": "未指定构建（manual / cuda-<ver> / vulkan / cpu）"}
 
     if build_sel == "manual":
         LLAMA_DIR.mkdir(parents=True, exist_ok=True)
@@ -1025,11 +1012,7 @@ def install(build_sel: str, log_fn=None, proxy: str = "",
         except Exception as e:
             _log_network_fallback(log_fn)
             return {"ok": False, "error": f"获取 release 失败: {e}"}
-        if not release.get("ok"):
-            return {"ok": False, "error": release.get("error", "获取 release 失败")}
-        ch = next((c for c in release.get("channels", []) if c.get("id") == channel), None)
-        if ch is None:
-            return {"ok": False, "error": f"未找到版本渠道: {channel}"}
+        ch = release["channels"][0]
     build = _parse_build_sel(build_sel, ch["builds"])
     if build is None:
         return {"ok": False, "error": f"未找到构建: {build_sel}"}
@@ -1250,10 +1233,7 @@ def remove(log_fn=None) -> Dict[str, Any]:
 
 def _model_layers(model_path: Path) -> int:
     """从 GGUF 头部读模型层数；读取失败返回 0。"""
-    try:
-        return int(_extract_model_info(_read_gguf_meta(model_path))["layers"])
-    except Exception:
-        return 0
+    return int(_extract_model_info(_read_gguf_meta(model_path))["layers"])
 
 
 def _port_in_use(host: str, port: int) -> bool:
@@ -1278,7 +1258,7 @@ def _build_args(model_path: Path, p: Dict[str, Any], layers: int = 0,
 
     # 满层传 all：llama.cpp 卸载单位含输出层，传具体层数会留下块 0
     ngl_raw = p.get("ngl")
-    ngl_raw = DEFAULTS["ngl"] if ngl_raw in (None, "") else str(ngl_raw).strip().lower()
+    ngl_raw = DEFAULTS["ngl"] if ngl_raw == "" else str(ngl_raw).strip().lower()
     if ngl_raw == "all":
         ngl_arg = "all"
     else:
@@ -1354,18 +1334,11 @@ def _build_args(model_path: Path, p: Dict[str, Any], layers: int = 0,
             args += ["--spec-type", "draft-mtp", "--spec-draft-n-max", spec]
             if draft:
                 args += ["--model-draft", str(draft)]
-    extra = p.get("extra_args", "") or ""
-    # argv 列表（可嵌套）；非列表按空格拆分（手改配置）
-    if isinstance(extra, (list, tuple)):
-        for e in extra:
-            if isinstance(e, (list, tuple)):
-                args += [str(x).strip() for x in e if str(x).strip()]
-            else:
-                e = str(e).strip()
-                if e:
-                    args.append(e)
-    elif str(extra).strip():
-        args += str(extra).split()
+    extra = p.get("extra_args")
+    if isinstance(extra, list):
+        for group in extra:
+            if isinstance(group, list):
+                args += [str(x).strip() for x in group if str(x).strip()]
     # 别名 -a：空 = 不传
     alias = str(p.get("alias", "") or "").strip()
     if alias:
@@ -1378,19 +1351,17 @@ _OUT_TAIL_MAX = 30
 
 
 def _reader_thread(proc: subprocess.Popen, log_fn,
-                   out_tail: Optional[List[str]] = None,
-                   tail_lock: Optional[threading.Lock] = None) -> None:
-    tail_lock = tail_lock or threading.Lock()
+                   out_tail: List[str],
+                   tail_lock: threading.Lock) -> None:
     try:
         assert proc.stdout is not None
         for line in proc.stdout:
             s = line.strip()
             if not s:
                 continue
-            if out_tail is not None:
-                with tail_lock:
-                    out_tail.append(s)
-                    del out_tail[:-_OUT_TAIL_MAX]
+            with tail_lock:
+                out_tail.append(s)
+                del out_tail[:-_OUT_TAIL_MAX]
             log_fn(s)
     except Exception:
         pass
@@ -1410,9 +1381,9 @@ def _reader_thread(proc: subprocess.Popen, log_fn,
             pass
 
 
-def _tail_snippet(out_tail: List[str], tail_lock: Optional[threading.Lock] = None) -> str:
+def _tail_snippet(out_tail: List[str], tail_lock: threading.Lock) -> str:
     """启动失败提示引用的 llama-server 输出尾部摘要。"""
-    with (tail_lock or threading.Lock()):
+    with tail_lock:
         tail = out_tail[-3:]
     return "；".join(ln[:150] for ln in tail)
 
@@ -1496,7 +1467,7 @@ def launch(model_path: str, params: Dict[str, Any], log_fn=None,
 
         # 统一使用扫描条目的规范路径，避免配置查找/记录因大小写或分隔符 miss
         info = next((m for m in scan_models() if Path(m["path"]) == mp), {})
-        if info.get("path") and Path(info["path"]).is_file():
+        if info.get("path"):
             mp = Path(info["path"])
 
         # mmproj：前端「多模态」选择框显式指定即加载；未指定时按 mmproj_auto 自动检测
@@ -1533,7 +1504,7 @@ def launch(model_path: str, params: Dict[str, Any], log_fn=None,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 text=True, encoding="utf-8", errors="replace",
-                cwd=str(LLAMA_DIR), creationflags=SUBPROCESS_KWARGS.get("creationflags", 0),
+                cwd=str(LLAMA_DIR), **SUBPROCESS_KWARGS,
             )
         except Exception as e:
             with _state_lock:

@@ -117,50 +117,40 @@ const NVIDIA_PROBE_PKG: &str = "nvidia-cudnn-cu13";
 #[derive(Clone, Copy)]
 struct WheelSource {
     name: &'static str,
-    /// 索引页根
-    page_base: &'static str,
-    /// 供 uv pip 的索引地址
-    index_url: &'static str,
+    url: &'static str,
 }
 
 const PYPI_SOURCES: &[WheelSource] = &[
     WheelSource {
         name: "aliyun",
-        page_base: "https://mirrors.aliyun.com/pypi/simple",
-        index_url: "https://mirrors.aliyun.com/pypi/simple",
+        url: "https://mirrors.aliyun.com/pypi/simple",
     },
     WheelSource {
         name: "nju",
-        page_base: "https://mirrors.nju.edu.cn/pypi/web/simple",
-        index_url: "https://mirrors.nju.edu.cn/pypi/web/simple",
+        url: "https://mirrors.nju.edu.cn/pypi/web/simple",
     },
     WheelSource {
         name: "sjtu",
-        page_base: "https://mirror.sjtu.edu.cn/pypi/web/simple",
-        index_url: "https://mirror.sjtu.edu.cn/pypi/web/simple",
+        url: "https://mirror.sjtu.edu.cn/pypi/web/simple",
     },
     WheelSource {
         name: "tuna",
-        page_base: "https://pypi.tuna.tsinghua.edu.cn/simple",
-        index_url: "https://pypi.tuna.tsinghua.edu.cn/simple",
+        url: "https://pypi.tuna.tsinghua.edu.cn/simple",
     },
     WheelSource {
         name: "official",
-        page_base: "https://pypi.org/simple",
-        index_url: "https://pypi.org/simple",
+        url: "https://pypi.org/simple",
     },
 ];
 
 const NVIDIA_SOURCES: &[WheelSource] = &[
     WheelSource {
         name: "nvidia-cn",
-        page_base: "https://pypi.nvidia.cn",
-        index_url: "https://pypi.nvidia.cn",
+        url: "https://pypi.nvidia.cn",
     },
     WheelSource {
         name: "nvidia-com",
-        page_base: "https://pypi.nvidia.com",
-        index_url: "https://pypi.nvidia.com",
+        url: "https://pypi.nvidia.com",
     },
 ];
 
@@ -240,7 +230,7 @@ fn fetch_wheel_url(
     closed: &AtomicBool,
     client: &reqwest::blocking::Client,
 ) -> Option<(String, String)> {
-    let page = format!("{}/{}/", src.page_base, package);
+    let page = format!("{}/{}/", src.url, package);
     let resp = client
         .get(&page)
         .timeout(Duration::from_secs(INDEX_TIMEOUT_SEC))
@@ -514,7 +504,7 @@ fn download_wheel_to(
     debug!("UV wheel URL: {}", cand.url);
     let resp = client
         .get(&cand.url)
-        .timeout(Duration::from_secs(HTTP_TIMEOUT_SEC))
+        .timeout(Duration::from_secs(600))
         .send()
         .map_err(|e| e.to_string())?;
     if !resp.status().is_success() {
@@ -664,7 +654,7 @@ impl UvEnv {
             for cand in &ranked {
                 dbg_log(dbg_fn, &format!("选用 {}", cand.src.name));
                 let Some(tmp) = finish_to else {
-                    return Some(cand.src.index_url.to_string());
+                    return Some(cand.src.url.to_string());
                 };
                 if let Err(e) = download_wheel_to(&client, cand, tmp, stop, log_fn) {
                     if stop.is_some_and(|s| s.is_cancelled()) {
@@ -673,7 +663,7 @@ impl UvEnv {
                     log_via(log_fn, &format!("下载失败: {e}"));
                     continue;
                 }
-                return Some(cand.src.index_url.to_string());
+                return Some(cand.src.url.to_string());
             }
             if attempt == 0 {
                 log_via(log_fn, "换源重试…");
@@ -732,25 +722,23 @@ impl UvEnv {
         }
     }
 
-    /// 获取 UV 包管理工具状态（B 层契约：键序 installed→in_runtime→uv_path→runtime_dir）。
+    /// 获取 UV 包管理工具状态。
     pub fn get_uv_status(&self) -> UvStatus {
         let uv = self.find_uv();
         let in_runtime = uv
             .as_ref()
             .map(|p| {
-                // Python 对位 Path(uv).resolve().is_relative_to(runtime.resolve())
-                let abs = to_long(p);
-                abs.starts_with(to_long(&self.runtime_dir))
+                let p_res = std::fs::canonicalize(p).unwrap_or_else(|_| to_long(p));
+                let r_res = std::fs::canonicalize(&self.runtime_dir)
+                    .unwrap_or_else(|_| to_long(&self.runtime_dir));
+                let p_norm = hammy_engine::utils::normcase_normpath(&p_res.to_string_lossy());
+                let r_norm = hammy_engine::utils::normcase_normpath(&r_res.to_string_lossy());
+                Path::new(&p_norm).starts_with(Path::new(&r_norm))
             })
             .unwrap_or(false);
         UvStatus {
             installed: uv.is_some(),
             in_runtime,
-            uv_path: uv
-                .as_ref()
-                .map(|p| p.to_string_lossy().to_string())
-                .unwrap_or_default(),
-            runtime_dir: self.runtime_dir.to_string_lossy().to_string(),
         }
     }
 }
@@ -760,8 +748,6 @@ impl UvEnv {
 pub struct UvStatus {
     pub installed: bool,
     pub in_runtime: bool,
-    pub uv_path: String,
-    pub runtime_dir: String,
 }
 
 fn to_long(p: &Path) -> PathBuf {
@@ -1345,14 +1331,6 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let env = UvEnv::new(&d.path().join("nonexistent-app"));
         let s = env.get_uv_status();
-        assert_eq!(
-            s.runtime_dir,
-            d.path()
-                .join("nonexistent-app")
-                .join("UV-Tool")
-                .to_string_lossy()
-        );
-        // installed 取决于系统是否有 uv；in_runtime 必为 false（PATH 命中的不在本 runtime）
         assert!(!s.in_runtime);
     }
 
@@ -1393,11 +1371,7 @@ mod tests {
     #[test]
     fn rank_race_cases() {
         const END: Duration = Duration::from_secs(3);
-        let mk = |name: &'static str| WheelSource {
-            name,
-            page_base: "",
-            index_url: "",
-        };
+        let mk = |name: &'static str| WheelSource { name, url: "" };
         let cand = |name: &'static str| Candidate {
             src: mk(name),
             url: String::new(),

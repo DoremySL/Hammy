@@ -3,16 +3,16 @@
    ════════════════════════════════════════════════════════════ */
 
 const CW_CACHES = [
-  { key: 'thumb',   title: '缩略图',   unit: '个', desc: '删除后查看视频时重新生成' },
-  { key: 'probe',   title: '探针缓存', unit: '个', desc: '时长 / 分辨率 / 编码与关键帧探测结果，自动重建' },
-  { key: 'similar', title: '去重指纹', unit: '条', desc: '「移除重复视频」的比对依据，自动重建' },
+  { key: 'thumb',   title: '缩略图',   unit: '个', color: 'var(--accent)',   desc: '删除后查看视频时重新生成' },
+  { key: 'probe',   title: '探针缓存', unit: '个', color: 'var(--ok)',       desc: '时长 / 分辨率 / 编码与关键帧探测结果，自动重建' },
+  { key: 'similar', title: '去重指纹', unit: '条', color: 'var(--accent-2)', desc: '「移除重复视频」的比对依据，自动重建' },
 ];
 
 const CW_RECORDS = [
-  { key: 'missing', title: '失效记录',   unit: '条',
+  { key: 'missing', title: '失效记录',   unit: '条', color: 'var(--warn)',
     desc: '对应视频已不在磁盘，一并清理孤立缓存' },
-  { key: 'history', title: '重命名记录', unit: '条',
-    desc: '重置后已处理视频重新进入待处理', warn: '影响处理状态' },
+  { key: 'history', title: '重命名记录', unit: '条', color: 'var(--danger)',
+    desc: '重置后已处理视频重新进入待处理', warn: '影响处理状态', btnLabel: '重置' },
 ];
 
 // clear_workspace 五布尔位（同 system.py 签名序）
@@ -32,16 +32,35 @@ function cwFmtCount(n) {
   return n < 0 ? '—' : Number(n || 0).toLocaleString('en-US');
 }
 
+function cwFmtShare(bytes, total) {
+  if (!total || !bytes || bytes <= 0) return '0%';
+  const pct = bytes / total * 100;
+  return pct < 1 ? '<1%' : pct.toFixed(pct >= 10 ? 0 : 1) + '%';
+}
+
 function cwCardHtml(c) {
+  const empty = c.count <= 0;
+  const cls = [
+    'cw-card',
+    empty ? 'is-empty' : '',
+    c.warn ? 'is-warn' : '',
+    c.key === 'missing' && !empty ? 'is-attention' : '',
+  ].filter(Boolean).join(' ');
+  const sizeHtml = c.sizeText ? `<span class="cw-card-size">${c.sizeText}</span>` : '';
   return `
-      <div class="cw-card" data-key="${c.key}">
+      <div class="${cls}" data-key="${c.key}" style="--cw-c:${c.color || 'var(--muted)'}">
         <div class="cw-card-head">
+          <span class="cw-dot" aria-hidden="true"></span>
           <span class="cw-card-title">${c.title}</span>
-          ${c.warn ? `<span class="exp-badge warn">${c.warn}</span>` : ''}
-          <button class="ws-btn${c.warn ? ' danger' : ''} cw-clear" data-key="${c.key}" ${c.count <= 0 ? 'disabled' : ''}>清理</button>
+          ${c.warn ? `<span class="exp-badge err">${c.warn}</span>` : ''}
+          <button class="ws-btn${c.warn ? ' danger' : ''} cw-clear" data-key="${c.key}" ${empty ? 'disabled' : ''}>${c.btnLabel || '清理'}</button>
+        </div>
+        <div class="cw-card-metric">
+          <span class="cw-card-num">${cwFmtCount(c.count)}</span>
+          <span class="cw-card-unit">${c.unit}</span>
+          ${sizeHtml}
         </div>
         <div class="cw-card-desc">${c.desc}</div>
-        <div class="cw-card-foot">${c.foot}</div>
       </div>`;
 }
 
@@ -53,50 +72,56 @@ function renderWorkspaceTab(stats) {
   const missingCount = stats.missing_count || 0;
   const totalItems = historyCount + caches.reduce((s, c) => s + Math.max(c.count, 0), 0);
 
-  const bars = caches.map(c => `
-      <div class="cw-bar-row">
-        <span class="cw-bar-label">${c.title}</span>
-        <span class="cw-bar-track"><i class="cw-bar-fill"
-          data-share="${totalBytes ? (c.bytes / totalBytes * 100) : 0}"></i></span>
-        <span class="cw-bar-size">${cwFmtSize(c.bytes)}</span>
+  const stackSegs = totalBytes > 0
+    ? caches.filter(c => c.bytes > 0).map(c => {
+      const share = c.bytes / totalBytes * 100;
+      return `<i class="cw-stack-seg" style="--cw-c:${c.color}" data-share="${share}" data-tip="${c.title}：${cwFmtSize(c.bytes)}（${cwFmtShare(c.bytes, totalBytes)}）"></i>`;
+    }).join('')
+    : '';
+
+  const legend = caches.map(c => `
+      <div class="cw-legend-item" style="--cw-c:${c.color}">
+        <span class="cw-dot" aria-hidden="true"></span>
+        <span class="cw-legend-name">${c.title}</span>
+        <span class="cw-legend-val">${cwFmtSize(c.bytes)}</span>
+        <span class="cw-legend-pct">${cwFmtShare(c.bytes, totalBytes)}</span>
       </div>`).join('');
 
   const recordCards = CW_RECORDS.map(r => {
     const cnt = r.key === 'missing' ? missingCount : historyCount;
-    return cwCardHtml({ ...r, count: cnt, foot: `${cwFmtCount(cnt)} ${r.unit}` });
+    return cwCardHtml({ ...r, count: cnt });
   }).join('');
 
   const cacheCards = caches.map(c => cwCardHtml({
     ...c,
-    foot: `${cwFmtCount(c.count)} ${c.unit} · ${cwFmtSize(c.bytes)}`,
+    sizeText: cwFmtSize(c.bytes),
   })).join('');
 
   body.innerHTML = `
     <div class="cw-page">
       <div class="cw-hero">
         <div class="cw-hero-top">
-          <div>
+          <div class="cw-hero-main">
             <div class="cw-hero-title">工作区缓存与记录</div>
-            <div class="cw-hero-meta">已处理 ${cwFmtCount(historyCount)} 条 · 本地缓存 ${cwFmtSize(totalBytes)}</div>
+            <div class="cw-hero-meta">已处理 <b>${cwFmtCount(historyCount)}</b> 条 · 本地缓存 <b>${cwFmtSize(totalBytes)}</b></div>
           </div>
-          <button class="btn primary cw-clear-all" id="btn-clear-all" ${totalItems <= 0 ? 'disabled' : ''}>
-            清理全部缓存并重置记录
-          </button>
+          <button class="ws-btn primary cw-clear-all" id="btn-clear-all" ${totalItems <= 0 ? 'disabled' : ''}>清理全部并重置记录</button>
         </div>
-        <div class="cw-bars">${bars}</div>
+        <div class="cw-dist">
+          <div class="cw-stack-bar">${stackSegs}</div>
+          <div class="cw-legend">${legend}</div>
+        </div>
       </div>
       <div class="group">
-        <h3>重命名记录</h3>
         <div class="cw-grid cw-grid-2">${recordCards}</div>
       </div>
       <div class="group">
-        <h3>本地缓存</h3>
         <div class="cw-grid cw-grid-3">${cacheCards}</div>
       </div>
     </div>`;
 
   requestAnimationFrame(() => requestAnimationFrame(() => {
-    body.querySelectorAll('.cw-bar-fill').forEach(el => { el.style.width = el.dataset.share + '%'; });
+    body.querySelectorAll('.cw-stack-seg').forEach(el => { el.style.width = el.dataset.share + '%'; });
   }));
 
   async function workspaceAction(apiMethod, args, confirmMsg, successToast, failMsg, afterFn) {

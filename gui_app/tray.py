@@ -32,31 +32,10 @@ def _find_hwnd() -> int | None:
 
 
 def _load_icon_image():
-    """托盘图标：优先应用根目录 ui 下的 hammy.ico / icon.ico，否则生成占位图。"""
-    from PIL import Image, ImageDraw, ImageFont
-
+    """加载托盘图标 ui/hammy.ico。"""
+    from PIL import Image
     from .env import APP_ROOT
-    uidir = APP_ROOT / "ui"
-    for name in ("hammy.ico", "icon.ico"):
-        p = uidir / name
-        if p.is_file():
-            try:
-                return Image.open(p).convert("RGBA")
-            except Exception:
-                break
-
-    img = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
-    d = ImageDraw.Draw(img)
-    d.rounded_rectangle([2, 2, 62, 62], radius=14, fill=(45, 90, 160, 255))
-    try:
-        font = ImageFont.truetype("arialbd.ttf", 36)
-    except Exception:
-        font = ImageFont.load_default()
-    bbox = d.textbbox((0, 0), "H", font=font)
-    tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
-    d.text((32 - tw / 2 - bbox[0], 32 - th / 2 - bbox[1]), "H",
-           font=font, fill=(255, 255, 255, 255))
-    return img
+    return Image.open(APP_ROOT / "ui" / "hammy.ico").convert("RGBA")
 
 
 def start_tray(window) -> bool:

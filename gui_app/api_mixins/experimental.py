@@ -99,20 +99,12 @@ class ExperimentalMixin:
         if _install_stop_event.is_set():
             return {"ok": True, "message": "已在停止中"}
         _install_stop_event.set()
-        try:
-            from .. import models_downloader
-            models_downloader.set_cancel()
-        except Exception:
-            pass
+        from .. import models_downloader
+        models_downloader.set_cancel()
         _push_log("正在停止安装…")
         return {"ok": True}
 
     # ── UV 包管理工具 ──
-
-    def get_uv_status(self) -> Dict[str, Any]:
-        """获取 UV 包管理工具状态（是否安装、是否位于 UV-Tool 目录）。"""
-        from ..installer import get_uv_status as _status
-        return _status()
 
     def clean_uv_cache(self) -> Dict[str, Any]:
         """清理 UV 包缓存，释放磁盘空间。"""
@@ -139,32 +131,25 @@ class ExperimentalMixin:
 
     def get_experimental_status(self) -> Dict[str, Any]:
         """扩展功能页一次拉齐全部状态与配置。"""
+        from ..installer import get_uv_status
         cfg = self.get_config()
         return {
             "cfg": cfg,
-            "uv": self.get_uv_status(),
+            "uv": get_uv_status(),
             "llama": self.get_llama_status(),
             "tagger": self.get_tagger_status(),
             "transcribe": self.get_transcribe_status(),
-            "ragvec": self.get_rag_vec_status(cfg.get("experimental") or {}),
+            "ragvec": self._rag_vec_status(cfg.get("experimental") or {}),
         }
 
-    def get_rag_vec_status(self, exp: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-        """向量检索模块安装状态与启用状态（exp 缺省时自读配置）。"""
+    def _rag_vec_status(self, exp: Dict[str, Any]) -> Dict[str, Any]:
+        """向量检索模块安装状态与启用状态。"""
         from ..ort_embedding import get_status
-        if exp is None:
-            exp = self.get_config().get("experimental") or {}
         status = get_status()
         status["enabled"] = bool(exp.get("rag_vec_enabled", False))
-        try:
-            threshold = float(exp.get("rag_vec_threshold", 0.45))
-            top_n = int(exp.get("rag_vec_top_n", 20))
-        except (TypeError, ValueError):
-            threshold, top_n = 0.45, 20
         status["cfg"] = {
-            "device": str(exp.get("rag_vec_device", "") or ""),
-            "threshold": threshold,
-            "top_n": top_n,
+            "threshold": safe_float(exp.get("rag_vec_threshold"), 0.45),
+            "top_n": safe_int(exp.get("rag_vec_top_n"), 20),
         }
         return status
 
@@ -308,6 +293,7 @@ class ExperimentalMixin:
         video_paths = [item[1] for item in items]
         total = len(video_paths)
         results: Dict[str, Any] = {}
+        stream = None
 
         try:
             _push_log(f"正在分析 {total} 个视频的IP信息…")
@@ -390,8 +376,12 @@ class ExperimentalMixin:
                 try:
                     frames = f.result()
                 except Exception as e:
-                    frames = None
-                    _push_log(f"  [{done + 1}/{total}] {name} — 抽帧异常: {str(e)[:100]}", "err")
+                    done += 1
+                    msg = f"抽帧异常: {str(e)[:100]}"
+                    results[vid] = {"character_tags": [], "ip_tags": [], "error": msg}
+                    _push_log(f"  [{done}/{total}] {name} — {msg}", "err")
+                    js_pusher.push("setProgress", done, total)
+                    return True
                 if not frames:
                     done += 1
                     results[vid] = {"character_tags": [], "ip_tags": [], "error": "抽帧失败"}
@@ -481,11 +471,11 @@ class ExperimentalMixin:
                     "total": total, "error": None}
         except Exception as e:
             # 异常路径收尾：关闭推理子进程
-            if "stream" in locals():
+            if stream is not None:
                 try:
                     stream.close()
-                except Exception:
-                    pass
+                except Exception as ce:
+                    _push_log(f"关闭分析引擎失败: {ce}", "warn")
             ok_count = sum(1 for r in results.values() if not r.get("error"))
             _push_log(f"IP分析失败：{str(e)[:200]}", "err")
             return {"ok": False, "results": results, "ok_count": ok_count,
@@ -516,7 +506,7 @@ class ExperimentalMixin:
         lib = load_term_library_map()
         gen_n = self._general_count()
         data = {"ok": True, **entry}
-        for _, key in _SEC_KEYS:
+        for key in _SEC_KEYS:
             tags = list(entry.get(key) or [])
             if lib is not None:
                 tags = [{**t, "zh": lib[name]["zh"], "desc": lib[name]["desc"]}
@@ -554,7 +544,7 @@ class ExperimentalMixin:
         out: Dict[str, List[str]] = {}
         for vid, data in load_tagger_map().items():
             names: List[str] = []
-            for _, key in _SEC_KEYS:
+            for key in _SEC_KEYS:
                 tags = data.get(key) or []
                 if key == "general_tags":
                     tags = tags[:gen_n]
@@ -705,6 +695,7 @@ class ExperimentalMixin:
 
         model = get_current_model()
         results: Dict[str, Any] = {}
+        stream = None
 
         try:
             _push_log(f"正在转写 {total} 个视频的语音…")
@@ -795,8 +786,8 @@ class ExperimentalMixin:
         if srt_file.exists():
             try:
                 srt_text = srt_file.read_text(encoding="utf-8")
-            except OSError:
-                return {"ok": False, "text": ""}
+            except OSError as e:
+                return {"ok": False, "text": "", "error": str(e)}
             from ..transcribe_cpp import get_transcript_language
             lang = get_transcript_language(video_id)
             return {"ok": True, "text": srt_text, "language": lang}
@@ -825,7 +816,9 @@ class ExperimentalMixin:
                 continue
             try:
                 (TRANSCRIBE_SRT_DIR / f"{vid}.srt").write_text(data.get("srt", ""), encoding="utf-8")
-            except OSError:
+            except OSError as e:
+                data["error"] = f"SRT 写入失败: {e}"
+                _push_log(f"SRT 写入失败 ({vid}): {e}", "err")
                 continue
             langs[vid] = {"language": data.get("language", ""),
                           "model": data.get("model", "")}
@@ -849,29 +842,40 @@ class ExperimentalMixin:
         return {vid for vid in vids if store.get(vid, {}).get("model") in no_ts}
 
     def _retranscribe_stale(self, stale: List) -> None:
-        """重新转写 SenseVoice 生成的旧转写（stale: [[vid, vpath], ...]）。需持有 _gpu_task_lock。"""
-        _push_log(f"检测到 {len(stale)} 个视频的原转写由 SenseVoice 生成（无时间戳），自动重新转写…")
+        """重新转写无时间戳模型生成的旧转写。需持有 _gpu_task_lock。"""
+        _push_log(f"检测到 {len(stale)} 个视频的原转写模型无时间戳，自动重新转写…")
         self._transcribe_videos([s[0] for s in stale], [s[1] for s in stale])
+
+    def _prepare_stale_srt(self, items: List, hold_lock: bool = False):
+        """检查导出阻塞并重转写无时间戳旧转写；返回 (block_err, stale_keys, had_stale)。"""
+        block = self._srt_export_block_reason()
+        if block:
+            return {"ok": False, "exported": 0, "errors": [block], "need_model_change": True}, set(), False
+        stale_keys = self._stale_srt_keys(items)
+        if not stale_keys:
+            return None, set(), False
+        if hold_lock:
+            if not _gpu_task_lock.acquire(blocking=False):
+                return {"ok": False, "exported": 0,
+                        "errors": ["已有 GPU 任务在运行，请等待完成后再试"]}, set(), False
+            _gpu_stop_event.clear()
+        try:
+            self._retranscribe_stale([[vid, vpath] for vid, vpath in items
+                                      if str(vid) in stale_keys])
+        finally:
+            if hold_lock:
+                _gpu_task_lock.release()
+        had_stale = bool(stale_keys)
+        return None, self._stale_srt_keys(items), had_stale
 
     def export_srt(self, items: List) -> Dict[str, Any]:
         """导出 SRT 字幕到视频同目录（items: [[video_id, video_path], ...]）。"""
-        block = self._srt_export_block_reason()
-        if block:
-            return {"ok": False, "exported": 0, "errors": [block], "need_model_change": True}
+        err, stale_keys, _ = self._prepare_stale_srt(items, hold_lock=True)
+        if err:
+            return err
 
-        # SenseVoice 生成的旧转写先自动重转写
-        stale_keys = self._stale_srt_keys(items)
-        if stale_keys:
-            if not _gpu_task_lock.acquire(blocking=False):
-                return {"ok": False, "exported": 0,
-                        "errors": ["已有 GPU 任务在运行，请等待完成后再试"]}
-            _gpu_stop_event.clear()
-            try:
-                self._retranscribe_stale([[vid, vpath] for vid, vpath in items
-                                          if str(vid) in stale_keys])
-            finally:
-                _gpu_task_lock.release()
-            stale_keys = self._stale_srt_keys(items)
+        if _gpu_stop_event.is_set():
+            return {"ok": False, "exported": 0, "errors": ["已停止"], "cancelled": True}
 
         exported = 0
         errors = []
@@ -921,15 +925,11 @@ class ExperimentalMixin:
             if not base_url:
                 return {"ok": False, "exported": 0, "errors": ["未配置 AI 服务地址（请先在 AI 配置页填写）"]}
 
-            # SenseVoice 生成的旧转写先自动重转写
-            stale_keys = self._stale_srt_keys(items)
-            if stale_keys:
-                self._retranscribe_stale([[vid, vpath] for vid, vpath in items
-                                          if str(vid) in stale_keys])
-                stale_keys = self._stale_srt_keys(items)
-                # 重转写停掉了 llama（让出显存），翻译前恢复
-                if ov:
-                    self.ensure_llama_running()
+            err, stale_keys, had_stale = self._prepare_stale_srt(items, hold_lock=False)
+            if err:
+                return err
+            if had_stale and ov:
+                self.ensure_llama_running()
 
             tasks = []  # [(idx, vid, vpath, src, dest)]
             errors = []
@@ -956,9 +956,9 @@ class ExperimentalMixin:
 
             exported = 0
             cancelled = False
-            for idx, vid, vpath, src, dest in tasks:
+            for task_pos, (idx, vid, vpath, src, dest) in enumerate(tasks):
                 if _gpu_stop_event.is_set():
-                    _push_log(f"  翻译已停止，剩余 {len(tasks) - idx} 个文件未处理", "warn")
+                    _push_log(f"  翻译已停止，剩余 {len(tasks) - task_pos} 个文件未处理", "warn")
                     cancelled = True
                     break
                 name = Path(vpath).name
@@ -1054,22 +1054,24 @@ class ExperimentalMixin:
         ensure_model_configs(models)
         return {"ok": True, "models": models, "models_dir": str(get_models_dir())}
 
-    def launch_llama(self, model_path: str = "", params: Dict[str, Any] = None) -> Dict[str, Any]:
-        """启动 llama-server。model_path 为空时自动选取模型文件夹中唯一模型。"""
+    def _launch_and_record(self, target: str, params: Dict[str, Any],
+                           fail_prefix: str = "") -> Dict[str, Any]:
         from ..llama_cpp import launch as _launch
-
-        params = dict(params or {})
-
-        r = _launch(model_path or "", params, log_fn=_push_log,
+        r = _launch(target, params, log_fn=_push_log,
                     server_log_fn=_push_llama_log)
         if r.get("ok"):
-            # 记录本次成功运行的模型
-            _record_last_model(r.get("model") or model_path or "")
+            _record_last_model(r.get("model") or target or "")
+        elif fail_prefix:
+            _push_log(f"{fail_prefix}：{r.get('error', '未知错误')}")
         return r
+
+    def launch_llama(self, model_path: str = "", params: Dict[str, Any] = None) -> Dict[str, Any]:
+        """启动 llama-server。model_path 为空时自动选取模型文件夹中唯一模型。"""
+        return self._launch_and_record(model_path or "", dict(params or {}))
 
     def _llama_autostart_target(self) -> str:
         """自动启动的模型选择：上次成功运行的模型 → 设置页选中的模型 → 空（交给 launch 自动选）。"""
-        llama_cfg = load_llama_config() or {}
+        llama_cfg = load_llama_config()
         for key in ("last_model", "model"):
             target = str(llama_cfg.get(key) or "")
             if target and Path(target).is_file():
@@ -1079,7 +1081,7 @@ class ExperimentalMixin:
     def _llama_autostart_params(self, target: str) -> Dict[str, Any]:
         """自动启动参数：全局运行参数 + 目标模型 per-model 配置叠加（剔除非运行键）。"""
         from ..llama_cpp import _GLOBAL_ONLY_KEYS, _model_cfg_for
-        llama = load_llama_config() or {}
+        llama = load_llama_config()
         params = {k: v for k, v in llama.items() if k not in _GLOBAL_ONLY_KEYS}
         mcfg = _model_cfg_for(target, load_llama_model_configs())[1]
         params.update({k: v for k, v in mcfg.items() if v is not None})
@@ -1087,9 +1089,9 @@ class ExperimentalMixin:
 
     def auto_run_llama(self) -> Dict[str, Any]:
         """程序启动时按开关自动启动上次使用的模型。"""
-        from ..llama_cpp import launch as _launch, get_status
+        from ..llama_cpp import get_status
 
-        llama_cfg = load_llama_config() or {}
+        llama_cfg = load_llama_config()
         if not llama_cfg.get("enabled", False):
             return {"ok": False, "skipped": "module_disabled"}
         if not llama_cfg.get("auto_run", False):
@@ -1102,18 +1104,15 @@ class ExperimentalMixin:
 
         target = self._llama_autostart_target()
         _push_log("检测到自动运行已开启，正在启动本地推理服务…")
-        r = _launch(target, self._llama_autostart_params(target), log_fn=_push_log,
-                    server_log_fn=_push_llama_log)
+        r = self._launch_and_record(target, self._llama_autostart_params(target),
+                                    fail_prefix="自动运行启动失败")
         if r.get("ok"):
             _push_log("自动运行启动成功。")
-            _record_last_model(r.get("model") or target or "")
-        else:
-            _push_log(f"自动运行启动失败：{r.get('error', '未知错误')}")
         return r
 
     def ensure_llama_running(self) -> Dict[str, Any]:
         """「开始自动重命名」前置保障（本地推理集成模式）：服务未运行时自动拉起。"""
-        from ..llama_cpp import launch as _launch, get_status
+        from ..llama_cpp import get_status
 
         if not load_llama_config().get("enabled", False):
             return {"ok": False, "error": "llama.cpp 总开关已关闭，无法自动启动服务"}
@@ -1128,18 +1127,13 @@ class ExperimentalMixin:
 
         target = self._llama_autostart_target()
         _push_log("本地推理服务未运行，「开始自动重命名」触发自动启动…")
-        r = _launch(target, self._llama_autostart_params(target), log_fn=_push_log,
-                    server_log_fn=_push_llama_log)
-        if r.get("ok"):
-            _record_last_model(r.get("model") or target or "")
-        else:
-            _push_log(f"本地推理服务自动启动失败：{r.get('error', '未知错误')}")
-        return r
+        return self._launch_and_record(target, self._llama_autostart_params(target),
+                                       fail_prefix="本地推理服务自动启动失败")
 
     def llama_launch_plan(self) -> Optional[Dict[str, Any]]:
         """预解析集成启动目标/参数/覆盖值；配置构建与实际启动共用同一份。"""
-        from ..llama_integration import DEFAULT_API_KEY, DEFAULT_MODEL
-        from ..llama_cpp import _local_host, get_status, DEFAULTS
+        from ..llama_integration import build_override
+        from ..llama_cpp import get_status, DEFAULTS
         if not load_llama_config().get("enabled", False):
             return None
         st = get_status()
@@ -1148,7 +1142,6 @@ class ExperimentalMixin:
         target = self._llama_autostart_target()
         params = self._llama_autostart_params(target)
         if st.get("running") and st.get("port"):
-            # 已运行时以实际端口为准
             params["port"] = st["port"]
         try:
             port = int(params.get("port") or 8080)
@@ -1158,25 +1151,18 @@ class ExperimentalMixin:
             parallel = max(1, int(params.get("parallel") or DEFAULTS["parallel"]))
         except (TypeError, ValueError):
             parallel = DEFAULTS["parallel"]
-        host = _local_host(str(params.get("host") or "127.0.0.1"))
+        host = str(params.get("host") or DEFAULTS["host"])
         return {"target": target, "params": params,
                 "already_running": bool(st.get("running")),
-                "override": {"model": DEFAULT_MODEL, "api_key": DEFAULT_API_KEY,
-                             "base_url": f"http://{host}:{port}/v1",
-                             "ai_workers": parallel}}
+                "override": build_override(host, port, parallel)}
 
     def llama_start_and_wait(self, plan: Dict[str, Any],
                              stop_event: threading.Event) -> bool:
         """按预解析计划启动 llama-server（若需要）并阻塞至就绪；失败/停止返回 False。"""
-        from ..llama_cpp import launch as _launch
         if not plan.get("already_running"):
             target = plan.get("target") or ""
-            r = _launch(target, plan.get("params") or {}, log_fn=_push_log,
-                        server_log_fn=_push_llama_log)
-            if r.get("ok"):
-                _record_last_model(r.get("model") or target or "")
-            else:
-                _push_log(f"本地推理服务自动启动失败：{r.get('error', '未知错误')}")
+            self._launch_and_record(target, plan.get("params") or {},
+                                    fail_prefix="本地推理服务自动启动失败")
         return _llama_settle(stop_event)
 
     def stop_llama(self) -> Dict[str, Any]:
@@ -1192,9 +1178,9 @@ class ExperimentalMixin:
         st = get_status()
         if not st.get("running"):
             return {"ok": False, "error": "本地推理服务未运行，请先启动服务"}
-        llama_cfg = load_llama_config() or {}
+        llama_cfg = load_llama_config()
         host = _local_host(llama_cfg.get("host") or "127.0.0.1")
-        port = st.get("port") or llama_cfg.get("port") or 8080
+        port = st["port"]
         url = f"http://{host}:{port}/"
         try:
             if not webbrowser.open(url):
@@ -1220,12 +1206,12 @@ class ExperimentalMixin:
             for k, v in cfg.items():
                 if v is not None and k in _GLOBAL_ONLY_KEYS:
                     c[k] = v
+            if integrate is not None:
+                c["integrate"] = bool(integrate)
             new_dir = str(c.get("models_dir") or "")
             return c
 
         update_llama_config(_mutate)
-        if integrate is not None:
-            update_llama_config(lambda c: c.update(integrate=bool(integrate)))
         # 模型目录变更：清理旧目录的 per-model 配置与 last_model
         if old_dir is not None and old_dir != new_dir:
             purge_stale_after_dir_change(old_dir, new_dir)

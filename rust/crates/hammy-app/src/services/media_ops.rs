@@ -91,23 +91,24 @@ pub fn export_to_folder(items: &[Value], dest: &str, with_nfo: bool) -> Value {
 
             if with_nfo {
                 let mut nfo_exported = false;
-                // 优先：视频同目录的 sibling NFO（移动）
                 let sibling = p.with_extension("nfo");
                 if sibling.is_file() {
                     let nfo_target = target.with_extension("nfo");
-                    if std::fs::rename(to_long_path(&sibling), to_long_path(&nfo_target)).is_ok() {
-                        nfo_exported = true;
+                    match std::fs::rename(to_long_path(&sibling), to_long_path(&nfo_target)) {
+                        Ok(()) => nfo_exported = true,
+                        Err(e) => errors.push(format!("{}: {e}", name_of(&sibling.to_string_lossy()))),
                     }
                 }
-                // 其次：从数据库导出 NFO
                 if !nfo_exported && !vid.is_empty() {
                     let xml = get_history_nfo(vid);
                     if !xml.is_empty() {
                         let nfo_target = target.with_extension("nfo");
-                        if hammy_engine::nfo::write_nfo_xml(&nfo_target.to_string_lossy(), &xml)
-                            .is_ok()
+                        match hammy_engine::nfo::write_nfo_xml(&nfo_target.to_string_lossy(), &xml)
                         {
-                            nfo_exported = true;
+                            Ok(()) => nfo_exported = true,
+                            Err(e) => {
+                                errors.push(format!("{}: {e}", name_of(&nfo_target.to_string_lossy())))
+                            }
                         }
                     }
                 }
@@ -124,14 +125,16 @@ pub fn export_to_folder(items: &[Value], dest: &str, with_nfo: bool) -> Value {
                         let target_stem = target.with_extension("");
                         let sub_target =
                             PathBuf::from(format!("{}{}", target_stem.to_string_lossy(), suf));
-                        if std::fs::rename(to_long_path(&sub), to_long_path(&sub_target)).is_ok() {
-                            sub_count += 1;
+                        match std::fs::rename(to_long_path(&sub), to_long_path(&sub_target)) {
+                            Ok(()) => sub_count += 1,
+                            Err(e) => {
+                                errors.push(format!("{}: {e}", name_of(&sub.to_string_lossy())))
+                            }
                         }
                     }
                 }
             }
 
-            // 海报随附件一起移动
             if with_nfo {
                 let stem = p.with_extension("");
                 let poster = PathBuf::from(format!("{}-poster.jpg", stem.to_string_lossy()));
@@ -139,9 +142,11 @@ pub fn export_to_folder(items: &[Value], dest: &str, with_nfo: bool) -> Value {
                     let target_stem = target.with_extension("");
                     let poster_target =
                         PathBuf::from(format!("{}-poster.jpg", target_stem.to_string_lossy()));
-                    if std::fs::rename(to_long_path(&poster), to_long_path(&poster_target)).is_ok()
-                    {
-                        poster_count += 1;
+                    match std::fs::rename(to_long_path(&poster), to_long_path(&poster_target)) {
+                        Ok(()) => poster_count += 1,
+                        Err(e) => {
+                            errors.push(format!("{}: {e}", name_of(&poster.to_string_lossy())))
+                        }
                     }
                 }
             }
@@ -153,7 +158,9 @@ pub fn export_to_folder(items: &[Value], dest: &str, with_nfo: bool) -> Value {
     }
 
     for fp in &exported_paths {
-        let _ = remove_adhoc(fp);
+        if let Err(e) = remove_adhoc(fp) {
+            eprintln!("[media] remove_adhoc 失败 ({fp}): {e}");
+        }
     }
 
     let scan = discovery::scan_all();
@@ -562,11 +569,15 @@ fn sync_after_manual_rename(vid: &str, old_path: &str, new_path: &str) {
     }
     let tp = thumb_dir().join(format!("{old_vid}.jpg"));
     if tp.exists() {
-        let _ = std::fs::rename(&tp, thumb_dir().join(format!("{new_vid}.jpg")));
+        if let Err(e) = std::fs::rename(&tp, thumb_dir().join(format!("{new_vid}.jpg"))) {
+            eprintln!("[media] 迁移缩略图失败 ({old_vid}): {e}");
+        }
     }
     let srt = transcribe_srt_dir().join(format!("{old_vid}.srt"));
     if srt.exists() {
-        let _ = std::fs::rename(&srt, transcribe_srt_dir().join(format!("{new_vid}.srt")));
+        if let Err(e) = std::fs::rename(&srt, transcribe_srt_dir().join(format!("{new_vid}.srt"))) {
+            eprintln!("[media] 迁移 SRT 失败 ({old_vid}): {e}");
+        }
     }
     crate::services::transcribe::rename_transcript_vid(&old_vid, &new_vid);
     crate::services::tagger::rename_tagger_vid(&old_vid, &new_vid);

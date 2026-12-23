@@ -74,8 +74,8 @@ def _strip_trailing_commas(s: str) -> str:
     return ''.join(out)
 
 
-def _extract_first_json(text: str, require_key: Optional[str] = "title") -> Optional[Dict[str, Any]]:
-    """提取首个完整合法的 JSON 对象。"""
+def _extract_first_json(text: str) -> Optional[Dict[str, Any]]:
+    """提取首个包含 title 键的合法 JSON 对象。"""
     search_from = 0
     text_len = len(text)
     while search_from < text_len:
@@ -104,12 +104,6 @@ def _extract_first_json(text: str, require_key: Optional[str] = "title") -> Opti
                 depth -= 1
                 if depth == 0:
                     candidate = text[start:i + 1]
-                    if require_key is None:
-                        try:
-                            return json.loads(candidate, strict=False)
-                        except json.JSONDecodeError:
-                            search_from = i + 1
-                            break
                     try:
                         obj = json.loads(candidate, strict=False)
                     except json.JSONDecodeError:
@@ -118,7 +112,7 @@ def _extract_first_json(text: str, require_key: Optional[str] = "title") -> Opti
                         except json.JSONDecodeError:
                             search_from = i + 1
                             break
-                    if isinstance(obj, dict) and any(k.lower() == require_key for k in obj):
+                    if isinstance(obj, dict) and any(k.lower() == "title" for k in obj):
                         return obj
                     search_from = i + 1
                     break
@@ -160,7 +154,7 @@ def _build_messages(frames: List[Frame], config: Config, video_path: str,
                     extra_meta: str = "", recall_section: str = "") -> list:
     """构建 API 请求消息；recall_section 为首轮注入的字面召回标签段落（无命中传空）。"""
     vid_name = Path(video_path).name
-    en = str(getattr(config, "prompt_language", "zh")).lower() == "en"
+    en = config.prompt_language.lower() == "en"
     dur_str = _fmt_hms(duration) if duration > 0 else ("Unknown" if en else "未知")
     if en:
         meta_parts = [f"- Original filename: {vid_name}", f"- Video duration: {dur_str}"]
@@ -212,7 +206,7 @@ def _parse_ai_response(raw: str) -> Dict[str, Any]:
         data = None
     if isinstance(data, dict):
         return data
-    data = _extract_first_json(raw, require_key="title")
+    data = _extract_first_json(raw)
     if data is None:
         logger.debug(f"原始内容: {raw[:200]}...")
         raise AIFormatError("AI 输出格式错误 (未检测到包含 title 的完整JSON结构)")
@@ -283,10 +277,10 @@ def _call_and_parse(client: OpenAIClient, model: str, messages: list,
         raise ValueError("AI 返回空内容")
     raw = (resp.choices[0].message.content or "").strip()
     data = _parse_ai_response(raw)
-    title = str(data.get("title") or _get_ci(data, "title") or "").strip('"\'').strip()
-    plot = str(data.get("plot") or _get_ci(data, "plot") or "").strip()
-    tags = _clean_tags(data.get("tags") or _get_ci(data, "tags") or [])
-    thumb_time = str(data.get("thumb_time") or _get_ci(data, "thumb_time") or "").strip()
+    title = str(_get_ci(data, "title") or "").strip('"\'').strip()
+    plot = str(_get_ci(data, "plot") or "").strip()
+    tags = _clean_tags(_get_ci(data, "tags") or [])
+    thumb_time = str(_get_ci(data, "thumb_time") or "").strip()
     if not _THUMB_TIME_RE.fullmatch(thumb_time):
         thumb_time = ""
     if not title:
@@ -354,14 +348,11 @@ def _handle_retryable_error(e: Exception, attempt: int, max_attempts: int,
     """处理一次可重试异常：返回 None 表示退避后继续，返回结果表示终止。"""
     label = f"{attempt + 1}/{max_attempts}"
 
-    # APIStatusError：限流(429)与 5xx 可重试；其余（如 4xx 配置错误）直接终止不重试
-    if isinstance(e, _api_status_cls()):
-        sc = e.status_code
-        if not (sc == 429 or (isinstance(sc, int) and 500 <= sc < 600)):
-            logger.error(f"API 错误: {e}")
-            return AnalyzeResult("", "", [], attempt, f"API错误: {e}", "api")
-
     kind = _error_kind_of(e)
+    if kind == "server":
+        logger.error(f"API 错误: {e}")
+        return AnalyzeResult("", "", [], attempt, f"API错误: {e}", "api")
+
     logger.warning(f"{_KIND_PREFIX[kind]} ({label}): {e}")
     if stop_event.wait(_backoff_secs(e, attempt)):
         return AnalyzeResult("", "", [], attempt, "已取消", "cancel")
@@ -372,14 +363,14 @@ _REFINE_INSTRUCTION = {
     "zh": (
         "请以画面为最高依据，对首轮 JSON 进行修订：\n"
         "1. tags：仅当对应角色/IP/概念确实出现时，采用词条中文名并统一首轮同义自造词；严禁塞入未出现词条。\n"
-        "2. plot：仅在词条用词更准确时微调润色，保持150—300字与原约束，严禁提及词条或检索来源。\n"
+        "2. plot：仅在词条用词更准确时微调润色，保持100—260字与原约束，严禁提及词条或检索来源。\n"
         "3. title：仅在词条明显更准确时优化用词。\n"
     ),
     "en": (
         "Refine the round-1 JSON using the keyframes as ultimate truth (keep all text fields in Simplified Chinese):\n"
         "1. tags: Only when a candidate's character/IP/concept genuinely appears, adopt its Chinese name and "
         "unify round-1 synonyms; never add unconfirmed terms.\n"
-        "2. plot: Polish only when a term improves accuracy; keep the 150-300 Chinese-character limit and "
+        "2. plot: Polish only when a term improves accuracy; keep the 100-260 Chinese-character limit and "
         "never mention the glossary or retrieval source.\n"
         "3. title: Update wording only if a candidate clearly improves accuracy.\n"
     ),
@@ -418,7 +409,7 @@ def _refine_round(client: OpenAIClient, model: str, messages: list,
     keywords = [it["keyword"] for it in candidates]
 
     # frame_time_tags==2 时提示词模板才含 thumb_time 字段
-    language = "en" if str(getattr(config, "prompt_language", "zh")).lower() == "en" else "zh"
+    language = "en" if config.prompt_language.lower() == "en" else "zh"
     thumb_line = _REFINE_THUMB[language] if config.frame_time_tags == 2 else ""
     instruction = _REFINE_INSTRUCTION[language]
     tail = _REFINE_TAIL[language]
@@ -446,8 +437,8 @@ def _refine_round(client: OpenAIClient, model: str, messages: list,
             break
         except (AIFormatError, AITitleEmptyError):
             continue  # 格式错误：立即重试一次
-        except Exception:
-            # 第二轮失败沿用首轮
+        except Exception as e:
+            logger.warning(f"二轮修订失败，沿用首轮结果 ({Path(video_path).name}): {e}")
             return result._replace(recalled=len(candidates), recalled_keywords=keywords)
     if refined is not None and refined.error_kind == "cancel":
         return refined

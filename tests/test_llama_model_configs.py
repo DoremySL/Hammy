@@ -199,8 +199,8 @@ class TestEnsureModelConfigs(unittest.TestCase):
         for p in ("C:/a.gguf", "C:/b.gguf"):
             e = mcfgs[p]
             self.assertEqual(e["ctx"], 8192)  # 不超过模型训练上下文（默认 32768）
-            self.assertEqual(e["ngl"], 100)      # 其余继承当前全局参数
-            self.assertEqual(e["host"], "0.0.0.0")
+            self.assertEqual(e["ngl"], "all")    # 从 DEFAULTS 初始化
+            self.assertEqual(e["host"], "127.0.0.1")
             self.assertNotIn("n_cpu_moe", e)     # 非 MoE 不写 --n-cpu-moe
             self.assertNotIn("layers", e)        # 层数上限由扫描结果提供，不落盘
             # 全局独占键不进入 per-model 条目

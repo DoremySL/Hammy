@@ -9,7 +9,8 @@ use crate::services::py_compat::tail_chars;
 /// 测试用目录 override（None = 用系统 %TEMP%）。
 static DIR_OVERRIDE: RwLock<Option<PathBuf>> = RwLock::new(None);
 
-/// 设置崩溃日志目录（测试 seam；正常代码不应调用）。
+/// 设置崩溃日志目录（测试 seam）。
+#[cfg(test)]
 pub fn set_dir_for_tests(dir: PathBuf) {
     *DIR_OVERRIDE.write().unwrap() = Some(dir);
 }
@@ -22,14 +23,12 @@ fn crash_dir() -> PathBuf {
         .unwrap_or_else(std::env::temp_dir)
 }
 
-/// Python: `CRASH_LOG = Path(tempfile.gettempdir()) / "video_rename_gui_crash.log"`
 pub fn crash_log_path() -> PathBuf {
-    crash_dir().join("video_rename_gui_crash.log")
+    crash_dir().join("hammy_gui_crash.log")
 }
 
-/// Python: `CRASH_LOG_PREV = ... / "video_rename_gui_crash.prev.log"`
 pub fn crash_prev_path() -> PathBuf {
-    crash_dir().join("video_rename_gui_crash.prev.log")
+    crash_dir().join("hammy_gui_crash.prev.log")
 }
 
 /// 写崩溃日志（UTF-8 覆盖写；I/O 失败静默）。

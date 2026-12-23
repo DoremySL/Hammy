@@ -14,7 +14,7 @@ from .workspace_store import (
     load_history_paths,
     remove_history_by_id,
     remove_history_by_keys,
-    save_history,
+    clear_history as _clear_history,
     save_manifest,
     update_adhoc_path,
 )
@@ -223,7 +223,7 @@ def clear_workspace_cache(clear_history: bool = True,
                "probe": False, "similar": False}
     with _lock:
         if clear_history:
-            save_history({"entries": []})
+            _clear_history()
             cleared["history"] = 1
         if clear_thumbs:
             cleared["thumbs"] = _clear_dir(THUMB_DIR)

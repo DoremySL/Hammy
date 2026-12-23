@@ -110,7 +110,7 @@ class ConfigPresetMixin:
         self._remember_dir([path])
         return {"ok": True, "items": items}
 
-    def export_term_library(self, items: Any = None) -> Dict[str, Any]:
+    def export_term_library(self) -> Dict[str, Any]:
         """弹出保存对话框，把当前词条检索导出为 JSON 文件。"""
         try:
             result = self._invoke_dialog(_dialog_type("save"), save_filename="term_library.json",
@@ -120,8 +120,7 @@ class ConfigPresetMixin:
         if not result:
             return {"ok": False, "cancelled": True}
         path = result[0]
-        raw = prompts.load_term_library()["items"] if items is None else items
-        data = prompts.normalize_term_library_items(raw)
+        data = prompts.normalize_term_library_items(prompts.load_term_library()["items"])
         try:
             Path(path).write_text(
                 json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")

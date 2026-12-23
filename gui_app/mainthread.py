@@ -11,7 +11,7 @@ _pythonnet_ok = False
 
 
 def set_pythonnet_status(ok: bool) -> None:
-    """由 app.py 在 _init_pythonnet 后调用，记录 pythonnet 是否可用。"""
+    """记录 pythonnet 是否可用。"""
     global _pythonnet_ok
     _pythonnet_ok = ok
 

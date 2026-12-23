@@ -105,6 +105,7 @@ def update_json(path: Path, mutator: Callable[[Any], Any],
                     current = json.load(f)
                 if not isinstance(current, dict):
                     _backup_corrupt_json(path)
+                    current = default_factory() if default_factory else None
             else:
                 current = default_factory() if default_factory else None
         except json.JSONDecodeError:
@@ -325,12 +326,9 @@ def load_history_paths() -> List[Tuple[str, str, str, str]]:
         ]
 
 
-def save_history(data: Dict[str, Any]) -> None:
-    entries = data.get("entries", []) if isinstance(data, dict) else []
+def clear_history() -> None:
     with connect_db(WORKSPACE_DB_FILE, WORKSPACE_SCHEMA) as conn:
         conn.execute("DELETE FROM history")
-        for entry in entries:
-            _upsert_entry_conn(conn, entry)
 
 
 def append_history_entry(entry: Dict[str, Any]) -> None:

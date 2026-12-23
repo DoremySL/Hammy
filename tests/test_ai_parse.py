@@ -16,17 +16,11 @@ class TestExtractFirstJson(unittest.TestCase):
 
     def test_require_key_filter(self):
         self.assertEqual(
-            _extract_first_json('{"foo":1} {"title":"x"}', require_key="title"),
+            _extract_first_json('{"foo":1} {"title":"x"}'),
             {"title": "x"})
 
     def test_no_json(self):
         self.assertIsNone(_extract_first_json("no json here"))
-
-    def test_require_key_none(self):
-        self.assertEqual(_extract_first_json('{"a":1}', require_key=None), {"a": 1})
-
-    def test_require_key_none_invalid_skipped(self):
-        self.assertIsNone(_extract_first_json('{a: 1}', require_key=None))
 
     def test_nested(self):
         self.assertEqual(

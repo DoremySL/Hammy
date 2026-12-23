@@ -52,8 +52,10 @@ _THUMB_TIME_RE = re.compile(r"\d{1,3}:\d{2}:\d{2}")
 
 def _thumb_time_seconds(thumb_time: str) -> Optional[int]:
     """history 的 thumb_time（HH:MM:SS）→ int 秒（与提示词时间标签同为四舍五入口径）。"""
-    raw = (thumb_time or "").strip()
-    if not isinstance(raw, str) or not _THUMB_TIME_RE.fullmatch(raw):
+    if not isinstance(thumb_time, str):
+        return None
+    raw = thumb_time.strip()
+    if not _THUMB_TIME_RE.fullmatch(raw):
         return None
     h, m, s = (int(x) for x in raw.split(":"))
     return h * 3600 + m * 60 + s
@@ -85,8 +87,7 @@ class _UIHandler(logging.Handler):
     """把 batch_rename 日志行转发到 GUI 回调。"""
 
     # GUI 日志为精简视图：这些前缀不推界面（日志流中按级别可查）
-    _FILTER_PREFIXES = ("[改名]",
-                        "[标签辅助] 集成完成", "[语音辅助] 已生成")
+    _FILTER_PREFIXES = ("[改名]",)
 
     def __init__(self, callback: Callable[[str, str], None], verbose: bool = False):
         super().__init__()
@@ -152,7 +153,7 @@ def build_engine_config(cfg_dict: Dict[str, Any],
         cfg.ai_workers = max(1, safe_get(ov, "ai_workers", cfg.ai_workers))
     cfg.enforce_json_mode = bool(ai.get("enforce_json_mode", cfg.enforce_json_mode))
     cfg.rag_top_k = safe_get(ai, "rag_top_k", cfg.rag_top_k)
-    exp = cfg_dict.get("experimental") if isinstance(cfg_dict.get("experimental"), dict) else {}
+    exp = _section("experimental")
     cfg.rag_vec_enabled = bool(exp.get("rag_vec_enabled", False))
     cfg.rag_vec_device = str(exp.get("rag_vec_device", "") or "")
     cfg.rag_vec_threshold = safe_get(exp, "rag_vec_threshold", cfg.rag_vec_threshold, cast=float)
@@ -218,7 +219,6 @@ class PipelineRunner:
         self._start_lock: threading.Lock = threading.Lock()
         self._handler: Optional[_UIHandler] = None
         self._client = None
-        self._bindings = None  # batch_rename.dependencies.AIClientBindings
 
     @property
     def is_running(self) -> bool:
@@ -397,11 +397,8 @@ class PipelineRunner:
                                   "error_count": 0, "skipped_count": 0})
                     return
 
-                # 复用全局 bindings
-                self._bindings = bindings
-
                 try:
-                    self._client = self._bindings.OpenAI(
+                    self._client = bindings.OpenAI(
                         api_key=engine_cfg.api_key,
                         base_url=engine_cfg.base_url,
                     )
@@ -571,7 +568,7 @@ class PipelineRunner:
                     if hold_gpu_lock:
                         _gpu_task_lock.release()
 
-                stats = getattr(pipeline, "stats", None)
+                stats = pipeline.stats
                 if on_done:
                     if stats is not None:
                         on_done({

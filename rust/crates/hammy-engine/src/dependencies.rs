@@ -48,20 +48,9 @@ pub fn find_tool(name: &str, app_root: &Path) -> String {
     if let Ok(found) = which::which(name) {
         return found.to_string_lossy().to_string();
     }
-    // WinGet Links 目录（旧版 winget v1.7 及以前）
     let local_appdata = std::env::var("LOCALAPPDATA").unwrap_or_default();
     let program_files = std::env::var("ProgramFiles").unwrap_or_default();
-    let winget_links = PathBuf::from(&local_appdata)
-        .join("Microsoft")
-        .join("WinGet")
-        .join("Links");
-    if winget_links.exists() {
-        let p = winget_links.join(format!("{name}{ext}"));
-        if p.exists() {
-            return p.to_string_lossy().to_string();
-        }
-    }
-    // WinGet portable 包归档布局（如 Gyan.FFmpeg 9.x），Python 原版不覆盖的 Rust 侧扩展兜底
+    // WinGet portable 包归档布局（Gyan.FFmpeg）
     let winget_packages = PathBuf::from(&local_appdata)
         .join("Microsoft")
         .join("WinGet")

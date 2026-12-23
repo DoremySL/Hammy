@@ -21,17 +21,14 @@ exit /b 1
 
 :find_python
 set "PY_CMD="
-set "PY_IS_PORTABLE="
 
 if exist "!ROOT!python\pythonw.exe" (
     set "PY_CMD=!ROOT!python\pythonw.exe"
-    set "PY_IS_PORTABLE=1"
     echo [INFO] Using portable pythonw: !PY_CMD!
     goto :check_python
 )
 if exist "!ROOT!python\python.exe" (
     set "PY_CMD=!ROOT!python\python.exe"
-    set "PY_IS_PORTABLE=1"
     echo [WARN] pythonw.exe not found, using python.exe: !PY_CMD!
     goto :check_python
 )
@@ -41,7 +38,6 @@ for /f "delims=" %%I in ('where pythonw 2^>nul') do if not defined PY_CMD set "P
 if not defined PY_CMD for /f "delims=" %%I in ('where python 2^>nul') do if not defined PY_CMD set "PY_CMD=%%I"
 if not defined PY_CMD for /f "delims=" %%I in ('where python3 2^>nul') do if not defined PY_CMD set "PY_CMD=%%I"
 if not defined PY_CMD goto :no_python
-set "PY_IS_PORTABLE=0"
 
 :check_python
 "!PY_CMD!" -c "import sys" >nul 2>nul
@@ -85,7 +81,7 @@ timeout /t 1 /nobreak >nul
 set /a WAITED+=1
 if !WAITED! lss 60 goto :wait_ready
 echo [WARN] GUI did not signal ready within 60s.
-echo If no window appeared, check crash log: %TEMP%\video_rename_gui_crash.log
+echo If no window appeared, check crash log: %TEMP%\hammy_gui_crash.log
 timeout /t 8 >nul
 exit /b 1
 

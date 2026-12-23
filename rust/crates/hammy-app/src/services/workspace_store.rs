@@ -179,7 +179,9 @@ fn write_json_locked(path: &Path, data: &Value) -> io::Result<()> {
 /// Python 对位 `write_json`：原子写盘（写失败向上传播，与 Python 一致）。
 pub fn write_json(path: &Path, data: &Value) -> io::Result<()> {
     let _g = json_lock();
-    write_json_locked(path, data)
+    write_json_locked(path, data)?;
+    read_cache_lock().remove(&*path.to_string_lossy());
+    Ok(())
 }
 
 /// 原子读-改-写（须持全局锁）：mutator 收当前值原地改后返回 Modified/NoWrite。
@@ -199,8 +201,10 @@ where
                 Ok(v) => {
                     if !v.is_object() {
                         _backup_corrupt_json(path);
+                        default_val()
+                    } else {
+                        v
                     }
-                    v
                 }
                 Err(_) => {
                     _backup_corrupt_json(path);

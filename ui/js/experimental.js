@@ -31,6 +31,16 @@ async function renderExperimentalTabWrapper() {
   );
 }
 
+let _llamaSettledWaiters = [];
+function _resolveLlamaWaiters(llamaStatus) {
+  if (!_llamaSettledWaiters.length) return;
+  if (llamaStatus && !llamaStatus.starting) {
+    const list = _llamaSettledWaiters;
+    _llamaSettledWaiters = [];
+    for (let i = 0; i < list.length; i++) list[i](llamaStatus);
+  }
+}
+
 function syncLlamaState(llamaStatus) {
   state.llamaSynced = true;
   state.llamaEnabled = !!(llamaStatus && llamaStatus.enabled);
@@ -51,6 +61,7 @@ function syncLlamaState(llamaStatus) {
   }
   if (typeof updateLlamaTabVisibility === 'function') updateLlamaTabVisibility();
   if (typeof updateLlamaLogTab === 'function') updateLlamaLogTab(!!(llamaStatus && llamaStatus.enabled));
+  _resolveLlamaWaiters(llamaStatus);
 }
 
 let _expSaveToken = 0;
@@ -724,7 +735,7 @@ async function runInstallTask(run, onOk) {
     state.installing = false;
     state.stopRequested = false;
     updateStartBtn();
-    renderSettings();
+    if ($('#modal').open && state.settings_tab === 'experimental') renderSettings();
   }
 }
 
@@ -1189,7 +1200,7 @@ _wMgr.dlApi = _makeModelDownloader({
   afterDone: () => _wMgr.refresh(),
   onClose: () => {
     _wMgr.data = null;
-    if ($('#modal').open) renderSettings();
+    if ($('#modal').open && state.settings_tab === 'experimental') renderSettings();
   },
 });
 const openTranscribeModelDialog = _wMgr.open;
@@ -1430,7 +1441,7 @@ function _hfRenderSearch(box) {
   $('#hfResults').addEventListener('scroll', () => {
     const el = $('#hfResults');
     if (el.scrollTop + el.clientHeight >= el.scrollHeight - 60) loadMore();
-  });
+  }, { passive: true });
   $('#hfResults').addEventListener('click', e => {
     const btn = e.target.closest('.hf-open-btn');
     if (btn) {
@@ -1493,7 +1504,7 @@ function _hfRenderFiles(box, r) {
     return `<div class="hf-col"><div class="hf-col-head">${title}<span class="hf-col-count">${items.length} 个</span></div>
       <div class="hf-col-list">${items.map(f => `
         <label class="hf-file-row" data-tip="${esc(f.name)}">
-          <input type="checkbox" data-name="${esc(f.name)}"/>
+          <input type="checkbox" data-name="${esc(f.name)}" data-size="${f.size || 0}"/>
           <span class="hf-file-name">${esc(f.name)}</span>
           <span class="hf-file-size">${_hfFmtSize(f.size)}</span>
         </label>`).join('')}</div></div>`;
@@ -1514,22 +1525,23 @@ function _hfRenderFiles(box, r) {
 
   $('#hfFilesBack').addEventListener('click', () => _hfRenderSearch(box));
   const updateSummary = () => {
-    const sel = [...box.querySelectorAll('.hf-file-row input:checked')];
-    const size = sel.reduce((s, i) => s + _hfFindSize(i.dataset.name), 0);
+    const sel = box.querySelectorAll('.hf-file-row input:checked');
+    let size = 0;
+    for (let i = 0; i < sel.length; i++) size += Number(sel[i].dataset.size) || 0;
     $('#hfDlSummary').textContent = `已选 ${sel.length} 个文件，共 ${_hfFmtSize(size)}`;
   };
-  box.querySelectorAll('.hf-file-row input').forEach(i => i.addEventListener('change', updateSummary));
+  const cols = box.querySelector('.hf-files-cols');
+  if (cols) {
+    cols.addEventListener('change', e => {
+      if (e.target.matches('.hf-file-row input')) updateSummary();
+    });
+  }
   updateSummary();
   $('#hfStartDl').addEventListener('click', () => {
     const sel = [...box.querySelectorAll('.hf-file-row input:checked')].map(i => i.dataset.name);
     if (!sel.length) { toast('请至少勾选一个文件', 'err'); return; }
     _hfStartDownload(box, sel);
   });
-}
-
-function _hfFindSize(name) {
-  const f = [..._hfData.gguf, ..._hfData.mmproj].find(x => x.name === name);
-  return f ? (f.size || 0) : 0;
 }
 
 function _hfStartDownload(box, sel) {
@@ -1868,15 +1880,21 @@ function ensureLlamaReady() {
   return _ensureLlamaInflight;
 }
 
-async function waitLlamaSettled(timeoutMs) {
+function waitLlamaSettled(timeoutMs) {
   const limit = timeoutMs || 95000;
-  const t0 = Date.now();
-  while (Date.now() - t0 < limit) {
-    const st = await apiCall('get_llama_status');
-    if (st && !st.starting) return st;
-    await new Promise(r => setTimeout(r, 1000));
-  }
-  return null;
+  return new Promise(resolve => {
+    let done = false;
+    const finish = st => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      const i = _llamaSettledWaiters.indexOf(finish);
+      if (i >= 0) _llamaSettledWaiters.splice(i, 1);
+      resolve(st);
+    };
+    const timer = setTimeout(() => finish(null), limit);
+    _llamaSettledWaiters.push(finish);
+  });
 }
 
 async function stopLlama() {
@@ -1978,26 +1996,32 @@ function renderLlamaTab(llamaStatus) {
   const moeCacheInit = _clampInt(pv('moe_cache_mib', 0), 0, 999999, 0);
   const starting = !!llamaStatus.starting || !!state.llamaPendingLaunch;
   const portConflict = !running && !starting && ready && !!llamaStatus.port_conflict;
+  const heroCls = running ? 'is-running'
+    : starting ? 'is-starting'
+    : portConflict ? 'is-error'
+    : !ready ? 'is-warn'
+    : '';
   const statusMeta = running
-    ? `PID ${esc(String(llamaStatus.pid))} · 端口 <code>${esc(String(llamaStatus.port || ''))}</code>`
-    : starting ? '服务正在启动，模型加载中…'
+    ? `PID <code>${esc(String(llamaStatus.pid))}</code> · 端口 <code>${esc(String(llamaStatus.port || ''))}</code>`
+    : starting ? '正在加载模型权重，请稍候…'
     : portConflict ? `端口 <code>${esc(String(llamaStatus.port_conflict))}</code> 已被占用，请更换端口后重试`
-    : (ready ? '' : '请到「扩展功能」页安装该模块');
+    : ready ? '服务已就绪，点击右侧启动本地推理'
+    : '请先到「扩展功能」页安装该模块';
   const conflictBadge = portConflict
-    ? `<span class="exp-badge err" data-tip="端口 ${esc(String(llamaStatus.port_conflict))} 已被其他程序占用">${icon('warning')} 端口冲突</span>`
+    ? `<span class="exp-badge err" data-tip="端口 ${esc(String(llamaStatus.port_conflict))} 已被其他程序占用">端口冲突</span>`
     : '';
   const stateBadge = running
-    ? `<span class="exp-badge ok">${icon('check')} 运行中</span>`
+    ? '<span class="exp-badge ok">运行中</span>'
     : starting
-      ? `<span class="exp-badge warn">${icon('refresh')} 正在启动</span>`
+      ? '<span class="exp-badge warn">正在启动</span>'
       : (ready
           ? `<span class="exp-badge dim">未运行</span>${conflictBadge}`
-          : `<span class="exp-badge warn">${icon('warning')} 未安装</span>`);
+          : '<span class="exp-badge warn">未安装</span>');
 
   body.innerHTML = `
   <div class="llama-wrap">
     <!-- 运行状态 Hero 卡 -->
-    <div class="llama-hero ${running ? 'is-running' : ''}">
+    <div class="llama-hero ${heroCls}">
       <div class="llama-hero-left">
         <div class="llama-hero-main">
           <div class="llama-hero-title">本地推理服务 ${stateBadge}</div>
@@ -2006,7 +2030,7 @@ function renderLlamaTab(llamaStatus) {
       </div>
       <div class="llama-hero-actions">
         <button class="ws-btn" id="btn-llama-webui" data-tip="用默认浏览器打开 llama.cpp 自带聊天界面">聊天界面</button>
-        <button class="ws-btn primary" id="btn-llama-toggle" ${!ready ? 'disabled' : ''} data-tip="${starting ? '模型加载中也可点击停止' : ''}">${running ? '停止服务' : (starting ? '停止启动' : '启动服务')}</button>
+        <button class="ws-btn ${running || starting ? 'is-stop' : 'primary'}" id="btn-llama-toggle" ${!ready ? 'disabled' : ''} data-tip="${starting ? '模型加载中也可点击停止' : ''}">${running ? '停止服务' : (starting ? '停止启动' : '启动服务')}</button>
       </div>
     </div>
 
@@ -2564,8 +2588,10 @@ function _mmprojDdInner(selVal, list, extraVal) {
 function _renderMmprojDd(selVal, list, extraVal) {
   const dd = $('#llama-mmproj');
   if (!dd) return;
-  dd.innerHTML = _mmprojDdInner(selVal, list, extraVal);
-  initDropdown(dd);
+  const fresh = dd.cloneNode(false);
+  fresh.innerHTML = _mmprojDdInner(selVal, list, extraVal);
+  dd.replaceWith(fresh);
+  initDropdown(fresh, () => scheduleLlamaSave(true));
 }
 
 function _collectLlamaParams(extra) {
@@ -2745,7 +2771,6 @@ $('#modelDialog').addEventListener('cancel', () => {
     if (_wMgr.dlApi.dl.active) {
       _wMgr.dlApi.close(true);
       _wMgr.data = null;
-      if ($('#modal').open) renderSettings();
     } else {
       _wMgr.dlApi.close();
     }

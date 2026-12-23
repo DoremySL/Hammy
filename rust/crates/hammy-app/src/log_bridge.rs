@@ -60,9 +60,9 @@ impl log::Log for Multiplexer {
 
     fn log(&self, record: &log::Record) {
         let msg = format!("{}", record.args());
-        // dev 构建直写 stderr（Python 对位）；release 只有订阅者
-        #[cfg(debug_assertions)]
-        if !msg.trim().is_empty() {
+        if !msg.trim().is_empty()
+            && (cfg!(debug_assertions) || matches!(record.level(), log::Level::Warn | log::Level::Error))
+        {
             eprintln!("[{}] {}", record.level(), msg);
         }
         for sub in subscribers()
@@ -88,11 +88,7 @@ pub fn ui_forward_filter(
         return None;
     }
     if !verbose {
-        if msg.starts_with("[改名]")
-            || msg.starts_with("[NFO] 已生成")
-            || msg.starts_with("[标签辅助] 集成完成")
-            || msg.starts_with("[语音辅助] 已生成")
-        {
+        if msg.starts_with("[改名]") {
             return None;
         }
         if stripped.chars().all(|c| c == '━' || c == '─' || c == '═') {
@@ -133,7 +129,6 @@ mod tests {
     #[test]
     fn skip_detail_and_separator_lines() {
         assert!(ui_forward_filter(log::Level::Info, "[改名] a.mp4 -> b.mp4", false).is_none());
-        assert!(ui_forward_filter(log::Level::Info, "[NFO] 已生成 xxx.nfo", false).is_none());
         assert!(ui_forward_filter(log::Level::Info, "━━━━━━", false).is_none());
         assert!(ui_forward_filter(log::Level::Info, "───", false).is_none());
         assert!(ui_forward_filter(log::Level::Info, "═══", false).is_none());
@@ -156,7 +151,6 @@ mod tests {
         let id = subscribe(Arc::new(move |lv, _target, msg| {
             g.lock().unwrap().push((lv, msg.to_string()));
         }));
-        subscribers().lock().unwrap().retain(|_| true);
         unsubscribe(id);
         assert!(subscribers().lock().unwrap().iter().all(|s| s.id != id));
     }

@@ -11,7 +11,8 @@ pub fn ui_dir() -> PathBuf {
 
 /// 按扩展名给 Content-Type。
 fn mime(rel: &str) -> &'static str {
-    match rel.rsplit('.').next().unwrap_or("") {
+    let ext = rel.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+    match ext.as_str() {
         "html" => "text/html; charset=utf-8",
         "css" => "text/css; charset=utf-8",
         "js" => "text/javascript; charset=utf-8",

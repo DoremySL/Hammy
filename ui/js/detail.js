@@ -2,6 +2,31 @@
    详情
    ════════════════════════════════════════════════════════════ */
 let _detailSeq = 0;
+let _detailCtx = { vid: null, processed: false };
+
+$('#detail').addEventListener('click', e => {
+  const ch = e.target.closest('.chip');
+  if (!ch) return;
+  if (ch.hasAttribute('data-tag')) {
+    onTagClick(ch.dataset.tag);
+  } else if (ch.hasAttribute('data-tagger-tag')) {
+    if (_detailCtx.processed) onTagClick(ch.dataset.zh || ch.dataset.taggerTag);
+    else onTaggerTagClick(ch.dataset.taggerTag);
+  }
+});
+$('#detail').addEventListener('contextmenu', e => {
+  const ch = e.target.closest('.chip');
+  if (!ch) return;
+  if (ch.hasAttribute('data-tag')) {
+    showChipMenu(e, ch.dataset.tag);
+  } else if (ch.hasAttribute('data-tagger-tag')) {
+    const mapped = !!ch.dataset.zh;
+    showChipMenu(e, ch.dataset.taggerTag,
+      { webSearch: true, edit: mapped, asRelated: !mapped,
+        group: mapped ? '' : 'Hammy-tagger-G',
+        taggerDel: { vid: _detailCtx.vid, group: ch.dataset.group } });
+  }
+});
 
 const PROCESSED_TAGGER_GROUPS = ['ip_tags', 'character_tags']; // Hammy-tagger 分组
 
@@ -43,6 +68,7 @@ function _mergeProcessedTags(v, tagger) {
 }
 
 function _renderProcessedDetail(v, tagger) {
+  _detailCtx = { vid: v.id, processed: true };
   const d = $('#detail');
   const chips = _mergeProcessedTags(v, tagger).map(it => it.llm != null
     ? `<button class="chip" data-tag="${esc(it.llm)}">${esc(it.llm)}</button>`
@@ -54,19 +80,6 @@ function _renderProcessedDetail(v, tagger) {
     <div class="row">
       <div class="plot">${esc(v.plot || '—')}</div>
     </div>`;
-  d.querySelectorAll('.chip[data-tag]').forEach(ch => {
-    ch.addEventListener('click', () => onTagClick(ch.dataset.tag));
-    ch.addEventListener('contextmenu', e => showChipMenu(e, ch.dataset.tag));
-  });
-  d.querySelectorAll('.chip[data-tagger-tag]').forEach(ch => {
-    ch.addEventListener('click', () => onTagClick(ch.dataset.zh || ch.dataset.taggerTag));
-    // 右键：映射态=编辑词条；降级态=加入词条检索（related 预填英文名）
-    const mapped = !!ch.dataset.zh;
-    ch.addEventListener('contextmenu', e => showChipMenu(e, ch.dataset.taggerTag,
-      { webSearch: true, edit: mapped, asRelated: !mapped,
-        group: mapped ? '' : 'Hammy-tagger-G',
-        taggerDel: { vid: v.id, group: ch.dataset.group } }));
-  });
   if (state.primaryId === v.id && state.selected.size === 1) {
     const si = $('#selectedInfo');
     if (si) {
@@ -89,7 +102,9 @@ function showDetail(v, quiet) {
   if (state.taggerEnabled) {
     apiCall('get_tagger_tags', v.id).then(r => {
       if (seq !== _detailSeq || state.primaryId !== v.id || state.selected.size !== 1) return;
-      if (r && r.ok) _renderProcessedDetail(v, r);
+      if (r && r.ok && ((r.ip_tags && r.ip_tags.length) || (r.character_tags && r.character_tags.length))) {
+        _renderProcessedDetail(v, r);
+      }
     }).catch(() => {});
   }
 }
@@ -153,16 +168,8 @@ async function showPendingDetail(v, quiet) {
       <div class="transcript-box">${esc(transcript.text)}</div>
     </div>`;
   }
+  _detailCtx = { vid: v.id, processed: false };
   d.innerHTML = html;
-  d.querySelectorAll('.chip[data-tagger-tag]').forEach(ch => {
-    ch.addEventListener('click', () => onTaggerTagClick(ch.dataset.taggerTag));
-    // 右键：映射态=编辑词条；降级态=加入词条检索（related 预填英文名）
-    const mapped = !!ch.dataset.zh;
-    ch.addEventListener('contextmenu', e => showChipMenu(e, ch.dataset.taggerTag,
-      { webSearch: true, edit: mapped, asRelated: !mapped,
-        group: mapped ? '' : 'Hammy-tagger-G',
-        taggerDel: { vid: v.id, group: ch.dataset.group } }));
-  });
 }
 
 async function webSearchTag(name) {
@@ -275,6 +282,7 @@ $('#searchInput').addEventListener('blur', () => {
   if (!$('#searchInput').value) $('#searchInput').placeholder = '搜索…';
 });
 $('#btn-clear-search').addEventListener('click', () => {
+  clearTimeout(_searchTimer);
   state.search = '';
   $('#searchInput').value = '';
   $('#searchInput').placeholder = '空格分隔多关键词';

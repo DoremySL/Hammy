@@ -12,14 +12,15 @@ use serde_json::Value;
 
 use crate::config::Config;
 use crate::utils::{
-    normcase, path_stat, py_decimal, py_int_str, py_is_space, py_trim, py_trim_end, py_trim_start,
-    rename_file, to_long_path,
+    normcase, path_exists, path_stat, py_decimal, py_int_str, py_is_space, py_trim, py_trim_end,
+    py_trim_start, rename_file, to_long_path,
 };
 
 const _MIN_VALID_YEAR: i32 = 2000; // 早于此的日期视为占位/无效
 /// 1973-03-03，早于此视为无效
 const _MIN_VALID_TIMESTAMP: f64 = 100_000_000.0;
-const _MAX_COLLISION_SUFFIX: usize = 100;
+pub const MAX_COLLISION_SUFFIX: usize = 100;
+const _MAX_COLLISION_SUFFIX: usize = MAX_COLLISION_SUFFIX;
 const _MAX_STEM_PART_CHARS: usize = 50;
 
 /// 伴随文件后缀（Python `_COMPANION_SUFFIXES`）
@@ -335,11 +336,11 @@ fn rename_companion_files(old_video: &Path, new_video: &Path) {
 
     for suffix in COMPANION_SUFFIXES {
         let old_file = parent.join(format!("{old_stem}{suffix}"));
-        if !old_file.is_file() {
+        if !path_exists(&old_file) {
             continue;
         }
         let new_file = parent.join(format!("{new_stem}{suffix}"));
-        if new_file.exists() {
+        if path_exists(&new_file) {
             debug!("[伴随] 目标已存在，跳过: {}", py_name(&new_file));
             continue;
         }

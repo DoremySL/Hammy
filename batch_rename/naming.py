@@ -1,17 +1,14 @@
 """文件名处理：清洗、日期提取、重命名、stem 构建。"""
 import datetime
 import os
-import platform
 import re
+import sys
 import threading
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple, TYPE_CHECKING
+from typing import Any, Dict, List, Optional, Tuple
 
 from .env import logger
 from .utils import to_long_path, path_exists, path_stat, rename_file
-
-if TYPE_CHECKING:
-    from .config import Config
 
 
 _WIN_ILLEGAL = re.compile(r'[<>:"/\\|?*\x00-\x1f\x7f]')
@@ -84,7 +81,7 @@ def sanitize_filename(text: str, max_chars: Optional[int] = _MAX_STEM_PART_CHARS
     if max_chars and len(text) > max_chars:
         text = text[:max_chars]
     text = text.rstrip('. _-')
-    if platform.system() == "Windows":
+    if sys.platform == "win32":
         if text.upper() in _WIN_RESERVED_NAMES:
             text = text + "_"
     return text or "untitled"
@@ -106,7 +103,7 @@ def resolve_collision(dest_dir: Path, stem: str, suffix: str, src_long: str,
     return None, "error"
 
 
-def rename_video(video_path: str, new_stem: str, config: "Config",
+def rename_video(video_path: str, new_stem: str,
                  err_out: Optional[List[str]] = None) -> Tuple[str, str]:
     """加锁重命名：目标已存在则加 _1/_2 后缀避让，同名跳过。"""
     p = Path(video_path)
@@ -155,11 +152,11 @@ def _rename_companion_files(old_video: Path, new_video: Path,
 
     for suffix in suffixes:
         old_file = parent / f"{old_stem}{suffix}"
-        if not old_file.is_file():
+        if not path_exists(old_file):
             continue
         new_file = parent / f"{new_stem}{suffix}"
         try:
-            if new_file.exists():
+            if path_exists(new_file):
                 logger.debug(f"[伴随] 目标已存在，跳过: {new_file.name}")
                 continue
             os.replace(to_long_path(str(old_file)), to_long_path(str(new_file)))
@@ -252,7 +249,7 @@ def apply_manual_transform(stem: str, mode: str, text: str, text2: str = "",
         return stem, "重命名结果为空"
     if case_mode:
         new_stem = _case_transform(new_stem, case_mode)
-    if platform.system() == "Windows" and new_stem.upper() in _WIN_RESERVED_NAMES:
+    if sys.platform == "win32" and new_stem.upper() in _WIN_RESERVED_NAMES:
         return stem, "结果与系统保留名冲突"
     return new_stem, ""
 

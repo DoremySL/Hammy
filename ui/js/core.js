@@ -479,16 +479,16 @@ function makeDebouncedSave(ms, saveNow) {
   const runNow = () => {
     clearTimeout(timer);
     timer = null;
-    saveNow();
+    return saveNow();
   };
   return {
     runNow,
     schedule(immediate) {
-      if (immediate) { runNow(); return; }
+      if (immediate) return runNow();
       clearTimeout(timer);
       timer = setTimeout(runNow, ms);
     },
-    flush() { if (timer) runNow(); },
+    flush() { if (timer) return runNow(); },
   };
 }
 
@@ -524,13 +524,25 @@ function pickSelection(sel, anchor, id, e, rangeIds) {
 /* ════════════════════════════════════════════════════════════
    后端 → 前端 推送回调
    ════════════════════════════════════════════════════════════ */
-function _appendLogLine(log, emptySel, line, level) {
+const _logBuffers = new WeakMap();
+const _logRAF = new WeakMap();
+function _flushLog(log, emptySel) {
+  _logRAF.delete(log);
+  const buf = _logBuffers.get(log);
+  if (!buf || !buf.length) return;
+  _logBuffers.set(log, []);
   const le = $(emptySel); if (le) le.remove();
-  const atBottom = log.scrollHeight - log.scrollTop - log.clientHeight < 40;
-  const d = document.createElement('div');
-  d.className = 'ln' + (level ? ' ' + level.toLowerCase() : '');
-  d.textContent = line;
-  log.appendChild(d);
+  const visible = log.offsetParent !== null;
+  const atBottom = visible && (log.scrollHeight - log.scrollTop - log.clientHeight < 40);
+  const frag = document.createDocumentFragment();
+  for (let i = 0; i < buf.length; i++) {
+    const { line, level } = buf[i];
+    const d = document.createElement('div');
+    d.className = 'ln' + (level ? ' ' + level.toLowerCase() : '');
+    d.textContent = line;
+    frag.appendChild(d);
+  }
+  log.appendChild(frag);
   const excess = log.childElementCount - 1000;
   if (excess > 0) {
     const range = document.createRange();
@@ -539,6 +551,31 @@ function _appendLogLine(log, emptySel, line, level) {
     range.deleteContents();
   }
   if (atBottom) log.scrollTop = log.scrollHeight;
+}
+function _appendLogLine(log, emptySel, line, level) {
+  let buf = _logBuffers.get(log);
+  if (!buf) { buf = []; _logBuffers.set(log, buf); }
+  buf.push({ line, level });
+  if (buf.length > 1000) buf.splice(0, buf.length - 1000);
+  if (_logRAF.has(log)) return;
+  _logRAF.set(log, requestAnimationFrame(() => _flushLog(log, emptySel)));
+}
+
+let _fileDoneRAF = null;
+let _fileDoneNeedRefresh = false;
+let _fileDoneRemovedIds = [];
+function _flushFileDone() {
+  _fileDoneRAF = null;
+  const needRefresh = _fileDoneNeedRefresh;
+  const removed = _fileDoneRemovedIds;
+  _fileDoneNeedRefresh = false;
+  _fileDoneRemovedIds = [];
+  updateStats();
+  if (needRefresh) refreshGridData();
+  else if (removed.length) {
+    for (let i = 0; i < removed.length; i++) removeFromGrid(removed[i]);
+  }
+  updateSelectedInfo();
 }
 
 window.__ui = {
@@ -556,7 +593,7 @@ window.__ui = {
     apiCall('get_llama_status').then(st => {
       if (!st) return;
       syncLlamaState(st);
-      if (st.starting && state.llamaIntegration) startLlamaPillPolling();
+      if (st.starting && state.llamaIntegration) startLlamaPillPolling(true);
     }).catch(() => {});
   },
   setProgress(cur, tot) {
@@ -605,12 +642,14 @@ window.__ui = {
     };
     if (e.status === 'processed') state.processed.unshift(e);
     else state.failed.unshift(e);
-    updateStats();
-    if (state.view === 'pending') removeFromGrid(entry.id);
-    else if (state.view === e.status) refreshGridData();
-    updateSelectedInfo();
+    if (state.view === 'pending') _fileDoneRemovedIds.push(entry.id);
+    else if (state.view === e.status) _fileDoneNeedRefresh = true;
+    if (!_fileDoneRAF) _fileDoneRAF = requestAnimationFrame(_flushFileDone);
   },
   onProcessDone(summary, scanResult) {
+    if (_fileDoneRAF) { cancelAnimationFrame(_fileDoneRAF); _fileDoneRAF = null; }
+    _fileDoneNeedRefresh = false;
+    _fileDoneRemovedIds = [];
     state.processing = false;
     state.gpuBusy = false;
     state.stopRequested = false;
@@ -678,15 +717,19 @@ function showConnChecking() {
 
 let _llamaPollTimer = null;
 let _llamaPollToken = 0;
-function startLlamaPillPolling() {
+let _llamaPollActive = false;
+function startLlamaPillPolling(skipImmediate) {
   if (_llamaPollTimer) { clearTimeout(_llamaPollTimer); _llamaPollTimer = null; }
+  _llamaPollActive = true;
   const token = ++_llamaPollToken;
   const tick = async () => {
+    if (token !== _llamaPollToken) return;
+    if (document.hidden) { _llamaPollTimer = null; return; }
     try {
       const st = await apiCall('get_llama_status');
       if (token !== _llamaPollToken) return;
       if (st) syncLlamaState(st);
-      if (!state.llamaIntegration || (!st.starting && !state.llamaPendingLaunch)) {
+      if (!state.llamaIntegration || !st || (!st.starting && !state.llamaPendingLaunch)) {
         stopLlamaPillPolling();
         return;
       }
@@ -696,12 +739,17 @@ function startLlamaPillPolling() {
       _llamaPollTimer = setTimeout(tick, 5000);
     }
   };
-  tick();
+  if (skipImmediate) _llamaPollTimer = setTimeout(tick, 2000);
+  else tick();
 }
 function stopLlamaPillPolling() {
+  _llamaPollActive = false;
   _llamaPollToken++;
   if (_llamaPollTimer) { clearTimeout(_llamaPollTimer); _llamaPollTimer = null; }
 }
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden && _llamaPollActive && !_llamaPollTimer) startLlamaPillPolling();
+});
 
 function updateConnectionUI(r) {
   const dot = $('#conn-dot');

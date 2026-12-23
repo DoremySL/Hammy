@@ -138,24 +138,18 @@ def _call_ai(prompt: str, api_key: str, base_url: str, model: str,
 
 def _describe_error(e: Exception) -> tuple:
     """将调用异常转为 (人类可读描述, fatal)。"""
-    try:
-        from batch_rename.dependencies import bindings, DependencyError
-    except Exception:
-        return str(e) or type(e).__name__, False
+    from batch_rename.dependencies import bindings, DependencyError
 
-    if bindings.APIStatusError is None:
-        try:
-            bindings.load()
-        except DependencyError as de:
-            return f"openai 依赖未加载: {de}", True
-    try:
+    if isinstance(e, DependencyError):
+        return f"openai 依赖未加载: {e}", True
+    if bindings.APIStatusError is not None:
         # APITimeoutError 是 APIConnectionError 的子类，先判超时
         if isinstance(e, bindings.APITimeoutError):
             return f"请求超时（{_REQUEST_TIMEOUT}s）", False
         if isinstance(e, bindings.APIConnectionError):
             return "无法连接 AI 服务，请检查 base_url 与网络", False
         if isinstance(e, bindings.APIStatusError):
-            sc = getattr(e, "status_code", None)
+            sc = e.status_code
             if sc in (401, 403):
                 return f"认证失败 ({sc})，请检查 api_key", True
             if sc == 404:
@@ -165,10 +159,6 @@ def _describe_error(e: Exception) -> tuple:
             if isinstance(sc, int) and 500 <= sc < 600:
                 return f"服务器错误 ({sc})", False
             return f"API 错误 ({sc})", True
-        if isinstance(e, DependencyError):
-            return f"openai 依赖未加载: {e}", True
-    except Exception:
-        pass
     return str(e) or type(e).__name__, False
 
 

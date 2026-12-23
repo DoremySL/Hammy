@@ -112,7 +112,7 @@ class TestGetActiveThumbTime(unittest.TestCase):
     def test_appends_field_only(self):
         r = self._get(True)
         self.assertIn('"thumb_time":', r["prompt"])
-        self.assertIn("仅从上方截图前标注的 HH:MM:SS 时间戳中", r["prompt"])
+        self.assertIn("从上方截图标注的时间戳中选1个最具海报感与氛围感的帧", r["prompt"])
         self.assertNotIn("thumb_time", r["system_prompt"])
 
     def test_default_untouched(self):

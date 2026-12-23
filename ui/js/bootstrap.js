@@ -28,38 +28,37 @@ renderGrid();
 updateStats();
 
 pywebviewReady(30000).then(async () => {
-  setLoadHint('正在加载配置…');
-  try {
-    const cfg = await apiCall('get_config');
+  setLoadHint('正在加载配置与扫描源…');
+  initConnection().catch(() => {});
+
+  const cfgP = apiCall('get_config').then(cfg => {
     if (cfg && cfg.theme) applyTheme(cfg.theme);
     if (cfg) applyDisableAnimation(cfg.animation_enabled === false);
     state.thumbOptimize = Number(((cfg || {}).video || {}).frame_time_tags) === 2;
-    const [pStatus, wStatus] = await Promise.all([
-      apiCall('get_tagger_status').catch(() => null),
-      apiCall('get_transcribe_status').catch(() => null),
-    ]);
+  }).catch(e => { console.warn('[启动] 配置加载失败，使用默认主题', e); });
+
+  const taggerP = apiCall('get_tagger_status').then(pStatus => {
     state.taggerEnabled = !!(pStatus && pStatus.enabled);
+  }).catch(() => {});
+
+  const transcribeP = apiCall('get_transcribe_status').then(async wStatus => {
     state.transcribeModel = (wStatus && wStatus.current_model) || 'whisper-turbo';
     if (wStatus && wStatus.enabled) {
       state.transcribeEnabled = true;
       const ids = await apiCall('get_transcribe_transcribed_ids').catch(() => null);
       if (ids) state.transcribeTranscribedIds = new Set(ids);
     }
-  } catch (e) { console.warn('[启动] 配置加载失败，使用默认主题', e); }
+  }).catch(() => {});
 
-  setLoadHint('正在检测服务…');
-  initConnection().catch(() => {});
+  const scanP = apiCall('scan').catch(e => ({ _err: e }));
 
-  setLoadHint('正在扫描源…');
-  try {
-    const r = await apiCall('scan');
-    if (r && r.error) {
-      toast('扫描出错: ' + r.error, 'err');
-    } else if (r) {
-      loadFromResult(r, true);
-    }
-  } catch (e) {
-    toast('扫描失败: ' + ((e && e.message) || e), 'err');
+  const [, , , r] = await Promise.all([cfgP, taggerP, transcribeP, scanP]);
+  if (r && r._err) {
+    toast('扫描失败: ' + ((r._err && r._err.message) || r._err), 'err');
+  } else if (r && r.error) {
+    toast('扫描出错: ' + r.error, 'err');
+  } else if (r) {
+    loadFromResult(r, true);
   }
   hideAppLoading();
 }).catch(e => {

@@ -45,9 +45,15 @@ fn move_with_companion_inner(
     }
     let src_nfo = p.with_extension("nfo");
     if path_exists(&src_nfo) {
-        // Python 侧失败仅内部日志（外层 except 为死代码），此处同样静默
         let dst_nfo = dest.with_extension("nfo");
-        let _ = rename_file(&src_nfo, &dst_nfo);
+        let (nfo_ok, nfo_err) = rename_file(&src_nfo, &dst_nfo);
+        if !nfo_ok {
+            let name = src_nfo
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default();
+            warn!("移动伴随 NFO 失败: {name}: {nfo_err}");
+        }
     }
     Ok((true, Some(dest), String::new()))
 }

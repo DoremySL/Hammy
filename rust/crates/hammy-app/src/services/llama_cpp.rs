@@ -917,8 +917,8 @@ pub fn ensure_model_configs(models: &[hammy_infra::gguf::ModelEntry]) -> Value {
         .cloned()
         .collect();
     if !missing.is_empty() {
-        let llama = config_store::load_llama_config();
-        let default_ctx = py_int(defaults().get("ctx"), 0);
+        let def = defaults();
+        let default_ctx = py_int(def.get("ctx"), 0);
         let ctx_by_path: HashMap<&str, i64> = models
             .iter()
             .filter(|m| !m.path.is_empty())
@@ -927,14 +927,7 @@ pub fn ensure_model_configs(models: &[hammy_infra::gguf::ModelEntry]) -> Value {
         let missing = missing.clone();
         let _ = config_store::update_llama_model_configs(|inner| {
             for p in &missing {
-                let mut entry = Map::new();
-                if let Some(obj) = llama.as_object() {
-                    for (k, v) in obj {
-                        if !is_global_key(k) {
-                            entry.insert(k.clone(), v.clone());
-                        }
-                    }
-                }
+                let mut entry = def.as_object().cloned().unwrap_or_default();
                 let mctx = ctx_by_path.get(p.as_str()).copied().unwrap_or(0);
                 let ctx = if mctx > 0 {
                     default_ctx.min(mctx)
@@ -942,7 +935,6 @@ pub fn ensure_model_configs(models: &[hammy_infra::gguf::ModelEntry]) -> Value {
                     default_ctx
                 };
                 entry.insert("ctx".to_string(), json!(ctx));
-                // Python: entry.pop("n_cpu_moe", None); entry.pop("moe_cache_mib", None)
                 entry.remove("n_cpu_moe");
                 entry.remove("moe_cache_mib");
                 if let Some(obj) = inner.as_object_mut() {
@@ -1415,23 +1407,14 @@ pub fn install(
                     return json!({"ok": false, "error": format!("获取 release 失败: {e}")});
                 }
             };
-        if release.get("ok").and_then(Value::as_bool) != Some(true) {
-            return json!({
-                "ok": false,
-                "error": release.get("error").cloned().unwrap_or(json!("获取 release 失败"))
-            });
-        }
-        let found = release
+        match release
             .get("channels")
             .and_then(Value::as_array)
-            .and_then(|cs| {
-                cs.iter()
-                    .find(|c| c.get("id").and_then(Value::as_str) == Some(channel))
-            })
-            .cloned();
-        match found {
+            .and_then(|cs| cs.first())
+            .cloned()
+        {
             Some(v) => v,
-            None => return json!({"ok": false, "error": format!("未找到版本渠道: {channel}")}),
+            None => return json!({"ok": false, "error": "获取 release 失败"}),
         }
     };
     let ch_tag = ch
@@ -2062,33 +2045,15 @@ pub fn build_args(model_path: &Path, p: &Value, layers: i64, nextn: i64) -> Vec<
             }
         }
     }
-    // extra_args：前端传 argv 列表（可嵌套）；兜底非列表按空格拆分
-    match p.get("extra_args") {
-        Some(Value::Array(list)) => {
-            for e in list {
-                match e {
-                    Value::Array(inner) => {
-                        for x in inner {
-                            // Python: str(x).strip()
-                            let s = value_to_string(x).trim().to_string();
-                            if !s.is_empty() {
-                                args.push(s);
-                            }
-                        }
-                    }
-                    other => {
-                        let s = value_to_string(other).trim().to_string();
-                        if !s.is_empty() {
-                            args.push(s);
-                        }
+    if let Some(Value::Array(list)) = p.get("extra_args") {
+        for e in list {
+            if let Value::Array(inner) = e {
+                for x in inner {
+                    let s = value_to_string(x).trim().to_string();
+                    if !s.is_empty() {
+                        args.push(s);
                     }
                 }
-            }
-        }
-        other => {
-            let s = other.map(value_to_string).unwrap_or_default();
-            for part in s.split_whitespace() {
-                args.push(part.to_string());
             }
         }
     }
@@ -2941,22 +2906,15 @@ pub fn llama_launch_plan() -> Option<Value> {
         py_int(defaults().get("parallel"), 4),
     )
     .max(1);
-    let host = local_host(
-        params
-            .get("host")
-            .and_then(Value::as_str)
-            .unwrap_or("127.0.0.1"),
-    );
+    let host = params
+        .get("host")
+        .and_then(Value::as_str)
+        .unwrap_or("127.0.0.1");
     Some(json!({
         "target": target,
         "params": params,
         "already_running": already_running,
-        "override": {
-            "model": crate::services::llama_integration::DEFAULT_MODEL,
-            "api_key": crate::services::llama_integration::DEFAULT_API_KEY,
-            "base_url": format!("http://{host}:{port}/v1"),
-            "ai_workers": parallel,
-        }
+        "override": crate::services::llama_integration::build_override(host, port, parallel),
     }))
 }
 
@@ -3041,11 +2999,9 @@ pub fn open_llama_webui() -> Value {
             .and_then(Value::as_str)
             .unwrap_or("127.0.0.1"),
     );
-    let port = st
-        .get("port")
-        .and_then(Value::as_i64)
-        .or_else(|| llama_cfg.get("port").and_then(Value::as_i64))
-        .unwrap_or(8080);
+    let Some(port) = st.get("port").and_then(Value::as_i64) else {
+        return json!({"ok": false, "error": "无法获取服务端口"});
+    };
     let url = format!("http://{host}:{port}/");
     use windows_sys::Win32::UI::Shell::ShellExecuteW;
     use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
@@ -3092,7 +3048,7 @@ pub fn set_llama_config(cfg: &Value) -> Value {
 
     let mut old_dir = String::new();
     let mut new_dir = String::new();
-    let _ = config_store::update_llama_config(|c| {
+    if let Err(e) = config_store::update_llama_config(|c| {
         old_dir = c
             .get("models_dir")
             .and_then(Value::as_str)
@@ -3103,22 +3059,19 @@ pub fn set_llama_config(cfg: &Value) -> Value {
                 dst.insert(k.clone(), v.clone());
             }
         }
+        if let Some(ref v) = integrate {
+            if let Some(obj) = c.as_object_mut() {
+                obj.insert("integrate".to_string(), json!(py_truthy(v)));
+            }
+        }
         new_dir = c
             .get("models_dir")
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string();
         crate::services::workspace_store::Mutate::Modified
-    });
-    if let Some(v) = integrate {
-        // Python：update_llama_config(lambda c: c.update(integrate=bool(integrate)))
-        let b = py_truthy(&v);
-        let _ = config_store::update_llama_config(|c| {
-            if let Some(obj) = c.as_object_mut() {
-                obj.insert("integrate".to_string(), json!(b));
-            }
-            crate::services::workspace_store::Mutate::Modified
-        });
+    }) {
+        return json!({"ok": false, "error": format!("保存配置失败: {e}")});
     }
     // 模型目录变更：清理旧目录的 per-model 配置与 last_model
     if old_dir != new_dir {

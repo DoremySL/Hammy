@@ -6,9 +6,11 @@ import json
 import os
 import queue
 import subprocess
+import sys
 import tempfile
 import threading
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
@@ -22,6 +24,7 @@ from .installer import (
     pick_nvidia_mirror as _pick_nvidia_mirror,
     run_subprocess_streaming as _run_subprocess_streaming,
     _terminate_proc,
+    _unlink_quiet,
     venv_python_path,
     InstallSteps,
 )
@@ -57,7 +60,7 @@ def _norm_device(value: Any) -> str:
 
 def _repo_dir() -> Path:
     """模型目录（作者/仓库 布局）。"""
-    return MODEL_DIR / "DoremySL" / EMBED_REPO.split("/", 1)[1]
+    return MODEL_DIR.joinpath(*EMBED_REPO.split("/", 1))
 
 
 def _variant_files(device: str) -> List[str]:
@@ -102,11 +105,9 @@ def get_status() -> Dict[str, Any]:
         "model_exists": variant is not None,
         "ready": venv_ok and variant is not None,
         "dir_path": str(ORT_DIR),
-        "model_dir_path": str(MODEL_DIR),
         "worker_running": _is_worker_alive(),
         "variant": variant or "",
         "ort_flavor": flavor,
-        "device_match": bool(variant and flavor) and variant == flavor,
         "model_title": EMBED_TITLE,
         "repo": EMBED_REPO,
     }
@@ -293,31 +294,37 @@ def remove_ort_embedding() -> Dict[str, Any]:
             return c
 
         update_config(_reset)
-    except Exception:
-        pass
+    except Exception as e:
+        _log(f"重置向量检索配置失败: {e}")
     return {"ok": True,
             "message": "已删除 ort-embedding 文件夹" if existed else "目录不存在，无需删除"}
 
 
+@dataclass
+class _WorkerHandle:
+    proc: subprocess.Popen
+    params_path: str
+    ev_q: "queue.Queue[Optional[Dict[str, Any]]]"
+    err_tail: List[str]
+
+
 _proc_lock = threading.RLock()         # 可重入锁
-_proc: Optional[subprocess.Popen] = None
+_worker: Optional[_WorkerHandle] = None
 _proc_key: Optional[tuple] = None
 
 def _is_worker_alive() -> bool:
-    return _proc is not None and _proc.poll() is None
+    return _worker is not None and _worker.proc.poll() is None
 
 def stop_worker() -> None:
     """停止 worker 子进程。"""
-    global _proc, _proc_key
+    global _worker, _proc_key
     with _proc_lock:
-        proc = _proc
-        _proc, _proc_key = None, None
-        if proc is not None:
-            params_path = getattr(proc, "_ort_params_path", None)
-            if params_path:
-                _unlink_quiet(params_path)
-            if proc.poll() is None:
-                _terminate_proc(proc, wait_sec=2.0)
+        handle = _worker
+        _worker, _proc_key = None, None
+        if handle is not None:
+            _unlink_quiet(handle.params_path)
+            if handle.proc.poll() is None:
+                _terminate_proc(handle.proc, wait_sec=2.0)
 
 def _items_hash(items: List[Dict[str, str]]) -> str:
     """条目指纹：JSON 的 md5。"""
@@ -333,12 +340,11 @@ def _embed_text(it: Dict[str, str]) -> str:
 class OrtEmbedBackend:
     """TermRecall.dense 协议实现：build_index(items) + search(parts, top_k)。"""
 
-    def __init__(self, device: str = "",
+    def __init__(self, device: str,
                  log_fn: Optional[Callable[[str], None]] = None):
-        if str(device or "").strip():
-            self.device = _norm_device(device)
-        else:
-            self.device = installed_variant() or "cpu"
+        if not str(device or "").strip():
+            raise ValueError("未指定嵌入设备（gpu / cpu）")
+        self.device = _norm_device(device)
         self.model_title = f"{EMBED_TITLE}（{_VARIANT_LABEL[self.device]}）"
         self._model_path = _repo_dir()
         self._log_fn = log_fn
@@ -351,11 +357,11 @@ class OrtEmbedBackend:
         if self._log_fn:
             try:
                 self._log_fn(msg)
-            except Exception:
-                pass
+            except Exception as e:
+                sys.stderr.write(f"[ort_embedding] log_fn 异常: {e}\n")
 
     def _spawn(self) -> None:
-        global _proc, _proc_key
+        global _worker, _proc_key
         model_path = self._model_path
         if not ((model_path / _VARIANT_MODEL["gpu"]).is_file()
                 or (model_path / _VARIANT_MODEL["cpu"]).is_file()):
@@ -380,11 +386,10 @@ class OrtEmbedBackend:
             _unlink_quiet(params_path)
             raise RuntimeError(f"worker 启动失败: {e}")
         register_subprocess(proc)
-        _proc, _proc_key = proc, (self.device,)
-        proc._ort_params_path = params_path  # 进程退出后统一清理
 
         ev_q: "queue.Queue[Optional[Dict[str, Any]]]" = queue.Queue()
         err_tail: List[str] = []
+        _worker, _proc_key = _WorkerHandle(proc, params_path, ev_q, err_tail), (self.device,)
 
         def _reader():
             assert proc.stdout is not None
@@ -414,8 +419,6 @@ class OrtEmbedBackend:
 
         threading.Thread(target=_reader, name="ort-embed-reader", daemon=True).start()
         threading.Thread(target=_err_reader, name="ort-embed-err", daemon=True).start()
-        proc._ort_ev_q = ev_q
-        proc._ort_err_tail = err_tail
 
         deadline = time.time() + _WORKER_READY_TIMEOUT_SEC
         while time.time() < deadline:
@@ -439,20 +442,23 @@ class OrtEmbedBackend:
                 raise RuntimeError(str(ev.get("message", "worker 初始化失败")))
         raise RuntimeError("worker 在 300 秒内未就绪")
 
-    def _ensure(self) -> subprocess.Popen:
-        proc = _proc
+    def _ensure(self) -> _WorkerHandle:
+        handle = _worker
         key = (self.device,)
-        if proc is None or proc.poll() is not None or _proc_key != key:
+        if handle is None or handle.proc.poll() is not None or _proc_key != key:
             stop_worker()
             self._spawn()
-            proc = _proc
-        return proc
+            handle = _worker
+        assert handle is not None
+        return handle
 
     def _request(self, req: Dict[str, Any], want_event: str, timeout: float,
                  on_event: Optional[Callable[[Dict[str, Any]], None]] = None) -> Dict[str, Any]:
         with _proc_lock:
-            proc = self._ensure()
+            handle = self._ensure()
+            proc = handle.proc
             try:
+                assert proc.stdin is not None
                 proc.stdin.write(json.dumps(req, ensure_ascii=False) + "\n")
                 proc.stdin.flush()
             except Exception as e:
@@ -462,10 +468,10 @@ class OrtEmbedBackend:
             while time.time() < deadline:
                 if proc.poll() is not None:
                     stop_worker()
-                    tail = "；".join(list(getattr(proc, "_ort_err_tail", []))[-3:])
+                    tail = "；".join(handle.err_tail[-3:])
                     raise RuntimeError(f"worker 已退出: {tail or '无输出'}")
                 try:
-                    ev = proc._ort_ev_q.get(timeout=0.5)
+                    ev = handle.ev_q.get(timeout=0.5)
                 except queue.Empty:
                     continue
                 if ev is None:
@@ -478,8 +484,8 @@ class OrtEmbedBackend:
                 if on_event is not None:
                     try:
                         on_event(ev)
-                    except Exception:
-                        pass
+                    except Exception as e:
+                        sys.stderr.write(f"[ort_embedding] on_event 异常: {e}\n")
             stop_worker()
             raise RuntimeError(f"worker 响应超时（{int(timeout)}s，等待 {want_event}）")
 
@@ -518,9 +524,3 @@ def _tempfile_params(params: Dict[str, Any]) -> str:
         _unlink_quiet(path)
         raise
     return path
-
-def _unlink_quiet(path: str) -> None:
-    try:
-        os.unlink(path)
-    except OSError:
-        pass

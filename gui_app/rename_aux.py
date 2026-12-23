@@ -113,10 +113,12 @@ class TaggerInjectWorker:
         stream = None
         sent: Dict[int, Any] = {}
         lib = tagger_mod.load_term_library_map()
+        start_failed = False
         try:
-            # 引擎提前启动：模型加载与首视频抽帧重叠（已停止时不启动）
+            # 引擎提前启动：模型加载与首视频抽帧重叠
             if not self.stop_event.is_set():
                 stream = self._start_engine(len(pipeline.contexts), tagger_mod)
+                start_failed = stream is None
             while not self.stop_event.is_set():
                 try:
                     ctx = q.get(timeout=0.5)
@@ -130,7 +132,9 @@ class TaggerInjectWorker:
                 if ctx is None:
                     break
                 if stream is None:
-                    stream = self._start_engine(len(pipeline.contexts), tagger_mod)
+                    if not start_failed:
+                        stream = self._start_engine(len(pipeline.contexts), tagger_mod)
+                        start_failed = stream is None
                     if stream is None:
                         self._mark(ctx, results, None, "分析引擎启动失败")
                         continue

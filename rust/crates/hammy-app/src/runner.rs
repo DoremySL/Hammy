@@ -54,7 +54,13 @@ pub fn build_engine_config(
 ) -> Result<Config, String> {
     let mut cfg = Config::default();
 
-    let section = |name: &str| -> Value { cfg_dict.get(name).cloned().unwrap_or(Value::Null) };
+    let section = |name: &str| -> Value {
+        cfg_dict
+            .get(name)
+            .filter(|v| v.is_object())
+            .cloned()
+            .unwrap_or_else(|| json!({}))
+    };
     let ai = section("ai");
     let get_s = |v: &Value, k: &str, d: &str| -> String {
         v.get(k).and_then(Value::as_str).unwrap_or(d).to_string()
@@ -88,11 +94,7 @@ pub fn build_engine_config(
         .unwrap_or(cfg.enforce_json_mode);
     cfg.rag_top_k = safe_int(&ai, "rag_top_k", cfg.rag_top_k);
 
-    let exp = cfg_dict
-        .get("experimental")
-        .filter(|v| v.is_object())
-        .cloned()
-        .unwrap_or_else(|| json!({}));
+    let exp = section("experimental");
     cfg.rag_vec_enabled = exp
         .get("rag_vec_enabled")
         .map(|v| truthy(Some(v)))
@@ -1054,32 +1056,17 @@ static CHECK_CONN_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// AI 连接检测：list models + 轻量推理；返回路径都带 base_url。
 pub fn check_ai_connection() -> Value {
     let _serial = CHECK_CONN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let mut r = check_ai_connection_impl();
-    // Python: r["base_url"] = (ov or ai).get("base_url", "")
-    let base_url_val = match config_store::load_config() {
-        Ok(cfg) => {
-            let ai = cfg.get("ai").cloned().unwrap_or_else(|| json!({}));
-            match llama_integration::ai_override() {
-                Some(ov) => ov.get("base_url").cloned().unwrap_or_else(|| json!("")),
-                None => ai.get("base_url").cloned().unwrap_or_else(|| json!("")),
-            }
-        }
-        Err(_) => json!(""),
-    };
-    if let Some(obj) = r.as_object_mut() {
-        obj.insert("base_url".to_string(), base_url_val);
-    }
-    r
+    check_ai_connection_impl()
 }
 
-/// 检测主体（Python `_check_ai_connection_impl` try 块对位）。
 fn check_ai_connection_impl() -> Value {
     let cfg = match config_store::load_config() {
         Ok(c) => c,
-        Err(e) => return json!({"ok": false, "message": format!("检测异常: {e}"), "kind": "other"}),
+        Err(e) => {
+            return json!({"ok": false, "message": format!("检测异常: {e}"), "kind": "other", "base_url": ""});
+        }
     };
     let mut ai = cfg.get("ai").cloned().unwrap_or_else(|| json!({}));
-    // Python `{**ai, **ov}` 对位（集成开启时指向本地 llama-server）
     if let Some(ov) = llama_integration::ai_override() {
         if let (Some(dst), Some(src)) = (ai.as_object_mut(), ov.as_object()) {
             for (k, v) in src {
@@ -1087,17 +1074,10 @@ fn check_ai_connection_impl() -> Value {
             }
         }
     }
-    // 报错文案用地址（Python `_classify_conn_err(e2, ai.get("base_url", ""))`）
     let base_url = ai
         .get("base_url")
         .and_then(Value::as_str)
         .unwrap_or("")
-        .to_string();
-    // 建客户端用地址（Python `ai.get("base_url", "http://localhost:8080/v1")`）
-    let client_base_url = ai
-        .get("base_url")
-        .and_then(Value::as_str)
-        .unwrap_or("http://localhost:8080/v1")
         .to_string();
     let api_key = ai
         .get("api_key")
@@ -1110,13 +1090,27 @@ fn check_ai_connection_impl() -> Value {
         .unwrap_or("model")
         .to_string();
 
-    let client = match AiClient::new(&client_base_url, &api_key) {
+    let client = match AiClient::new(&base_url, &api_key) {
         Ok(c) => c,
-        Err(e) => return json!({"ok": false, "message": format!("检测异常: {e}"), "kind": "other"}),
+        Err(e) => {
+            return json!({"ok": false, "message": format!("检测异常: {e}"), "kind": "other", "base_url": base_url});
+        }
     };
     match client.list_models(8) {
-        Ok(_) => json!({"ok": true, "message": "AI 服务已连接", "kind": "ok"}),
-        Err(_) => {
+        Ok(_) => {
+            json!({"ok": true, "message": "AI 服务已连接", "kind": "ok", "base_url": base_url})
+        }
+        Err(e) => {
+            let can_fallback = matches!(
+                e,
+                AiError::ApiStatus { status: 404 | 405 | 501, .. }
+                    | AiError::Server { status: 404 | 405 | 501, .. }
+            );
+            if !can_fallback {
+                let mut r = classify_conn_err(&e, &base_url);
+                r["base_url"] = json!(base_url);
+                return r;
+            }
             match client.chat_completions(
                 json!({
                     "model": model,
@@ -1125,10 +1119,17 @@ fn check_ai_connection_impl() -> Value {
                 }),
                 15,
             ) {
-                Ok(_) => {
-                    json!({"ok": true, "message": "AI 服务已连接（轻量推理通过）", "kind": "ok"})
+                Ok(_) => json!({
+                    "ok": true,
+                    "message": "AI 服务已连接（轻量推理通过）",
+                    "kind": "ok",
+                    "base_url": base_url,
+                }),
+                Err(e2) => {
+                    let mut r = classify_conn_err(&e2, &base_url);
+                    r["base_url"] = json!(base_url);
+                    r
                 }
-                Err(e) => classify_conn_err(&e, &base_url),
             }
         }
     }
@@ -1424,7 +1425,12 @@ mod tests {
         std::fs::create_dir_all(ws.join("llama")).unwrap();
         std::fs::write(
             ws.join("llama").join("config.json"),
-            json!({"enabled": true, "integrate": true, "port": 8080, "parallel": 2}).to_string(),
+            json!({"enabled": true, "integrate": true, "last_model": "m1"}).to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("llama").join("model_configs.json"),
+            json!({"m1": {"port": 8080, "parallel": 2}}).to_string(),
         )
         .unwrap();
         let cfg = build_engine_config(

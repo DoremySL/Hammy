@@ -158,16 +158,10 @@ def prune_excluded_dirs(dirs: List[str]) -> None:
 # ── 已处理识别 ──
 
 
-def _is_processed(path: str, history_paths: Set[str]) -> bool:
-    """路径在已处理集合中。"""
-    return norm_path(path) in history_paths
-
-
-def _build_history_path_index() -> Tuple[Set[str], Set[str], Dict[str, Dict[str, Any]]]:
-    """返回 (done_paths, failed_paths, by_path)。"""
+def _build_history_path_index() -> Tuple[Set[str], Dict[str, Dict[str, Any]]]:
+    """返回 (done_paths, by_path)。"""
     h = load_history()
     done = set()
-    failed = set()
     by_path: Dict[str, Dict[str, Any]] = {}
     for e in h.get("entries", []):
         status = e.get("status")
@@ -182,11 +176,7 @@ def _build_history_path_index() -> Tuple[Set[str], Set[str], Dict[str, Dict[str,
                 done.add(norm_path(new_p))
             if status == "skipped" and orig_p:
                 done.add(norm_path(orig_p))
-        elif status in ("error", "frame_error"):
-            for p in (new_p, orig_p):
-                if p:
-                    failed.add(norm_path(p))
-    return done, failed, by_path
+    return done, by_path
 
 
 def processed_paths() -> Set[str]:
@@ -530,7 +520,7 @@ def processable_videos() -> List[str]:
 
 def scan_all() -> Dict[str, Any]:
     """全量扫描：合并根 + 零散 + 失败目录；弱索引封装同时进 pending 与 stream 桶。"""
-    done_paths, failed_paths, history_by_path = _build_history_path_index()
+    done_paths, history_by_path = _build_history_path_index()
 
     pending: List[Dict[str, Any]] = []
     stream: List[Dict[str, Any]] = []
@@ -542,7 +532,7 @@ def scan_all() -> Dict[str, Any]:
     for vp, mtime, size, weak in all_videos:
         norm = norm_path(vp)
         fs = (mtime, size)
-        if _is_processed(vp, done_paths):
+        if norm in done_paths:
             # 用 history 中的稳定 id（原路径哈希），保持改名后命中缓存
             hist = history_by_path.get(norm)
             vid = hist.get("id") if hist else stable_id(vp)
@@ -564,10 +554,6 @@ def scan_all() -> Dict[str, Any]:
                 if hinfo.get("size"):
                     entry["size"] = hinfo["size"]
             processed.append(entry)
-        elif norm in failed_paths:
-            entry = make_entry(vp, fs, "failed")
-            failed.append(entry)
-            failed_norm.add(norm)
         elif weak or _is_stream_video(vp):
             # 弱索引封装可直接处理：同时列入待处理与格式修复桶
             stream.append(make_entry(vp, fs, "stream"))

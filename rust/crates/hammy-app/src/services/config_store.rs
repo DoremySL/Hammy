@@ -84,9 +84,27 @@ fn _fill_defaults(cfg: &mut Map<String, Value>) -> bool {
 
 /// 读取 config.json；不存在/损坏时原子写入内置默认配置（损坏先备份 .bak）。
 pub fn load_config() -> io::Result<Value> {
+    let data = read_json_cached(&config_file());
+    if data.as_object().is_some_and(|m| !m.is_empty()) {
+        let mut merged = _default_config();
+        if let (Some(dst), Some(src)) = (merged.as_object_mut(), data.as_object()) {
+            for (sec, fields) in src {
+                if let (Some(dm), Some(sm)) = (
+                    dst.get_mut(sec).and_then(Value::as_object_mut),
+                    fields.as_object(),
+                ) {
+                    for (k, v) in sm {
+                        dm.insert(k.clone(), v.clone());
+                    }
+                } else {
+                    dst.insert(sec.clone(), fields.clone());
+                }
+            }
+        }
+        return Ok(merged);
+    }
     update_json(&config_file(), None, |current| {
         if !current.is_object() {
-            // update_json 已先把非 dict 内容备份 .bak
             *current = _default_config();
             return Mutate::Modified;
         }
@@ -197,10 +215,11 @@ where
             *current = json!({});
         }
         let mut merged = _tagger_defaults();
-        // Python merged.update(current)：键覆盖、defaults 键序保留
         if let (Some(m), Some(c)) = (merged.as_object_mut(), current.as_object()) {
             for (k, v) in c {
-                m.insert(k.clone(), v.clone());
+                if m.contains_key(k) {
+                    m.insert(k.clone(), v.clone());
+                }
             }
         }
         let r = {
@@ -241,7 +260,9 @@ where
         let mut merged = _transcribe_defaults();
         if let (Some(m), Some(c)) = (merged.as_object_mut(), current.as_object()) {
             for (k, v) in c {
-                m.insert(k.clone(), v.clone());
+                if m.contains_key(k) {
+                    m.insert(k.clone(), v.clone());
+                }
             }
         }
         let r = {

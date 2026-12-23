@@ -1,7 +1,6 @@
 """api.py — JS <-> Python 桥接层（pywebview）。"""
 from __future__ import annotations
 
-import re
 from typing import Optional
 
 from . import runner
@@ -31,7 +30,6 @@ class Api(
     def __init__(self):
         self._window = None
         self._runner: Optional[runner.PipelineRunner] = None
-        self._progress_re = re.compile(r"^\s*\[(\d+)/(\d+)\]")
         self._last_dir: str = ""
 
     def set_window(self, window) -> None:

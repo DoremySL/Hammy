@@ -83,7 +83,7 @@ pub fn init_job_object() -> bool {
     true
 }
 
-/// 把已创建的进程加入作业对象。失败时静默返回 false（调用方忽略即可）。
+/// 把已创建的进程加入作业对象。失败时记录 stderr 并返回 false。
 pub fn assign_process(pid: u32) -> bool {
     let handle = {
         let s = job_state().lock().unwrap_or_else(|e| e.into_inner());
@@ -96,10 +96,20 @@ pub fn assign_process(pid: u32) -> bool {
     // SAFETY：pid 来自已 spawn 的子进程；只请求文档要求的访问位，返回句柄赋值后立即 CloseHandle。
     let h = unsafe { OpenProcess(ACCESS, 0, pid) };
     if h.is_null() {
+        eprintln!(
+            "[job_object] 绑定进程失败 (pid={pid}): {}",
+            std::io::Error::last_os_error()
+        );
         return false;
     }
     // SAFETY：hJob 为本模块托管的作业对象，hProcess 为刚打开的有效进程句柄。
     let ok = unsafe { AssignProcessToJobObject(handle, h) };
+    if ok == 0 {
+        eprintln!(
+            "[job_object] 绑定进程失败 (pid={pid}): {}",
+            std::io::Error::last_os_error()
+        );
+    }
     // SAFETY：h 由 OpenProcess 返回，本作用域独占
     unsafe { CloseHandle(h) };
     ok != 0

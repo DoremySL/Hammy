@@ -57,8 +57,34 @@ async function refreshTaggerBadges() {
     if (ids) state.taggerTaggedIds = new Set(ids);
     if (cats) state.taggerCategories = cats;
     if (names) state.taggerTagNames = names;
-    refreshGridData();
+    if (state.sortBy === 'type_real' || state.sortBy === 'type_anime'
+        || (state.search && state.searchMode === 'tagger')) {
+      refreshGridData();
+    } else {
+      _patchVisibleBadges();
+    }
   } catch (e) {}
+}
+
+function _patchVisibleBadges() {
+  for (const [, card] of _cardMap) {
+    const v = card._video;
+    if (!v) continue;
+    const thumb = card.querySelector('.thumb');
+    if (!thumb) continue;
+    const inner = _cardBadgesInner(v);
+    let box = thumb.querySelector('.badges');
+    if (!inner) {
+      if (box) box.remove();
+    } else if (box) {
+      if (box.innerHTML !== inner) box.innerHTML = inner;
+    } else {
+      box = document.createElement('div');
+      box.className = 'badges';
+      box.innerHTML = inner;
+      thumb.appendChild(box);
+    }
+  }
 }
 
 function currentList() {
@@ -431,12 +457,17 @@ $('#gridWrap').addEventListener('scroll', () => {
   });
 }, { passive: true });
 
+let _resizeRAF = null;
 window.addEventListener('resize', () => {
-  if (!_vsList.length) return;
-  _markLayoutDirty();
-  _calcLayout();
-  _vsStartRow = -1; _vsEndRow = -1;
-  _renderVisible();
+  if (!_vsList.length || _resizeRAF) return;
+  _resizeRAF = requestAnimationFrame(() => {
+    _resizeRAF = null;
+    if (!_vsList.length) return;
+    _markLayoutDirty();
+    _calcLayout();
+    _vsStartRow = -1; _vsEndRow = -1;
+    _renderVisible();
+  });
 });
 
 /* ════════════════════════════════════════════════════════════
@@ -447,28 +478,35 @@ class ThumbLoader {
     this._maxInflight = maxInflight;
     this._inflight = 0;
     this._queue = [];
+    this._queued = new Set();
     this._loading = new Set();
     this._cardVideoMap = new Map();
     this._observer = null;
     this._onVisible = onVisible;
+    this._destroyed = false;
   }
 
   observe(card, video) {
     const cached = state.thumbCache.get(video.id);
-    if (cached) this._attachThumb(card, cached, true);
-    else {
+    if (cached) {
+      this._attachThumb(card, cached, true);
+    } else {
       const thumb = card.querySelector('.thumb');
       if (thumb) thumb.classList.add('loading');
     }
+    const needProbe = !!(this._onVisible && (!video.duration || !video.resolution || !video.codec));
+    if (cached && !needProbe) return;
     this._cardVideoMap.set(video.id, video);
     this._ensureObserver();
     this._observer.observe(card);
   }
 
   destroy() {
+    this._destroyed = true;
     if (this._observer) { this._observer.disconnect(); this._observer = null; }
     this._cardVideoMap.clear();
     this._queue.length = 0;
+    this._queued.clear();
     this._inflight = 0;
     this._loading.clear();
   }
@@ -476,16 +514,22 @@ class ThumbLoader {
   _ensureObserver() {
     if (this._observer) return;
     this._observer = new IntersectionObserver((entries, obs) => {
+      if (this._destroyed) return;
       for (const en of entries) {
         const card = en.target;
         const v = this._cardVideoMap.get(card.dataset.id);
         if (!v) continue;
         if (en.isIntersecting) {
-          this._queue.push(v);
+          if (!state.thumbCache.has(v.id) && !this._loading.has(v.id) && !this._queued.has(v.id)) {
+            this._queued.add(v.id);
+            this._queue.push(v);
+          }
           if (this._onVisible) this._onVisible(v, card);
         } else {
-          const i = this._queue.indexOf(v);
-          if (i >= 0) this._queue.splice(i, 1);
+          if (this._queued.delete(v.id)) {
+            const i = this._queue.indexOf(v);
+            if (i >= 0) this._queue.splice(i, 1);
+          }
           if (!card.isConnected) obs.unobserve(card);
         }
       }
@@ -494,35 +538,42 @@ class ThumbLoader {
   }
 
   _pump() {
-    while (this._inflight < this._maxInflight && this._queue.length) {
+    while (!this._destroyed && this._inflight < this._maxInflight && this._queue.length) {
       const v = this._queue.shift();
+      this._queued.delete(v.id);
       this._inflight++;
-      this._loadThumb(v).finally(() => { this._inflight--; this._pump(); });
+      this._loadThumb(v).finally(() => {
+        if (this._destroyed) return;
+        this._inflight--;
+        this._pump();
+      });
     }
   }
 
   async _loadThumb(v) {
-    if (this._loading.has(v.id)) return;
+    if (this._destroyed || this._loading.has(v.id)) return;
     const cached = state.thumbCache.get(v.id);
     if (cached) {
-      const card = $('#grid').querySelector(`.card[data-id="${v.id}"]`);
+      const card = _cardMap.get(v.id);
       if (card) this._attachThumb(card, cached, true);
       return;
     }
     this._loading.add(v.id);
     try {
       const url = await apiCall('get_thumb', v.path, v.id);
+      if (this._destroyed) return;
       if (!url) {
-        const card = $('#grid').querySelector(`.card[data-id="${v.id}"]`);
+        const card = _cardMap.get(v.id);
         if (card) { const t = card.querySelector('.thumb'); if (t) t.classList.remove('loading'); }
         return;
       }
       state.thumbCache.set(v.id, url);
-      const card = $('#grid').querySelector(`.card[data-id="${v.id}"]`);
+      const card = _cardMap.get(v.id);
       if (!card) return;
       this._attachThumb(card, url);
     } catch (e) {
-      const card = $('#grid').querySelector(`.card[data-id="${v.id}"]`);
+      if (this._destroyed) return;
+      const card = _cardMap.get(v.id);
       if (card) { const t = card.querySelector('.thumb'); if (t) t.classList.remove('loading'); }
     } finally { this._loading.delete(v.id); }
   }
@@ -532,6 +583,7 @@ class ThumbLoader {
     if (!thumb || thumb.querySelector('img')) return;
     const img = document.createElement('img');
     img.alt = '';
+    img.decoding = 'async';
     const onReady = () => applyPortraitThumb(thumb, img, url);
     if (instant) {
       img.classList.add('loaded');
@@ -563,6 +615,7 @@ function applyPortraitThumb(thumb, img, url) {
   const bg = document.createElement('img');
   bg.className = 'thumb-bg';
   bg.alt = '';
+  bg.decoding = 'async';
   bg.src = url;
   thumb.insertBefore(bg, img);
 }
@@ -570,6 +623,23 @@ function applyPortraitThumb(thumb, img, url) {
 /* ════════════════════════════════════════════════════════════
    卡片创建
    ════════════════════════════════════════════════════════════ */
+function _cardBadgesInner(v) {
+  const cat = _taggerCat(v);
+  const tagged = state.taggerTaggedIds.has(v.id);
+  let taggerBadge = '';
+  if (cat === '2d') taggerBadge += '<span class="tag-badge anime" data-tip="分类为 2D 动漫画面">2D</span>';
+  else if (cat === '3d') taggerBadge += '<span class="tag-badge d3" data-tip="分类为 3D 动漫画面">3D</span>';
+  else if (cat === 'real') taggerBadge += '<span class="tag-badge real" data-tip="分类为真实拍摄画面">REAL</span>';
+  else if (cat === 'cos') taggerBadge += '<span class="tag-badge cos" data-tip="真实画面且识别到角色/IP（REAL+IP）">COS</span>';
+  else if (cat === 'acg') taggerBadge += '<span class="tag-badge anime" data-tip="画面类型无法判定且识别到角色/IP">ACG</span>';
+  else if (cat === 'unk') taggerBadge += '<span class="tag-badge unc" data-tip="画面类型无法判定">UNK</span>';
+  if (tagged) taggerBadge += '<span class="tag-badge tagger" data-tip="已获取角色/IP标签">IP</span>';
+  const ccBadge = state.transcribeTranscribedIds.has(v.id) ? '<span class="tag-badge cc" data-tip="已获取语音转写">CC</span>' : '';
+  const stBadge = v.status === 'failed' ? '<span class="tag-badge failed" data-tip="自动重命名失败，位于 _failed 目录">FAIL</span>'
+    : v.status === 'duplicate' ? '<span class="tag-badge dup" data-tip="去重移除，位于 _duplicates 目录">DUP</span>' : '';
+  return taggerBadge + ccBadge + stBadge;
+}
+
 function makeCard(v) {
   const card = document.createElement('div');
   card.className = 'card' + (state.selected.has(v.id) ? ' selected' : '')
@@ -586,20 +656,8 @@ function makeCard(v) {
   v._ext = ext;
   const meta = _cardMeta(v);
   const durBadge = v.duration ? `<span class="dur-badge">${fmtDur(v.duration)}</span>` : '';
-  const cat = _taggerCat(v);
-  const tagged = state.taggerTaggedIds.has(v.id);
-  let taggerBadge = '';
-  if (cat === '2d') taggerBadge += '<span class="tag-badge anime" data-tip="分类为 2D 动漫画面">2D</span>';
-  else if (cat === '3d') taggerBadge += '<span class="tag-badge d3" data-tip="分类为 3D 动漫画面">3D</span>';
-  else if (cat === 'real') taggerBadge += '<span class="tag-badge real" data-tip="分类为真实拍摄画面">REAL</span>';
-  else if (cat === 'cos') taggerBadge += '<span class="tag-badge cos" data-tip="真实画面且识别到角色/IP（REAL+IP）">COS</span>';
-  else if (cat === 'acg') taggerBadge += '<span class="tag-badge anime" data-tip="画面类型无法判定且识别到角色/IP">ACG</span>';
-  else if (cat === 'unk') taggerBadge += '<span class="tag-badge unc" data-tip="画面类型无法判定">UNK</span>';
-  if (tagged) taggerBadge += '<span class="tag-badge tagger" data-tip="已获取角色/IP标签">IP</span>';
-  const ccBadge = state.transcribeTranscribedIds.has(v.id) ? '<span class="tag-badge cc" data-tip="已获取语音转写">CC</span>' : '';
-  const stBadge = v.status === 'failed' ? '<span class="tag-badge failed" data-tip="自动重命名失败，位于 _failed 目录">FAIL</span>'
-    : v.status === 'duplicate' ? '<span class="tag-badge dup" data-tip="去重移除，位于 _duplicates 目录">DUP</span>' : '';
-  const badges = (taggerBadge || ccBadge || stBadge) ? `<div class="badges">${taggerBadge}${ccBadge}${stBadge}</div>` : '';
+  const badgesInner = _cardBadgesInner(v);
+  const badges = badgesInner ? `<div class="badges">${badgesInner}</div>` : '';
   card.innerHTML = `
     <div class="thumb"><div class="ph">${icon('clapper','26px')}</div>${badges}</div>
     <div class="meta">
@@ -630,7 +688,7 @@ function loadProbe(v, wanted) {
       v.codec = info.codec || '';
       v.audio_codec = info.audio_codec || '';
       v.has_audio = !!info.has_audio;
-      const card = $('#grid').querySelector(`.card[data-id="${v.id}"]`);
+      const card = _cardMap.get(v.id);
       if (card) {
         const stem = card.querySelector('.stem');
         if (stem) stem.textContent = _cardMeta(v) || '—';
@@ -924,7 +982,7 @@ const _EMPTY_TIPS = [
 let _emptyTipIdx = 0;
 setInterval(() => {
   const el = document.getElementById('emptyTip');
-  if (!el) return;
+  if (!el || $('#emptyState').hidden) return;
   el.classList.add('blend');
   setTimeout(() => {
     _emptyTipIdx = (_emptyTipIdx + 1) % _EMPTY_TIPS.length;

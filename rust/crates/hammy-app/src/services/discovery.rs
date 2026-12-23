@@ -309,25 +309,15 @@ pub fn prune_excluded_dirs(dirs: &[String]) {
 
 // ═══ 已处理识别 ════════════════════════════════════════════════
 
-/// Python 对位 `_is_processed`：history 中有记录（且 status 为 ok/skipped）。
-fn _is_processed(path: &str, history_paths: &HashSet<String>) -> bool {
-    history_paths.contains(&_norm(path))
-}
-
-/// Python 对位 `_build_history_path_index`：返回 (done_paths, failed_paths,
-/// by_path)；by_path 新名/原名双映射后写覆盖，done 按 ok/skipped 记路径。
-fn _build_history_path_index() -> (HashSet<String>, HashSet<String>, HashMap<String, Value>) {
+/// 返回 (done_paths, by_path)。
+fn _build_history_path_index() -> (HashSet<String>, HashMap<String, Value>) {
     let h = load_history();
     let mut done = HashSet::new();
-    let mut failed = HashSet::new();
     let mut by_path: HashMap<String, Value> = HashMap::new();
-    // 借用迭代（免 entries 全量深拷贝；仅 by_path 落表时克隆命中条目）
     let empty = Vec::new();
     let entries = h.get("entries").and_then(Value::as_array).unwrap_or(&empty);
     for e in entries {
         let status = e.get("status").and_then(Value::as_str).unwrap_or("");
-        // Python `if p:`：缺失/null/空串均跳过（非字符串条目 Python 会 TypeError，
-        // 此处 as_str 降级跳过——实际数据恒为字符串）
         let new_p = e
             .get("new_path")
             .and_then(Value::as_str)
@@ -348,13 +338,9 @@ fn _build_history_path_index() -> (HashSet<String>, HashSet<String>, HashMap<Str
                     done.insert(_norm(p));
                 }
             }
-        } else if status == "error" || status == "frame_error" {
-            for p in [new_p, orig_p].into_iter().flatten() {
-                failed.insert(_norm(p));
-            }
         }
     }
-    (done, failed, by_path)
+    (done, by_path)
 }
 
 /// Python 对位 `processed_paths`：已处理视频路径集合（normcase）。
@@ -1068,7 +1054,7 @@ pub fn processable_videos() -> Vec<String> {
 /// `{pending, processed, failed, roots, adhoc_files, adhoc_count}`；
 /// 弱索引封装单列 stream 桶。
 pub fn scan_all() -> Value {
-    let (done_paths, failed_paths, history_by_path) = _build_history_path_index();
+    let (done_paths, history_by_path) = _build_history_path_index();
 
     let mut pending: Vec<Value> = Vec::new();
     let mut stream: Vec<Value> = Vec::new();
@@ -1081,7 +1067,7 @@ pub fn scan_all() -> Value {
         let vp = &item.path;
         let norm = _norm(vp);
         let meta = (item.mtime, item.size);
-        if _is_processed(vp, &done_paths) {
+        if done_paths.contains(&norm) {
             // 用 history 中的稳定 id（原路径哈希），保持改名后命中缓存
             let hist = history_by_path.get(&norm);
             let vid_val = match hist {
@@ -1131,9 +1117,6 @@ pub fn scan_all() -> Value {
                 }
             }
             processed.push(entry);
-        } else if failed_paths.contains(&norm) {
-            failed.push(make_entry(vp, meta, "failed", None));
-            failed_norm.insert(norm);
         } else if item.weak.unwrap_or(false) || _is_stream_video(vp) {
             // 弱索引封装可直接处理：同时列入待处理与格式修复桶
             stream.push(make_entry(vp, meta, "stream", None));
@@ -1476,21 +1459,13 @@ mod tests {
         ]}))
         .unwrap();
 
-        let (done, failed, by_path) = retry_stable(|| {
+        let (done, by_path) = retry_stable(|| {
             pin_root(&_e);
             _build_history_path_index()
         });
         assert_eq!(
             done,
             HashSet::from([_norm("C:/V/b.mp4"), _norm("C:\\V\\c.mp4")])
-        );
-        assert_eq!(
-            failed,
-            HashSet::from([
-                _norm("C:\\V\\d.mp4"),
-                _norm("C:\\V\\d2.mp4"),
-                _norm("C:\\V\\e.mp4"),
-            ])
         );
         // by_path：任意 status 凡带路径均入（a/b/c/d/d2/e/x 共 7 键）；后写覆盖先写
         assert_eq!(by_path.len(), 7);
@@ -1500,11 +1475,10 @@ mod tests {
         assert_eq!(e1["id"], json!("v1"));
         let e5 = &by_path[&_norm("C:\\V\\x.mp4")];
         assert_eq!(e5["id"], json!("v5"));
-        // processed_paths == done；done 大小写不敏感命中
         pin_root(&_e);
         assert_eq!(processed_paths(), done);
-        assert!(_is_processed("c:/v/B.mp4", &done));
-        assert!(!_is_processed("C:\\V\\d.mp4", &done));
+        assert!(done.contains(&_norm("c:/v/B.mp4")));
+        assert!(!done.contains(&_norm("C:\\V\\d.mp4")));
     }
 
     // ═══ make_entry ═══
@@ -2247,13 +2221,16 @@ mod tests {
         assert_eq!(pe["size"], json!(999)); // hist info 覆盖（stat 兜底为 1 字节）
         assert_eq!(pe["codec"], json!("h265"));
 
-        // pending：树内非失败文件 + 真零散（顺序 = 根扫描排序 + adhoc 追加）
+        // pending：树内非失败文件 + adhoc（顺序 = 根扫描排序 + adhoc 追加）
         let pend_list = result["pending"].as_array().unwrap();
         let pend_names: Vec<&str> = pend_list
             .iter()
             .map(|x| x["name"].as_str().unwrap())
             .collect();
-        assert_eq!(pend_names, vec!["v_loose.mp4", "v_pend.mp4", "loose.mp4"]);
+        assert_eq!(
+            pend_names,
+            vec!["v_loose.mp4", "v_pend.mp4", "v_fail.mp4", "loose.mp4"]
+        );
         for p in pend_list {
             assert_eq!(p["status"], json!("pending"));
             assert_eq!(
@@ -2275,7 +2252,8 @@ mod tests {
         }
         assert_eq!(pend_list[0]["path"], json!(loose_in_tree));
         assert_eq!(pend_list[1]["path"], json!(pend_p));
-        assert_eq!(pend_list[2]["path"], json!(loose_p));
+        assert_eq!(pend_list[2]["path"], json!(fail_p));
+        assert_eq!(pend_list[3]["path"], json!(loose_p));
 
         // failed：主循环失败（adhoc 命中 error 历史）在前 + 排除目录追加在后；
         // _failed 内的 v_fail 只出现一次（failed_norm 去重）

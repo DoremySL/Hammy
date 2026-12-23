@@ -985,8 +985,6 @@ fn build_transcribe_params(
             m.insert("inject_win_sec".to_string(), json!(w));
         }
     }
-    // Python 两模式 dict 恒含 "language"（脚本恒为空串）
-    m.insert("language".to_string(), json!(""));
     // Python: "workers": _config_workers()——并发路数 1-4
     m.insert("workers".to_string(), json!(config_workers()));
     m.insert("ffmpeg".to_string(), json!(ffmpeg));
@@ -1178,7 +1176,7 @@ def _srt_ts(ms):
 def _to_srt(segments, offset_ms=0, idx=1, max_ms=0):
     lines = []
     for seg in segments:
-        t = (getattr(seg, 'text', '') or '').strip()
+        t = seg.text.strip()
         if not t:
             continue
         t0 = seg.t0_ms + offset_ms
@@ -1238,7 +1236,7 @@ def transcribe_one(sess, vad, i, vp):
             elif not has_ts:
                 # 无逐句时间戳：分窗转写文本合成单条字幕
                 body = _windowed_text(sess, audio, sr, regions,
-                                      float(params.get('inject_win_sec') or 30.0))
+                                      float(params['inject_win_sec']))
                 srt = (f'1\n{_srt_ts(0)} --> {_srt_ts(int(dur * 1000))}\n{body}\n'
                        if body else '')
                 entry = {'ok': True, 'srt': srt, 'language': '', 'text': '',
@@ -1272,8 +1270,8 @@ def transcribe_one(sess, vad, i, vp):
 
 
 def main():
-    global params, video_paths, model_path, family, has_ts, language
-    global ffmpeg, site_packages, max_chars, vad_model_path, mode
+    global params, family, has_ts
+    global ffmpeg, max_chars, vad_model_path, mode
     global run_kw, tc, sf
 
     params_file = sys.argv[1]
@@ -1665,7 +1663,7 @@ pub fn transcribe_videos(items: &[(String, String)]) -> Value {
     }
 
     // Python 对位 for idx, vid in enumerate(vid_list)：vid = item[0]（回归锁见 assemble_transcribe_results）
-    let results = assemble_transcribe_results(&items, &per_video, &model);
+    let mut results = assemble_transcribe_results(&items, &per_video, &model);
 
     if batch_ok {
         push_log(
@@ -1675,7 +1673,7 @@ pub fn transcribe_videos(items: &[(String, String)]) -> Value {
     }
 
     // 保存 SRT 文件 + 索引
-    if let Err(e) = save_transcribe_srt(&results) {
+    if let Err(e) = save_transcribe_srt(&mut results) {
         push_log(&format!("  转写结果落盘失败: {e}"), "err");
     }
     // Python 对位 `not r.get("error")`：error 为 null/缺失/空串/False 均算成功
@@ -1746,11 +1744,11 @@ fn assemble_transcribe_results(
 }
 
 /// 保存 SRT 文件 + 转录索引（transcribe.db）。
-fn save_transcribe_srt(results: &Map<String, Value>) -> std::io::Result<()> {
+fn save_transcribe_srt(results: &mut Map<String, Value>) -> std::io::Result<()> {
     let srt_dir = crate::services::workspace_paths::transcribe_srt_dir();
     std::fs::create_dir_all(&srt_dir)?;
     let mut records: Vec<(String, String, String)> = Vec::new();
-    for (vid, data) in results {
+    for (vid, data) in results.iter_mut() {
         let has_err = match data.get("error") {
             None | Some(Value::Null) => false,
             Some(Value::String(s)) => !s.is_empty(),
@@ -1765,7 +1763,11 @@ fn save_transcribe_srt(results: &Map<String, Value>) -> std::io::Result<()> {
             continue;
         }
         let srt = srt.replace('\n', "\r\n");
-        if std::fs::write(srt_dir.join(format!("{vid}.srt")), srt).is_err() {
+        if let Err(e) = std::fs::write(srt_dir.join(format!("{vid}.srt")), srt) {
+            if let Some(m) = data.as_object_mut() {
+                m.insert("error".to_string(), json!(format!("SRT 写入失败: {e}")));
+            }
+            push_log(&format!("SRT 写入失败 ({vid}): {e}"), "err");
             continue;
         }
         let lang = data
@@ -1870,8 +1872,9 @@ pub fn get_transcribe_transcript(video_id: &str) -> Value {
     let srt_file =
         crate::services::workspace_paths::transcribe_srt_dir().join(format!("{video_id}.srt"));
     if srt_file.exists() {
-        let Ok(srt_text) = std::fs::read_to_string(&srt_file) else {
-            return json!({"ok": false, "text": ""});
+        let srt_text = match std::fs::read_to_string(&srt_file) {
+            Ok(s) => s,
+            Err(e) => return json!({"ok": false, "text": "", "error": e.to_string()}),
         };
         let srt_text = srt_text.replace("\r\n", "\n").replace('\r', "\n");
         let db = transcribe_db_file();
@@ -1962,11 +1965,11 @@ fn stale_srt_keys(items: &[(String, String)]) -> std::collections::HashSet<Strin
         .collect()
 }
 
-/// 重新转写 SenseVoice 生成的旧转录（需持有 _gpu_task_lock）；Python `_retranscribe_stale` 对位。
+/// 重新转写无时间戳模型生成的旧转录（需持有 _gpu_task_lock）。
 fn retranscribe_stale(stale: &[(String, String)]) {
     push_log(
         &format!(
-            "检测到 {} 个视频的原转写由 SenseVoice 生成（无时间戳），自动重新转写…",
+            "检测到 {} 个视频的原转写模型无时间戳，自动重新转写…",
             stale.len()
         ),
         "info",
@@ -1975,12 +1978,10 @@ fn retranscribe_stale(stale: &[(String, String)]) {
 }
 
 pub fn export_srt(items: &[(String, String)]) -> Value {
-    // 当前模型无逐句时间戳：导出拦截（need_model_change 供前端置灰引导）
     if let Some(block) = srt_export_block_reason() {
         return json!({"ok": false, "exported": 0, "errors": [block], "need_model_change": true});
     }
 
-    // SenseVoice 生成的旧转录先自动重转录
     let mut stale_keys = stale_srt_keys(items);
     if !stale_keys.is_empty() {
         let Some(_gpu_lock) = crate::services::gates::try_gpu_task_lock() else {
@@ -1996,6 +1997,10 @@ pub fn export_srt(items: &[(String, String)]) -> Value {
         retranscribe_stale(&stale);
         drop(_gpu_lock);
         stale_keys = stale_srt_keys(items);
+    }
+
+    if crate::services::gates::gpu_stop().is_cancelled() {
+        return json!({"ok": false, "exported": 0, "errors": ["已停止"], "cancelled": true});
     }
 
     let mut exported = 0usize;
@@ -2128,12 +2133,11 @@ pub fn export_srt_translated(items: &[(String, String)]) -> Value {
 
         let mut exported = 0usize;
         let mut cancelled = false;
-        for task in &tasks {
+        for (task_pos, task) in tasks.iter().enumerate() {
             let idx = task.idx;
             if crate::services::gates::gpu_stop().is_cancelled() {
                 push_log(
-                    // Python 对位：剩余按原始序号计（len(tasks) - idx）
-                    &format!("  翻译已停止，剩余 {} 个文件未处理", tasks.len() - idx),
+                    &format!("  翻译已停止，剩余 {} 个文件未处理", tasks.len() - task_pos),
                     "warn",
                 );
                 cancelled = true;
@@ -2561,7 +2565,7 @@ mod tests {
         assert_eq!(
             params.to_string(),
             concat!(
-                r#"{"video_paths":["a.mp4","b.mp4"],"model_path":"C:\\m","family":"whisper","timestamps":true,"inject_win_sec":60.0,"language":"","workers":2,"ffmpeg":"C:\\ff\\ffmpeg.exe","#,
+                r#"{"video_paths":["a.mp4","b.mp4"],"model_path":"C:\\m","family":"whisper","timestamps":true,"inject_win_sec":60.0,"workers":2,"ffmpeg":"C:\\ff\\ffmpeg.exe","#,
                 r#""venv_site_packages":"C:\\v\\Lib\\site-packages","vad_model":"","mode":"srt"}"#
             )
         );
@@ -2585,7 +2589,6 @@ mod tests {
                 "video_paths",
                 "model_path",
                 "family",
-                "language",
                 "workers",
                 "ffmpeg",
                 "venv_site_packages",
@@ -2599,8 +2602,8 @@ mod tests {
         assert_eq!(p2["inject_win_sec"], 30.0);
         assert_eq!(p2["vad_model"], "vad.gguf");
         assert_eq!(p2["mode"], "text");
-        // text 模式恒含 language（空串）；workers 取模块配置（缺省 2）；恒无 timestamps
-        assert_eq!(p2["language"], "");
+        // workers 取模块配置（缺省 2）；恒无 timestamps
+        assert!(p2.get("language").is_none());
         assert_eq!(p2["workers"], 2);
         assert!(p2.get("timestamps").is_none());
         // vad_model 空串 = 未下载（脚本内整段推理）

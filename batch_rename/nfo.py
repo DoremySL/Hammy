@@ -28,8 +28,8 @@ def _safe_xml_text(text: str) -> str:
 # ── 流字段映射表：(源字段, XML标签, 格式化函数) ──
 _VIDEO_FIELD_MAP = [
     ("codec", "codec", _safe_xml_text),
-    ("width", "width", lambda v: str(v)),
-    ("height", "height", lambda v: str(v)),
+    ("width", "width", str),
+    ("height", "height", str),
     ("frame_rate", "framerate", lambda v: f"{v:.3f}"),
     ("bit_rate", "bitrate", lambda v: str(v // 1000)),
     ("pix_fmt", "pixfmt", _safe_xml_text),
@@ -40,13 +40,13 @@ _VIDEO_FIELD_MAP = [
     ("color_range", "colorrange", _safe_xml_text),
     ("color_transfer", "colortransfer", _safe_xml_text),
     ("color_primaries", "colorprimaries", _safe_xml_text),
-    ("level", "level", lambda v: str(v)),
+    ("level", "level", str),
 ]
 
 _AUDIO_FIELD_MAP = [
     ("codec", "codec", _safe_xml_text),
-    ("channels", "channels", lambda v: str(v)),
-    ("sample_rate", "samplerate", lambda v: str(v)),
+    ("channels", "channels", str),
+    ("sample_rate", "samplerate", str),
     ("channel_layout", "channellayout", _safe_xml_text),
     ("language", "language", _safe_xml_text),
     ("bit_rate", "bitrate", lambda v: str(v // 1000)),
@@ -103,7 +103,7 @@ def build_nfo_xml(title: str, plot: str, tags: List[str], info: Dict[str, Any],
         ET.SubElement(root, "tag").text = _safe_xml_text(tag)
 
     hammy = ET.SubElement(root, "hammy", {"version": "1"})
-    ET.SubElement(hammy, "status").text = _safe_xml_text(status or "ok")
+    ET.SubElement(hammy, "status").text = _safe_xml_text(status)
     ET.SubElement(hammy, "processed_at").text = f"{time.time():.3f}"
     thumb_time = info.get("thumb_time") or ""
     if thumb_time:

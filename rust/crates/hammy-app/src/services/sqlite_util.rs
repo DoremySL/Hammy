@@ -171,7 +171,15 @@ pub fn connect_db(path: &Path, schema: &str, cache: bool) -> io::Result<Connecti
     match ensure_init(path, schema) {
         Ok(conn) => Ok(conn),
         Err(e) => {
-            if !cache {
+            let is_corrupt = matches!(
+                e,
+                rusqlite::Error::SqliteFailure(err, _)
+                    if matches!(
+                        err.code,
+                        rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase
+                    )
+            );
+            if !cache || !is_corrupt {
                 return Err(io::Error::other(e.to_string()));
             }
             remove_db_files(path);

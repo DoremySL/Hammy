@@ -33,31 +33,26 @@ UV_CACHE_DIR = UV_RUNTIME_DIR / "cache"    # UV 下载缓存
 # ── wheel 下载源 ──
 class _WheelSource(NamedTuple):
     name: str
-    page_base: str     # 索引页根
-    index_url: str     # 供 uv pip 的索引地址
+    url: str
 
 
 _PYPI_SOURCES = [
-    _WheelSource("aliyun", "https://mirrors.aliyun.com/pypi/simple",
-                 "https://mirrors.aliyun.com/pypi/simple"),
-    _WheelSource("nju", "https://mirrors.nju.edu.cn/pypi/web/simple",
-                 "https://mirrors.nju.edu.cn/pypi/web/simple"),
-    _WheelSource("sjtu", "https://mirror.sjtu.edu.cn/pypi/web/simple",
-                 "https://mirror.sjtu.edu.cn/pypi/web/simple"),
-    _WheelSource("tuna", "https://pypi.tuna.tsinghua.edu.cn/simple",
-                 "https://pypi.tuna.tsinghua.edu.cn/simple"),
-    _WheelSource("official", "https://pypi.org/simple", "https://pypi.org/simple"),
+    _WheelSource("aliyun", "https://mirrors.aliyun.com/pypi/simple"),
+    _WheelSource("nju", "https://mirrors.nju.edu.cn/pypi/web/simple"),
+    _WheelSource("sjtu", "https://mirror.sjtu.edu.cn/pypi/web/simple"),
+    _WheelSource("tuna", "https://pypi.tuna.tsinghua.edu.cn/simple"),
+    _WheelSource("official", "https://pypi.org/simple"),
 ]
 
 _NVIDIA_SOURCES = [
-    _WheelSource("nvidia-cn", "https://pypi.nvidia.cn", "https://pypi.nvidia.cn"),
-    _WheelSource("nvidia-com", "https://pypi.nvidia.com", "https://pypi.nvidia.com"),
+    _WheelSource("nvidia-cn", "https://pypi.nvidia.cn"),
+    _WheelSource("nvidia-com", "https://pypi.nvidia.com"),
 ]
 
 # ── GPU 档位表 ──
 _CUDA_TIERS = {
-    "cu132": {"name": "CUDA 13.2", "cuda": "13.2", "desc": "驱动 580 及以上"},
-    "cu126": {"name": "CUDA 12.6", "cuda": "12.6", "desc": "驱动 560 ~ 579"},
+    "cu132": {"cuda": "13.2"},
+    "cu126": {"cuda": "12.6"},
 }
 
 # ── 超时 ──
@@ -122,13 +117,12 @@ def detect_gpu() -> Dict[str, Any]:
         "has_nvidia": False,
         "gpu_name": "",
         "driver_version": "",
-        "cuda_max": "",        # 驱动支持的最高 CUDA 版本
-        "vram_mb": 0,
+        "cuda_max": "",
         "recommended": "cpu",
     }
     try:
         p = subprocess.Popen(
-            ["nvidia-smi", "--query-gpu=name,driver_version,memory.total", "--format=csv,noheader"],
+            ["nvidia-smi", "--query-gpu=name,driver_version", "--format=csv,noheader"],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             text=True, encoding="utf-8", errors="replace",
             **SUBPROCESS_KWARGS,
@@ -141,13 +135,9 @@ def detect_gpu() -> Dict[str, Any]:
                 result["has_nvidia"] = True
                 result["gpu_name"] = parts[0]
                 result["driver_version"] = parts[1]
-                if len(parts) >= 3:
-                    m = re.search(r"(\d+)", parts[2])
-                    if m:
-                        result["vram_mb"] = int(m.group(1))
                 result["cuda_max"] = _query_cuda_version()
                 result["recommended"] = _recommend_cuda(result["cuda_max"])
-    except Exception:
+    except OSError:
         pass
     return result
 
@@ -371,14 +361,14 @@ def venv_python_path(venv_dir: Path) -> Path:
 
 def run_venv_script(
     venv_dir: Path,
-    script,  # str=内联源码（-c 执行）；Path=脚本文件（按路径执行）
+    script: Path,
     params: Dict[str, Any],
     *,
     timeout: float,
     stop_event: Optional[threading.Event] = None,
     on_line: Optional[Callable[[str], None]] = None,
 ) -> Tuple[int, str, str]:
-    """在模块 venv 内执行脚本（内联源码或文件），返回 (returncode, stdout最后一行, stderr尾部)。"""
+    """在模块 venv 内执行脚本文件，返回 (returncode, stdout最后一行, stderr尾部)。"""
     py = venv_python_path(venv_dir)
     if not py.is_file():
         return -1, "", f"模块环境不存在: {py}"
@@ -395,9 +385,8 @@ def run_venv_script(
         return -1, "", f"参数文件写入失败: {e}"
 
     try:
-        script_arg = [str(script)] if isinstance(script, Path) else ["-c", script]
         p = subprocess.Popen(
-            [str(py), *script_arg, params_path],
+            [str(py), str(script), params_path],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             text=True, encoding="utf-8", errors="replace",
             **SUBPROCESS_KWARGS,
@@ -453,8 +442,8 @@ def run_venv_script(
             if on_line is not None:
                 try:
                     on_line(last_line)
-                except Exception:
-                    pass
+                except Exception as e:
+                    log(f"on_line 回调异常: {e}")
         if rc is None:
             try:
                 p.wait(timeout=10)
@@ -477,12 +466,8 @@ def _unlink_quiet(path: str | Path) -> None:
 # ── 安装进度推送 ──
 
 def _push_install_progress(pct: float) -> None:
-    """推送安装进度百分比到前端进度条；无 GUI 时静默。"""
-    try:
-        from .js_push import js_pusher
-        js_pusher.push("installProgress", round(max(0.0, min(100.0, pct)), 1))
-    except Exception:
-        pass
+    """推送安装进度百分比到前端进度条。"""
+    js_pusher.push("installProgress", round(max(0.0, min(100.0, pct)), 1))
 
 
 class InstallSteps:
@@ -586,7 +571,7 @@ def _pick_win_wheel_from_page(html: str, page_url: str) -> Optional[Tuple[str, s
 def _fetch_wheel_url(src: _WheelSource, package: str,
                      closed: threading.Event) -> Optional[Tuple[str, str]]:
     """单源取最新 win_amd64 wheel 直链；源不可用或已被放弃返回 None。"""
-    page = f"{src.page_base}/{package}/"
+    page = f"{src.url}/{package}/"
     try:
         req = urllib.request.Request(page, headers={"User-Agent": _HTTP_UA})
         with urllib.request.urlopen(req, timeout=_INDEX_TIMEOUT_SEC) as resp:
@@ -772,10 +757,10 @@ def _race_wheel(sources: List[_WheelSource], package: str,
         for src, url, sha256 in ranked:
             dbg(f"选用 {src.name}")
             if finish_to is None:
-                return src.index_url
+                return src.url
             err = _download_wheel_to(url, sha256, finish_to, src.name, stop_event, log_fn)
             if err is None:
-                return src.index_url
+                return src.url
             if stop_event is not None and stop_event.is_set():
                 return None
             log(f"下载失败: {err}", log_fn)
@@ -874,6 +859,4 @@ def get_uv_status() -> Dict[str, Any]:
     return {
         "installed": uv is not None,
         "in_runtime": in_runtime,
-        "uv_path": uv or "",
-        "runtime_dir": str(UV_RUNTIME_DIR),
     }

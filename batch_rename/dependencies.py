@@ -83,18 +83,11 @@ def find_tool(name: str) -> str:
     if found:
         return found
     if platform.system() == "Windows":
-        # WinGet Links 目录（旧版 winget）
-        winget_links = Path(os.environ.get("LOCALAPPDATA", "")) / "Microsoft" / "WinGet" / "Links"
-        if winget_links.exists():
-            p = winget_links / (name + ext)
-            if p.exists():
-                return str(p)
         # WinGet portable 包归档布局（Gyan.FFmpeg）
         winget_packages = Path(os.environ.get("LOCALAPPDATA", "")) / "Microsoft" / "WinGet" / "Packages"
         for pkg in winget_packages.glob("Gyan.FFmpeg*"):
             for p in pkg.rglob(name + ext):
                 return str(p)
-        # 常见安装路径
         for base in (
             r"C:\ffmpeg\bin",
             r"C:\Program Files\ffmpeg\bin",
@@ -103,7 +96,6 @@ def find_tool(name: str) -> str:
             p = Path(base) / (name + ext)
             if p.exists():
                 return str(p)
-        # winget 安装后的默认路径（用户级）
         for user_base in os.environ.get("LOCALAPPDATA", ""), os.environ.get("ProgramFiles", ""):
             if not user_base:
                 continue
@@ -111,11 +103,6 @@ def find_tool(name: str) -> str:
                 p = Path(user_base) / sub / "bin" / (name + ext)
                 if p.exists():
                     return str(p)
-    else:
-        for base in ("/usr/bin", "/usr/local/bin", "/opt/homebrew/bin"):
-            p = Path(base) / name
-            if p.exists():
-                return str(p)
     return ""
 
 

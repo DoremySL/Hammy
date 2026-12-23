@@ -19,9 +19,9 @@ use serde_json::Value;
 // ═══ 全局配置（Python 模块级常量逐项对照，数值不得漂移） ═════════════
 
 /// Python 对位 `HF_ENDPOINT`。
-pub const HF_ENDPOINT_DEFAULT: &str = "https://hf-mirror.com";
+pub const HF_ENDPOINT: &str = "https://hf-mirror.com";
 /// Python 对位 `MS_ENDPOINT`。
-pub const MS_ENDPOINT_DEFAULT: &str = "https://modelscope.cn";
+pub const MS_ENDPOINT: &str = "https://modelscope.cn";
 /// Python 对位 `DEFAULT_TIMEOUT`。
 pub const DEFAULT_TIMEOUT: u64 = 30;
 /// Python 对位 `FAIL_FAST_CONNECT_TIMEOUT`。
@@ -55,22 +55,6 @@ pub const MIN_SPEED: f64 = 64.0 * 1024.0;
 pub const SPEED_WINDOW: f64 = 10.0;
 /// Python 对位 `CHUNK_TIMEOUT`。
 pub const CHUNK_TIMEOUT: u64 = 30;
-
-/// Python 对位 `HF_ENDPOINT`（每次调用读取，便于测试）。
-pub fn hf_endpoint() -> String {
-    std::env::var("HF_ENDPOINT")
-        .unwrap_or_else(|_| HF_ENDPOINT_DEFAULT.to_string())
-        .trim_end_matches('/')
-        .to_string()
-}
-
-/// Python 对位 `MS_ENDPOINT`。
-pub fn ms_endpoint() -> String {
-    std::env::var("MODELSCOPE_ENDPOINT")
-        .unwrap_or_else(|_| MS_ENDPOINT_DEFAULT.to_string())
-        .trim_end_matches('/')
-        .to_string()
-}
 
 // ═══ 错误类型 ═══════════════════════════════════════════════════
 
@@ -236,7 +220,7 @@ impl RealHttp {
     pub fn new() -> Self {
         let client = reqwest::blocking::Client::builder()
             .connect_timeout(Duration::from_secs(DEFAULT_TIMEOUT))
-            .user_agent(concat!("Hammy/", env!("CARGO_PKG_VERSION")))
+            .user_agent(USER_AGENT)
             .build()
             .expect("reqwest blocking client 初始化失败（TLS 后端不可用）");
         Self { client }
@@ -1091,14 +1075,14 @@ impl Source {
         match self {
             Source::Hf => format!(
                 "{}/{}/resolve/{}/{}",
-                hf_endpoint(),
+                HF_ENDPOINT,
                 quote_path(repo_id),
                 quote_path(revision),
                 fname
             ),
             Source::Ms => format!(
                 "{}/models/{}/resolve/{}/{}",
-                ms_endpoint(),
+                MS_ENDPOINT,
                 quote_path(repo_id),
                 quote_path(revision),
                 fname
@@ -1109,8 +1093,8 @@ impl Source {
     /// 仓库页面地址。Python 对位 `repo_page_url`。
     pub fn repo_page_url(self, repo_id: &str) -> String {
         match self {
-            Source::Hf => format!("{}/{}", hf_endpoint(), quote_path(repo_id)),
-            Source::Ms => format!("{}/models/{}", ms_endpoint(), quote_path(repo_id)),
+            Source::Hf => format!("{}/{}", HF_ENDPOINT, quote_path(repo_id)),
+            Source::Ms => format!("{}/models/{}", MS_ENDPOINT, quote_path(repo_id)),
         }
     }
 }
@@ -1317,7 +1301,7 @@ impl Downloader {
         }
         let mut headers: Vec<(String, String)> = Vec::new();
         let data = self.get_json(
-            &format!("{}/api/models", hf_endpoint()),
+            &format!("{}/api/models", HF_ENDPOINT),
             Some(&params),
             None,
             Some(&mut headers),
@@ -1356,7 +1340,7 @@ impl Downloader {
     ) -> Result<Vec<TreeFile>, DownloadError> {
         let url = format!(
             "{}/api/models/{}/tree/{}",
-            hf_endpoint(),
+            HF_ENDPOINT,
             quote_path(repo_id),
             quote_path(revision)
         );
@@ -1373,12 +1357,11 @@ impl Downloader {
             if path.is_empty() {
                 continue;
             }
-            let lfs_truthy = f.get("lfs").map(truthy).unwrap_or(false);
-            let size_raw = if lfs_truthy {
-                f.get("lfs").and_then(|l| l.get("size"))
-            } else {
-                f.get("size")
-            };
+            let lfs_size = f
+                .get("lfs")
+                .and_then(|l| l.get("size"))
+                .filter(|s| truthy(s));
+            let size_raw = lfs_size.or_else(|| f.get("size"));
             files.push(TreeFile {
                 path: path.to_string(),
                 size: json_int_or0(size_raw),
@@ -1428,7 +1411,7 @@ impl Downloader {
         };
         // Python 对位：put_json 未传 cancel_event（保持原状）
         let data = self.put_json(
-            &format!("{}/api/v1/dolphin/models", ms_endpoint()),
+            &format!("{}/api/v1/dolphin/models", MS_ENDPOINT),
             &body,
             None,
         )?;
@@ -1500,7 +1483,7 @@ impl Downloader {
     ) -> Result<Vec<TreeFile>, DownloadError> {
         let url = format!(
             "{}/api/v1/models/{}/repo/files",
-            ms_endpoint(),
+            MS_ENDPOINT,
             quote_path(repo_id)
         );
         let params = vec![
@@ -3075,22 +3058,6 @@ pub fn classify_files(files: &[TreeFile]) -> ClassifiedFiles {
 
 // ═══ 便捷门面（纯字符串构造，无需 Downloader 实例） ═════════════
 
-/// 文件下载地址（revision 空串用源默认）。Python 对位 `resolve_download_url`。
-pub fn resolve_download_url(
-    source: &str,
-    repo_id: &str,
-    filename: &str,
-    revision: &str,
-) -> Result<String, DownloadError> {
-    let s = get_source(source)?;
-    let rev = if revision.is_empty() {
-        s.default_revision()
-    } else {
-        revision
-    };
-    Ok(s.file_url(repo_id, filename, rev))
-}
-
 /// 仓库页面地址。Python 对位 `repo_page_url`。
 pub fn repo_page_url(source: &str, repo_id: &str) -> Result<String, DownloadError> {
     Ok(get_source(source)?.repo_page_url(repo_id))
@@ -3442,13 +3409,14 @@ mod tests {
 
     #[test]
     fn test_api_layer_resolve_download_url() {
-        let url =
-            resolve_download_url("hf", "unsloth/Qwen-GGUF", "Qwen-GGUF-Q4_K_M.gguf", "").unwrap();
+        let url = get_source("hf")
+            .unwrap()
+            .file_url("unsloth/Qwen-GGUF", "Qwen-GGUF-Q4_K_M.gguf", "main");
         assert_eq!(
             url,
             format!(
                 "{}/unsloth/Qwen-GGUF/resolve/main/Qwen-GGUF-Q4_K_M.gguf",
-                hf_endpoint()
+                HF_ENDPOINT
             )
         );
     }
@@ -3568,12 +3536,14 @@ mod tests {
     #[test]
     fn test_ms_source_urls_use_master() {
         assert_eq!(
-            resolve_download_url("ms", "org/repo", "f.gguf", "").unwrap(),
-            format!("{}/models/org/repo/resolve/master/f.gguf", ms_endpoint())
+            get_source("ms")
+                .unwrap()
+                .file_url("org/repo", "f.gguf", "master"),
+            format!("{}/models/org/repo/resolve/master/f.gguf", MS_ENDPOINT)
         );
         assert_eq!(
             repo_page_url("ms", "org/repo").unwrap(),
-            format!("{}/models/org/repo", ms_endpoint())
+            format!("{}/models/org/repo", MS_ENDPOINT)
         );
     }
 
@@ -3597,7 +3567,7 @@ mod tests {
         );
         let expect = format!(
             "{}/models/org/repo/resolve/master/model.gguf",
-            ms_endpoint()
+            MS_ENDPOINT
         );
         assert!(
             http.calls

@@ -1,6 +1,6 @@
 """配置数据类。"""
 from dataclasses import dataclass
-from typing import Any, Optional, TYPE_CHECKING
+from typing import Any, TYPE_CHECKING
 
 # openai 延迟导入，运行时回落为 Any
 if TYPE_CHECKING:
@@ -44,7 +44,7 @@ class Config:
         self.ai_workers = max(1, self.ai_workers)
         self.ai_timeout = max(1, self.ai_timeout)
         self.retry_times = max(0, self.retry_times)
-        self.prompt_language = "en" if str(self.prompt_language).lower() == "en" else "zh"
+        self.prompt_language = "en" if self.prompt_language.lower() == "en" else "zh"
         self.rag_top_k = max(1, self.rag_top_k)
         self.llama_slots = max(0, self.llama_slots)
         self.rag_vec_threshold = max(0.0, min(1.0, self.rag_vec_threshold))

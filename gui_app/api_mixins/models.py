@@ -8,7 +8,9 @@ from ..js_push import js_pusher
 
 def _norm_source(source: str) -> str:
     s = (source or "").strip().lower()
-    return s if s in ("hf", "ms") else "hf"
+    if s not in ("hf", "ms"):
+        raise ValueError(f"不支持的模型源: {source}")
+    return s
 
 
 class ModelDownloadMixin:
@@ -20,9 +22,10 @@ class ModelDownloadMixin:
         """搜索模型仓库。cursor: 上一页的 next_cursor，空串为第一页。"""
         from .. import models_downloader
         try:
+            src = _norm_source(source)
             results, next_cursor = models_downloader.api_search_models(
-                _norm_source(source), keyword, sort=sort, limit=limit, cursor=cursor)
-            return {"ok": True, "source": _norm_source(source), "results": results,
+                src, keyword, sort=sort, limit=limit, cursor=cursor)
+            return {"ok": True, "source": src, "results": results,
                     "next_cursor": next_cursor or "",
                     "has_more": bool(next_cursor) and bool(results)}
         except Exception as e:
@@ -32,12 +35,12 @@ class ModelDownloadMixin:
         """用默认浏览器打开仓库页面（查看模型介绍）。"""
         import webbrowser
         from .. import models_downloader
+        if not models_downloader.is_safe_relpath(repo_id):
+            return {"ok": False, "error": "仓库名不合法"}
         try:
             url = models_downloader.repo_page_url(_norm_source(source), repo_id)
         except Exception as e:
             return {"ok": False, "error": str(e)}
-        if not models_downloader._safe_relpath(repo_id):
-            return {"ok": False, "error": "仓库名不合法"}
         try:
             if not webbrowser.open(url):
                 return {"ok": False, "error": "打开浏览器失败"}
@@ -50,9 +53,10 @@ class ModelDownloadMixin:
         from .. import models_downloader
         from ..llama_cpp import get_models_dir
         try:
-            files = models_downloader.api_list_files(_norm_source(source), repo_id)
+            src = _norm_source(source)
+            files = models_downloader.api_list_files(src, repo_id)
             classified = models_downloader.classify_files(files)
-            return {"ok": True, "source": _norm_source(source), "repo_id": repo_id,
+            return {"ok": True, "source": src, "repo_id": repo_id,
                     "gguf": classified["gguf"], "mmproj": classified["mmproj"],
                     "models_dir": str(get_models_dir())}
         except Exception as e:

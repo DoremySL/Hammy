@@ -9,7 +9,7 @@ use log::{error, warn};
 use crate::config::Config;
 use crate::env::{SEP_CHAR, SEP_WIDTH};
 use crate::similarity::CancelFlag;
-use crate::types::{RecordStatus, RenameRecord, SummaryStats};
+use crate::types::SummaryStats;
 
 // ── 熔断器常量 ──
 pub const CIRCUIT_WINDOW_SEC: f64 = 120.0; // 失败时间窗（秒）
@@ -39,7 +39,6 @@ struct StatsInner {
     skipped: usize,
     /// 停止时已入队但未处理的任务数（用于计数核对）
     cancelled: usize,
-    results: Vec<RenameRecord>,
     error_files: Vec<(String, String)>,
     /// 致命错误（首个，Python 对位 `fatal_error`）
     fatal_error: Option<String>,
@@ -90,7 +89,6 @@ impl PipelineStats {
                 error: 0,
                 skipped: 0,
                 cancelled: 0,
-                results: Vec::new(),
                 error_files: Vec::new(),
                 fatal_error: None,
                 done: 0,
@@ -116,31 +114,6 @@ impl PipelineStats {
             StatKey::Error => s.error += 1,
             StatKey::Skipped => s.skipped += 1,
         }
-    }
-
-    pub fn add_result(
-        &self,
-        status: RecordStatus,
-        old_name: impl Into<String>,
-        new_name: impl Into<String>,
-    ) {
-        self.add_result_with_message(status, old_name, new_name, String::new())
-    }
-
-    pub fn add_result_with_message(
-        &self,
-        status: RecordStatus,
-        old_name: impl Into<String>,
-        new_name: impl Into<String>,
-        message: impl Into<String>,
-    ) {
-        let mut s = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        s.results.push(RenameRecord {
-            status,
-            old_name: old_name.into(),
-            new_name: new_name.into(),
-            message: message.into(),
-        });
     }
 
     pub fn add_error_file(&self, vp: impl Into<String>) {
@@ -275,7 +248,6 @@ impl PipelineStats {
     pub fn to_summary(&self, elapsed: f64) -> SummaryStats {
         let s = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         SummaryStats {
-            results: s.results.clone(),
             ok: s.ok,
             skipped: s.skipped,
             error: s.error,

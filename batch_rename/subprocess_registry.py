@@ -18,8 +18,8 @@ def register_subprocess(p: subprocess.Popen) -> None:
     try:
         if init_job_object():
             assign_process(p.pid)
-    except Exception:
-        pass
+    except Exception as e:
+        sys.stderr.write(f"[subprocess_registry] 绑定作业对象失败: {e}\n")
 
 
 def unregister_subprocess(p: subprocess.Popen) -> None:

@@ -30,31 +30,32 @@ def _check_ai_connection_impl() -> Dict[str, Any]:
         except DependencyError:
             return {"ok": False, "message": "openai 库未安装"}
 
-        client = b.OpenAI(
-            api_key=ai.get("api_key", "not-needed"),
-            base_url=ai.get("base_url", "http://localhost:8080/v1"),
-        )
+        base_url = ai["base_url"]
+        client = b.OpenAI(api_key=ai["api_key"], base_url=base_url)
         try:
             client.models.list(timeout=8)
-            return {"ok": True, "message": "AI 服务已连接", "kind": "ok"}
-        except Exception:
-            # 列模型失败，再试轻量推理
+            return {"ok": True, "message": "AI 服务已连接", "kind": "ok", "base_url": base_url}
+        except Exception as e:
+            sc = getattr(e, "status_code", None)
+            if sc not in (404, 405, 501):
+                r = _classify_conn_err(e, base_url)
+                r["base_url"] = base_url
+                return r
             try:
                 client.chat.completions.create(
-                    model=ai.get("model", "model"),
+                    model=ai["model"],
                     messages=[{"role": "user", "content": "1"}],
                     max_tokens=1, timeout=15,
                 )
-                return {"ok": True, "message": "AI 服务已连接（轻量推理通过）", "kind": "ok"}
+                return {"ok": True, "message": "AI 服务已连接（轻量推理通过）", "kind": "ok", "base_url": base_url}
             except Exception as e2:
-                return _classify_conn_err(e2, ai.get("base_url", ""))
+                r = _classify_conn_err(e2, base_url)
+                r["base_url"] = base_url
+                return r
         finally:
-            try:
-                client.close()
-            except Exception:
-                pass
+            client.close()
     except Exception as e:
-        return {"ok": False, "message": f"检测异常: {e}", "kind": "other"}
+        return {"ok": False, "message": f"检测异常: {e}", "kind": "other", "base_url": ""}
 
 
 def _classify_conn_err(e: Exception, base_url: str) -> Dict[str, Any]:
@@ -98,10 +99,6 @@ class ProcessingMixin:
 
             def _on_log(level: str, line: str):
                 js_pusher.push("appendLog", line, level)
-                # 提取 [N/M] 进度（引擎日志格式）
-                m = self._progress_re.match(line)
-                if m:
-                    js_pusher.push("setProgress", int(m.group(1)), int(m.group(2)))
 
             def _on_progress(cur: int, tot: int):
                 js_pusher.push("setProgress", cur, tot)
@@ -142,14 +139,4 @@ class ProcessingMixin:
 
     def check_connection(self) -> Dict[str, Any]:
         with self._check_conn_lock:
-            r = _check_ai_connection_impl()
-        # 附带生效的服务地址供前端显示
-        try:
-            cfg = config_store.load_config()
-            ai = cfg.get("ai", {})
-            from ..llama_integration import ai_override
-            ov = ai_override()
-            r["base_url"] = (ov or ai).get("base_url", "")
-        except Exception:
-            r["base_url"] = ""
-        return r
+            return _check_ai_connection_impl()

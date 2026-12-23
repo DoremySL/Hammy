@@ -58,14 +58,6 @@ class TestExtractModelInfo(unittest.TestCase):
         self.assertEqual(info, {"ctx": 131072, "layers": 80, "experts": 64,
                                 "nextn": 0, "moe": True})
 
-    def test_arch_prefix_fallback_llama(self):
-        # 架构前缀键缺失时回退 llama.*
-        meta = {"general.architecture": "qwen2", "qwen2.context_length": 32768,
-                "llama.context_length": 1024, "llama.block_count": 16}
-        info = llama_cpp._extract_model_info(meta)
-        self.assertEqual(info["ctx"], 32768)   # 架构键优先
-        self.assertEqual(info["layers"], 16)   # 架构键缺失回退 llama
-
     def test_llama_fallback_keys(self):
         meta = {"general.architecture": "llama",
                 "llama.context_length": 8192, "llama.block_count": 32}
@@ -73,20 +65,6 @@ class TestExtractModelInfo(unittest.TestCase):
         self.assertEqual(info["ctx"], 8192)
         self.assertEqual(info["layers"], 32)
         self.assertFalse(info["moe"])
-
-    def test_no_arch_key(self):
-        # 无 general.architecture 的旧文件也按 llama.* 读取
-        meta = {"llama.context_length": 4096}
-        info = llama_cpp._extract_model_info(meta)
-        self.assertEqual(info["ctx"], 4096)
-
-    def test_arch_as_list(self):
-        meta = {"general.architecture": ["deepseek2"],
-                "deepseek2.context_length": 163840, "deepseek2.block_count": 61,
-                "deepseek2.expert_count": 256}
-        info = llama_cpp._extract_model_info(meta)
-        self.assertEqual(info["ctx"], 163840)
-        self.assertTrue(info["moe"])
 
     def test_one_expert_not_moe(self):
         # 专家数 1 不算 MoE（判定标准为专家数 > 1）

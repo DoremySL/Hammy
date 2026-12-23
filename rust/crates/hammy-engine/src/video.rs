@@ -114,12 +114,6 @@ pub struct VideoMeta {
     #[serde(default)]
     pub size: i64,
     #[serde(default)]
-    pub bit_rate: i64,
-    #[serde(default)]
-    pub format_name: String,
-    #[serde(default)]
-    pub encoder: String,
-    #[serde(default)]
     pub container_title: String,
     #[serde(default, serialize_with = "serialize_video")]
     pub video: Option<VideoStream>,
@@ -177,10 +171,6 @@ fn _parse_format(fmt: &Value) -> Result<VideoMeta, String> {
         duration: safe_float(fmt_obj.get("duration").unwrap_or(&Value::Null), 0.0),
         start_time: safe_float(fmt_obj.get("start_time").unwrap_or(&Value::Null), 0.0).max(0.0),
         size: safe_int(fmt_obj.get("size").unwrap_or(&Value::Null), 0),
-        bit_rate: safe_int(fmt_obj.get("bit_rate").unwrap_or(&Value::Null), 0),
-        format_name: get_str(fmt_obj.get("format_name"))?
-            .unwrap_or("")
-            .to_string(),
         ..VideoMeta::default()
     };
 
@@ -194,7 +184,6 @@ fn _parse_format(fmt: &Value) -> Result<VideoMeta, String> {
         Some(ct) if !ct.is_empty() && !ct.starts_with("0000") => ct.to_string(),
         _ => String::new(),
     };
-    meta.encoder = get_str(tags.get("encoder"))?.unwrap_or("").to_string();
     meta.container_title = get_str(tags.get("title"))?.unwrap_or("").to_string();
     Ok(meta)
 }
@@ -521,8 +510,8 @@ fn _probe_csv(
 
 /// ffprobe 元数据 JSON → VideoMeta；失败/取消返回默认值。
 pub fn probe_meta(video_path: &str, stop: &dyn CancelFlag, ctx: &VideoCtx) -> VideoMeta {
-    let entries = "format=duration,start_time,size,bit_rate,format_name:\
-format_tags=creation_time,title,encoder:\
+    let entries = "format=duration,start_time,size:\
+format_tags=creation_time,title:\
 stream=codec_name,codec_type,width,height,r_frame_rate,\
 bit_rate,pix_fmt,profile,field_order,duration,\
 display_aspect_ratio,color_space,color_range,color_transfer,\
@@ -1148,7 +1137,7 @@ fn _key_ts_nokey_decode(
         "-skip_frame".into(),
         "nokey".into(),
         "-i".into(),
-        video_path.to_string(),
+        to_long_path(video_path).to_string_lossy().into_owned(),
         "-vf".into(),
         "showinfo".into(),
         "-f".into(),
@@ -1183,7 +1172,7 @@ fn _key_ts_packet_scan(
         "packet=pts_time,flags".into(),
         "-of".into(),
         "csv=p=0".into(),
-        video_path.to_string(),
+        to_long_path(video_path).to_string_lossy().into_owned(),
     ];
     let (code, stdout, _) = ctx.runner.run(&cmd, _PROBE_KEYFRAMES_TIMEOUT_SEC, stop)?;
     if code != Some(0) {
@@ -1250,7 +1239,7 @@ fn _extract_frames_select(
     }
     cmd.extend([
         "-i".into(),
-        video_path.to_string(),
+        to_long_path(video_path).to_string_lossy().into_owned(),
         "-vf".into(),
         vf,
         "-fps_mode".into(),

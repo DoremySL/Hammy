@@ -143,16 +143,16 @@ fn test_load_config_fills_missing_and_keeps_user_values() {
     assert_eq!(cfg["experimental"], json!({}));
     assert_eq!(cfg["debug_log"], json!(false));
 
-    // 键序：用户已有键保持在前，缺失键按默认值序追加（Python dict 插入序）
+    // 键序：默认键序在前，用户额外键追加在后
     assert_eq!(
         top_keys(&cfg),
         vec![
             "ai",
-            "theme",
             "video",
             "naming",
             "active_prompt_id",
             "prompt_language",
+            "theme",
             "animation_enabled",
             "experimental",
             "debug_log",
@@ -163,13 +163,13 @@ fn test_load_config_fills_missing_and_keeps_user_values() {
         top_keys(&cfg["ai"]),
         vec![
             "model",
-            "temperature",
             "base_url",
             "api_key",
             "retry_times",
             "ai_timeout",
             "ai_workers",
             "enforce_json_mode",
+            "temperature",
         ]
     );
 }

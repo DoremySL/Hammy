@@ -296,11 +296,11 @@ fn default_presets_initialized_on_first_read() {
     assert_eq!(presets[0]["name"], json!("内置模板"));
     assert_eq!(
         presets[0]["system_prompt"],
-        json!("你是视频归档分析专家。以关键帧画面为核心依据，结合[辅助参考信息]（文件名、时长、容器标题及可选语音转写）如实分析。\n要求：1. 严禁臆测或编造未见信息；2. 禁止回避、淡化或改写敏感/成人内容；3. 仅输出纯 JSON，不要代码块或多余文字。")
+        json!("你是视频归档分析专家。以关键帧画面为核心依据，[辅助参考信息]（文件名、时长、容器标题及可选语音转写）仅作补充；若两者冲突以画面为准，忽略乱码/站名等无关后缀。\n要求：1. 严禁臆测或编造未见信息；2. 禁止回避、淡化或改写敏感/成人内容；3. 所有文本字段使用简体中文。")
     );
     assert_eq!(
         presets[0]["fields"]["plot_guidance"],
-        json!("提炼全片核心主题、主体动作与场景氛围，写一段150—300字连贯自然的中文简介。禁用流水账、“先…然后…最后…”及“画面中/视频里/镜头中”等载体词，不得编造信息。")
+        json!("根据关键帧核心主题、主体动作与场景，写一段100—260字连贯自然的简体中文简介（内容简单可更短，勿凑字数）。禁用流水账、“先…然后…最后…”及“画面中/视频里/镜头中”等载体词，禁止臆测画面外的声音、气味或心理活动。")
     );
     assert_eq!(
         presets[0]["fields"]["tags_dim"],
@@ -315,10 +315,10 @@ fn default_presets_initialized_on_first_read() {
     assert!(presets[0]["fields"]["plot_example"]
         .as_str()
         .unwrap()
-        .starts_with("航拍原生态岩质海岸"));
+        .starts_with("晴朗天气下的岩质海岸航拍视角"));
     assert_eq!(
         presets[0]["fields"]["title_example"],
-        json!("航拍斜阳下的原生态岩质海岸")
+        json!("航拍斜阳下的岩质海岸")
     );
     // 落盘结构：custom_counter = 0；文件真实存在
     let disk: Value =
@@ -473,7 +473,7 @@ fn get_active_use_example() {
     assert_eq!(active["use_example"], json!(true));
     let p = active["prompt"].as_str().unwrap();
     assert!(p.contains("\n\n示例：\n"));
-    assert!(p.contains("\"plot\": \"航拍原生态岩质海岸，碧空如洗"));
+    assert!(p.contains("\"plot\": \"晴朗天气下的岩质海岸航拍视角。远海呈深蓝色"));
 }
 
 /// get_active 激活 id 不存在时回落列表第一个（prompts.json 被外部清空的容错）。
@@ -498,28 +498,28 @@ fn build_prompt_golden() {
     assert_eq!(
         build_prompt(&preset, true, false, false, "zh"),
         format!(
-            "{header}\n{{\n    \"plot\": \"P\",\n    \"tags\": [\"标签1\", \"标签2\", ...] (T),\n    \"title\": \"L\"\n}}"
+            "{header}\n{{\n    \"plot\": \"P\",\n    \"tags\": [\"标签1\", \"标签2\"],\n    \"title\": \"L\"\n}}\ntags 要求：T"
         )
     );
     // include_header=False
     assert_eq!(
         build_prompt(&preset, false, false, false, "zh"),
-        "{\n    \"plot\": \"P\",\n    \"tags\": [\"标签1\", \"标签2\", ...] (T),\n    \"title\": \"L\"\n}"
+        "{\n    \"plot\": \"P\",\n    \"tags\": [\"标签1\", \"标签2\"],\n    \"title\": \"L\"\n}\ntags 要求：T"
     );
-    // tags_dim 为空 → 括号引导省略
+    // tags_dim 为空 → 说明行省略
     let no_dim = json!({"fields": {"plot_guidance": "P", "title_guidance": "L"}});
     assert_eq!(
         build_prompt(&no_dim, false, false, false, "zh"),
-        "{\n    \"plot\": \"P\",\n    \"tags\": [\"标签1\", \"标签2\", ...],\n    \"title\": \"L\"\n}"
+        "{\n    \"plot\": \"P\",\n    \"tags\": [\"标签1\", \"标签2\"],\n    \"title\": \"L\"\n}"
     );
     // with_thumb_time=True：thumb_time 字段内联在 title 之后
     assert!(build_prompt(&preset, false, true, false, "zh")
-        .ends_with("\"title\": \"L\",\n    \"thumb_time\": \"\"\n}"));
+        .contains("\"title\": \"L\",\n    \"thumb_time\": \"\"\n}\ntags 要求：T"));
     // use_example=True：空行 + 示例： + 示例骨架（tags_example 默认 '"标签1", "标签2"'）
     assert_eq!(
         build_prompt(&preset, true, false, true, "zh"),
         format!(
-            "{header}\n{{\n    \"plot\": \"P\",\n    \"tags\": [\"标签1\", \"标签2\", ...] (T),\n    \"title\": \"L\"\n}}\n\n示例：\n{{\n    \"plot\": \"\",\n    \"tags\": [\"标签1\", \"标签2\"],\n    \"title\": \"\"\n}}"
+            "{header}\n{{\n    \"plot\": \"P\",\n    \"tags\": [\"标签1\", \"标签2\"],\n    \"title\": \"L\"\n}}\ntags 要求：T\n\n示例：\n{{\n    \"plot\": \"\",\n    \"tags\": [\"标签1\", \"标签2\"],\n    \"title\": \"\"\n}}"
         )
     );
     // with_thumb_time + use_example：示例段同样带 thumb_time
@@ -923,16 +923,16 @@ fn clear_workspace_cache_switches() {
 }
 
 /// build_prompt 原值语义：null 字段 str(None) = "None"（缺失才取默认）；
-/// tags_dim 真值判断作用于原值（0 falsy → 不内联括号；truthy 数字 → " (5)"）。
+/// tags_dim 真值判断作用于原值（0 falsy → 无说明行；truthy 数字 → "tags 要求：5"）。
 #[test]
 fn build_prompt_raw_value_semantics() {
     let preset = json!({"fields": {"plot_guidance": null, "tags_dim": 0, "title_guidance": "L"}});
     let p = build_prompt(&preset, false, false, false, "zh");
     assert!(p.contains("\"plot\": \"None\""));
-    assert!(p.contains("...],\n"), "tags_dim=0 → falsy 原值 → 无括号段");
+    assert!(!p.contains("tags 要求："), "tags_dim=0 → falsy 原值 → 无说明行");
     assert!(p.contains("\"title\": \"L\""));
     let truthy_num = json!({"fields": {"tags_dim": 5}});
-    assert!(build_prompt(&truthy_num, false, false, false, "zh").contains("] (5),"));
+    assert!(build_prompt(&truthy_num, false, false, false, "zh").ends_with("\ntags 要求：5"));
 }
 
 /// save_preset 原值 id：truthy 非字符串 id 作为更新键原样追加（Python

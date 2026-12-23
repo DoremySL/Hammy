@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import List, Tuple, Optional
 
-from .types import RenameRecord, SummaryStats
+from .types import SummaryStats
 from .config import Config
 from .env import SEP_CHAR, SEP_WIDTH, logger
 
@@ -16,9 +16,6 @@ _CIRCUIT_WINDOW_SEC = 120        # 失败时间窗（秒）
 _AI_FAILURE_THRESHOLD = 5        # AI 失败熔断阈值
 _FRAME_FAILURE_THRESHOLD = 10    # 抽帧失败熔断阈值
 _SUCCESS_RESET_STREAK = 3        # 连续成功达到此数则清空对应失败窗口（软复位）
-
-# inc() 允许的统计键
-_VALID_STAT_KEYS = frozenset({"ok", "error", "skipped"})
 
 
 @dataclass
@@ -31,7 +28,6 @@ class PipelineStats:
     error: int = 0
     skipped: int = 0
     cancelled: int = 0  # 停止时已入队未处理的任务数
-    results: List[RenameRecord] = field(default_factory=list)
     error_files: List[Tuple[str, str]] = field(default_factory=list)
     done: int = 0
 
@@ -61,11 +57,7 @@ class PipelineStats:
             elif key == "skipped":
                 self.skipped += 1
             else:
-                logger.warning(f"无效的统计键: {key}（有效值: {', '.join(sorted(_VALID_STAT_KEYS))}）")
-
-    def add_result(self, status: str, old_name: str, new_name: str, message: str = ""):
-        with self._lock:
-            self.results.append(RenameRecord(status, old_name, new_name, message))
+                raise ValueError(f"无效的统计键: {key}")
 
     def add_error_file(self, vp: str):
         with self._lock:
@@ -155,7 +147,6 @@ class PipelineStats:
     def to_summary(self, elapsed: float) -> SummaryStats:
         with self._lock:
             return SummaryStats(
-                results=list(self.results),
                 ok=self.ok, skipped=self.skipped, error=self.error,
                 cancelled=self.cancelled,
                 elapsed=elapsed,

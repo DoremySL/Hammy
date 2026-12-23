@@ -39,8 +39,8 @@ def _load(model_path: Path, device: str):
         with contextlib.redirect_stdout(sys.stderr):
             try:
                 ort.preload_dlls()
-            except Exception:
-                pass
+            except Exception as e:
+                sys.stderr.write(f"[ort_embed_worker] preload_dlls 失败: {e}\n")
     so = ort.SessionOptions()
     so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
     providers = (["CUDAExecutionProvider", "CPUExecutionProvider"]
@@ -208,6 +208,6 @@ if __name__ == "__main__":
     except Exception as e:
         try:
             _emit({"event": "error", "message": f"worker 异常退出: {e}"})
-        except Exception:
+        except OSError:
             pass
         sys.exit(1)

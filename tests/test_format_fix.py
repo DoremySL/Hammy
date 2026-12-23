@@ -1,7 +1,6 @@
 """format_fix：_decodable 命令形态与返回值映射。"""
 import sys
 from pathlib import Path
-from subprocess import CompletedProcess
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -22,7 +21,7 @@ class TestDecodable(unittest.TestCase):
 
     def test_null_muxer_single_frame(self):
         # null muxer 丢弃输出，不出二进制 stdout
-        captured, p = self._patch(CompletedProcess([], 0, "", ""))
+        captured, p = self._patch((0, "", ""))
         with p:
             self.assertTrue(format_fix._decodable("v.mp4"))
         cmd = captured["cmd"]
@@ -32,7 +31,7 @@ class TestDecodable(unittest.TestCase):
         self.assertEqual(captured["timeout"], format_fix._VALIDATE_TIMEOUT_SEC)
 
     def test_nonzero_or_none_is_undecodable(self):
-        for result in (CompletedProcess([], 1, "", ""), None):
+        for result in ((1, "", ""), None):
             _, p = self._patch(result)
             with p:
                 self.assertFalse(format_fix._decodable("v.mp4"))

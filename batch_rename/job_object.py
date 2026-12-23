@@ -110,5 +110,6 @@ def assign_process(pid: int) -> bool:
             return bool(kernel32.AssignProcessToJobObject(_JOB_HANDLE, h))
         finally:
             kernel32.CloseHandle(h)
-    except Exception:
+    except Exception as e:
+        sys.stderr.write(f"[job_object] 绑定进程失败 (pid={pid}): {e}\n")
         return False

@@ -5,7 +5,7 @@ import hashlib
 import os
 from pathlib import Path
 
-APP_ROOT = Path(__file__).resolve().parent.parent
+from .env import APP_ROOT
 WORKSPACE_DIR = APP_ROOT / "_workspace"
 THUMB_DIR = WORKSPACE_DIR / "thumbnails"
 WORKSPACE_DB_FILE = WORKSPACE_DIR / "workspace.db"

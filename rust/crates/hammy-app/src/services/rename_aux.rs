@@ -357,16 +357,16 @@ impl TaggerInjectWorker {
         results: &mut Map<String, Value>,
         lib: &Option<std::collections::HashMap<String, crate::services::tagger::TermLibEntry>>,
     ) {
+        let mut start_failed = stream.is_none();
         loop {
             if self.stop.is_cancelled() {
                 break;
             }
-            // Python: ctx = q.get(timeout=0.5) / Empty → 收尾判定
             match q.recv_timeout(std::time::Duration::from_millis(500)) {
                 Ok(ctx) => {
-                    // Python 对位：stream 为 None 时逐任务重试启动
-                    if stream.is_none() && !self.stop.is_cancelled() {
+                    if stream.is_none() && !start_failed && !self.stop.is_cancelled() {
                         *stream = self._start_engine(pipe.contexts.len());
+                        start_failed = stream.is_none();
                     }
                     let Some(st) = stream.as_mut() else {
                         self.mark(&ctx, results, None, "分析引擎启动失败");

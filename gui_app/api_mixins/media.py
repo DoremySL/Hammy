@@ -4,6 +4,7 @@ from __future__ import annotations
 import os
 import re
 import shutil
+import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -35,8 +36,6 @@ def _recycle_files(paths: List[str]) -> Tuple[List[str], List[str]]:
             errors.append(f"{Path(p).name}: 文件不存在")
     if not targets:
         return [], errors
-    if os.name != "nt":
-        return [], errors + [f"{Path(p).name}: 仅 Windows 支持回收站" for p in targets]
 
     import ctypes
     from ctypes import wintypes
@@ -148,22 +147,14 @@ class MediaMixin:
             except Exception as e:
                 errors.append(f"{Path(fp).name}: {e}")
         discovery.prune_excluded_dirs(old_dirs)
-        try:
-            scan = discovery.scan_all()
-        except Exception as e:
-            scan = {"error": str(e)}
-        return {"ok": True, "moved": moved, "errors": errors, "scan": scan}
+        return {"ok": True, "moved": moved, "errors": errors, "scan": _safe_scan()}
 
     def move_to_recycle(self, paths: List[str]) -> Dict[str, Any]:
         """把排除视频移入系统回收站。"""
         moved, errors = _recycle_files(paths)
         old_dirs = [str(Path(fp).parent) for fp in moved]
         discovery.prune_excluded_dirs(old_dirs)
-        try:
-            scan = discovery.scan_all()
-        except Exception as e:
-            scan = {"error": str(e)}
-        return {"ok": True, "moved": len(moved), "errors": errors, "scan": scan}
+        return {"ok": True, "moved": len(moved), "errors": errors, "scan": _safe_scan()}
 
     # ── 播放 / 导出到文件夹 ──
 
@@ -221,7 +212,6 @@ class MediaMixin:
 
                 if with_nfo:
                     nfo_done = False
-                    # 优先移动视频同目录 NFO
                     sibling = p.with_suffix(".nfo")
                     if sibling.is_file():
                         nfo_target = target.with_suffix(".nfo")
@@ -229,9 +219,8 @@ class MediaMixin:
                             os.replace(to_long_path(str(sibling)),
                                        to_long_path(str(nfo_target)))
                             nfo_done = True
-                        except Exception:
-                            pass
-                    # 其次从数据库导出 NFO
+                        except OSError as e:
+                            errors.append(f"{sibling.name}: {os_error_text(e)}")
                     if not nfo_done and vid:
                         xml = get_history_nfo(vid)
                         if xml:
@@ -239,12 +228,11 @@ class MediaMixin:
                             try:
                                 write_nfo_xml(str(nfo_target), xml)
                                 nfo_done = True
-                            except Exception:
-                                pass
+                            except OSError as e:
+                                errors.append(f"{nfo_target.name}: {os_error_text(e)}")
                     if nfo_done:
                         nfo_count += 1
 
-                # 字幕导出：语音转写开启时，随视频一起移动同目录字幕
                 if with_nfo and transcribe_on:
                     for suf in (".srt", ".zh.srt"):
                         sub = p.with_suffix(suf)
@@ -253,10 +241,9 @@ class MediaMixin:
                                 os.replace(to_long_path(str(sub)),
                                            to_long_path(str(target.with_suffix(suf))))
                                 sub_count += 1
-                            except Exception:
-                                pass
+                            except OSError as e:
+                                errors.append(f"{sub.name}: {os_error_text(e)}")
 
-                # 海报随附件移动
                 if with_nfo:
                     poster = p.with_name(f"{p.stem}-poster.jpg")
                     if poster.is_file():
@@ -264,8 +251,8 @@ class MediaMixin:
                             os.replace(to_long_path(str(poster)),
                                        to_long_path(str(target.with_name(f"{target.stem}-poster.jpg"))))
                             poster_count += 1
-                        except Exception:
-                            pass
+                        except OSError as e:
+                            errors.append(f"{poster.name}: {os_error_text(e)}")
 
             except Exception as e:
                 errors.append(f"{Path(fp).name}: {e}")
@@ -273,17 +260,12 @@ class MediaMixin:
         for fp in exported_paths:
             try:
                 remove_adhoc(fp)
-            except Exception:
-                pass
-
-        try:
-            scan = discovery.scan_all()
-        except Exception as e:
-            scan = {"error": str(e)}
+            except Exception as e:
+                sys.stderr.write(f"[media] remove_adhoc 失败 ({fp}): {e}\n")
 
         return {"ok": True, "moved": moved, "nfo_count": nfo_count,
                 "sub_count": sub_count, "poster_count": poster_count,
-                "errors": errors, "scan": scan}
+                "errors": errors, "scan": _safe_scan()}
 
     # ── 手动重命名 ──
 
@@ -376,11 +358,11 @@ class MediaMixin:
                                      "new_name": p.name, "changed": False,
                                      "note": "仅大小写变化无法重命名"})
                     continue
-                # 批次内撞名：继续递增 _N 后缀，直到与磁盘和本批次都不冲突
                 reserved = planned.setdefault(os.path.normcase(str(p.parent)), set())
                 if target.name.lower() in reserved:
+                    from batch_rename.naming import _MAX_COLLISION_SUFFIX
                     bumped = None
-                    for bump_i in range(1, 101):
+                    for bump_i in range(1, _MAX_COLLISION_SUFFIX + 1):
                         cand = p.parent / f"{new_stem}_{bump_i}{p.suffix}"
                         if cand.name.lower() not in reserved and not path_exists(cand):
                             bumped = cand
@@ -410,7 +392,7 @@ class MediaMixin:
                                      "note": note, "kind": "sub"})
                 continue
             errs: List[str] = []
-            new_path, rstatus = rename_video(str(p), new_stem, None, errs)
+            new_path, rstatus = rename_video(str(p), new_stem, errs)
             if rstatus == "skipped":
                 skipped += 1
                 continue
@@ -440,14 +422,17 @@ class MediaMixin:
         if dry_run:
             return {"ok": True, "items": previews, "errors": errors,
                     "sub_total": sum(len(sl) for sl in sub_map.values())}
-        try:
-            scan = discovery.scan_all()
-        except Exception as e:
-            scan = {"error": str(e)}
         return {"ok": renamed > 0, "renamed": renamed, "skipped": skipped,
                 "sub_renamed": sub_renamed,
                 "sub_total": sum(len(sl) for sl in sub_map.values()),
-                "errors": errors, "scan": scan}
+                "errors": errors, "scan": _safe_scan()}
+
+
+def _safe_scan() -> Dict[str, Any]:
+    try:
+        return discovery.scan_all()
+    except Exception as e:
+        return {"error": str(e)}
 
 
 def _sync_after_manual_rename(vid: str, old_path: str, new_path: str) -> None:
@@ -466,14 +451,14 @@ def _sync_after_manual_rename(vid: str, old_path: str, new_path: str) -> None:
     if tp.exists():
         try:
             os.replace(tp, THUMB_DIR / f"{new_vid}.jpg")
-        except OSError:
-            pass
+        except OSError as e:
+            sys.stderr.write(f"[media] 迁移缩略图失败 ({old_vid}): {e}\n")
     srt = TRANSCRIBE_SRT_DIR / f"{old_vid}.srt"
     if srt.exists():
         try:
             os.replace(srt, TRANSCRIBE_SRT_DIR / f"{new_vid}.srt")
-        except OSError:
-            pass
+        except OSError as e:
+            sys.stderr.write(f"[media] 迁移 SRT 失败 ({old_vid}): {e}\n")
     from ..tagger import rename_tagger_vid
     from ..transcribe_cpp import rename_transcript_vid
     rename_transcript_vid(old_vid, new_vid)

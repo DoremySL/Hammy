@@ -98,7 +98,7 @@ def _srt_ts(ms):
 def _to_srt(segments, offset_ms=0, idx=1, max_ms=0):
     lines = []
     for seg in segments:
-        t = (getattr(seg, 'text', '') or '').strip()
+        t = seg.text.strip()
         if not t:
             continue
         t0 = seg.t0_ms + offset_ms
@@ -158,7 +158,7 @@ def transcribe_one(sess, vad, i, vp):
             elif not has_ts:
                 # 无逐句时间戳：分窗转写文本合成单条字幕
                 body = _windowed_text(sess, audio, sr, regions,
-                                      float(params.get('inject_win_sec') or 30.0))
+                                      float(params['inject_win_sec']))
                 srt = (f'1\n{_srt_ts(0)} --> {_srt_ts(int(dur * 1000))}\n{body}\n'
                        if body else '')
                 entry = {'ok': True, 'srt': srt, 'language': '', 'text': '',
@@ -192,8 +192,8 @@ def transcribe_one(sess, vad, i, vp):
 
 
 def main():
-    global params, video_paths, model_path, family, has_ts, language
-    global ffmpeg, site_packages, max_chars, vad_model_path, mode
+    global params, family, has_ts
+    global ffmpeg, max_chars, vad_model_path, mode
     global run_kw, tc, sf
 
     params_file = sys.argv[1]

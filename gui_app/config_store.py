@@ -70,7 +70,17 @@ def _fill_defaults(cfg: Dict[str, Any]) -> bool:
 
 
 def load_config() -> Dict[str, Any]:
-    """读取 config.json；不存在/损坏时原子写入内置默认配置（损坏先备份 .bak）。"""
+    """读取 config.json；不存在或损坏时写入默认配置。"""
+    data = read_json_cached(CONFIG_FILE)
+    if data:
+        merged = _default_config()
+        for sec, fields in data.items():
+            if isinstance(fields, dict) and isinstance(merged.get(sec), dict):
+                merged[sec].update(fields)
+            else:
+                merged[sec] = fields
+        return merged
+
     def _ensure(current):
         if not isinstance(current, dict):
             return _default_config()
@@ -126,7 +136,7 @@ def _update_module_config(path, defaults: Dict[str, Any],
     def _wrapped(current):
         current = current if isinstance(current, dict) else {}
         merged = dict(defaults)
-        merged.update(current)
+        merged.update({k: v for k, v in current.items() if k in merged})
         result = mutator(merged)
         return merged if result is None else result
 

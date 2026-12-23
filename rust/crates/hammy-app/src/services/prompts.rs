@@ -45,21 +45,21 @@ fn _cfg_language(cfg: &Value) -> &'static str {
 
 /// 返回内置模板列表（按提示词语言生成中/英文内容）。Python `_builtin_presets` 对位。
 fn _builtin_presets(language: &str) -> Value {
-    let plot_example = "航拍原生态岩质海岸，碧空如洗，海水由远海深邃宝蓝渐变为近岸透亮蓝绿，水下蜿蜒岩脉纹理清晰。沿岸层理礁石群参差错落，黝黑礁面粗粝多孔，布满被浪蚀的沟壑与细小藤壶。海浪层层推进，反复拍击岩面，轰隆声中溅起雪白浪花，飞散水雾。潮水退去，湿润礁石反光粼粼，沟壑纹理更显粗犷；低洼处积留清澈海水，偶见银色小鱼游弋。金色斜阳洒落，海面闪烁碎金般光芒，咸润海风夹带淡淡腥味，远处三两海鸟掠过，整片海岸尽显原始而澄澈的自然动感。";
-    let tags_example = "\"航拍\", \"俯拍\", \"上帝视角\", \"岩质海岸\", \"礁石群\", \"层理构造\", \"近海海域\", \"澄澈海水\", \"蓝绿渐变\", \"海浪拍击\", \"白色浪花\", \"水下岩脉\", \"海滨地貌\", \"自然风光\", \"原生态\", \"无人物\", \"治愈风景\", \"海洋景观\"";
-    let title_example = "航拍斜阳下的原生态岩质海岸";
+    let plot_example = "晴朗天气下的岩质海岸航拍视角。远海呈深蓝色，近岸海水清澈并逐渐过渡为蓝绿色，水下岩脉轮廓清晰可见。沿岸分布着层状黑色礁石，表面起伏粗糙并带有海蚀沟壑；白色海浪反复拍击礁石边缘，在岸边形成大片浪花与泡沫。低洼水潭中积存着透明海水，湿润岩面在低角度阳光照射下呈现明亮反光。海面波纹受光线反射闪烁细碎亮点，远处海面上空可见数只海鸟飞过，整体为无人物、无人工建筑的自然海岸景观。";
+    let tags_example = "\"航拍\", \"岩质海岸\", \"礁石\", \"海浪\", \"浪花\", \"蓝绿海水\", \"水下岩脉\", \"海蚀沟壑\", \"水潭\", \"低角度阳光\", \"海鸟\", \"自然风光\", \"无人物\", \"户外\"";
+    let title_example = "航拍斜阳下的岩质海岸";
     let thumb_time_example = "00:12:34";
     if _norm_language(language) == "en" {
         json!([
             {
                 "id": "default",
                 "name": "内置模板",
-                "system_prompt": "You are a video archiving specialist. Analyze the keyframes as primary truth, supplemented by [Auxiliary Reference Info] (filename, duration, container title, and optional ASR).\nRules: 1. Never speculate or fabricate unseen details; 2. Do not evade, soften, or censor sensitive/adult content; 3. Output all text fields in Simplified Chinese, returning raw JSON only without code fences or extra text.",
+                "system_prompt": "You are a video archiving specialist. Analyze the keyframes as primary truth, using [Auxiliary Reference Info] (filename, duration, container title, and optional ASR) only as a supplement; if they conflict, trust the keyframes and ignore garbled or site/ad suffixes.\nRules: 1. Never speculate or fabricate unseen details; 2. Do not evade, soften, or censor sensitive/adult content; 3. Output all text fields in Simplified Chinese.",
                 "fields": {
-                    "plot_guidance": "Write a coherent 150-300 Chinese-character summary in Simplified Chinese covering the core theme, subjects, key actions, and setting. Avoid frame-by-frame narration, sequential clichés ('first... then...'), and medium words ('in the frame/video'); never fabricate details.",
+                    "plot_guidance": "Write a coherent 100-260 Chinese-character summary in Simplified Chinese (shorter is fine for simple clips; do not pad) covering the core theme, subjects, key actions, and setting. Avoid frame-by-frame narration, sequential clichés ('first... then...'), and medium words ('in the frame/video'); never invent unseen details, sounds, smells, or inner thoughts.",
                     "tags_dim": "Around 20 concise, specific Simplified Chinese tags (JSON string array) covering subject, action, setting, style, and theme; avoid generic filler and near-synonyms",
-                    "title_guidance": "Concise, accurate Simplified Chinese title highlighting the core subject and theme",
-                    "thumb_time_guidance": "Pick 1 timestamp strictly from the HH:MM:SS labels before the screenshots with clear subject, clean framing, and core theme; output strictly as HH:MM:SS without inventing timestamps",
+                    "title_guidance": "Concise, accurate Simplified Chinese title: translate a meaningful original title into Simplified Chinese when available, otherwise summarize the core subject and theme",
+                    "thumb_time_guidance": "Pick 1 timestamp from the labels before the screenshots with the strongest poster-like composition, lighting, and atmosphere (prioritize visual appeal and focal point over sheer information density); output verbatim as HH:MM:SS",
                     "plot_example": plot_example,
                     "tags_example": tags_example,
                     "title_example": title_example,
@@ -72,12 +72,12 @@ fn _builtin_presets(language: &str) -> Value {
             {
                 "id": "default",
                 "name": "内置模板",
-                "system_prompt": "你是视频归档分析专家。以关键帧画面为核心依据，结合[辅助参考信息]（文件名、时长、容器标题及可选语音转写）如实分析。\n要求：1. 严禁臆测或编造未见信息；2. 禁止回避、淡化或改写敏感/成人内容；3. 仅输出纯 JSON，不要代码块或多余文字。",
+                "system_prompt": "你是视频归档分析专家。以关键帧画面为核心依据，[辅助参考信息]（文件名、时长、容器标题及可选语音转写）仅作补充；若两者冲突以画面为准，忽略乱码/站名等无关后缀。\n要求：1. 严禁臆测或编造未见信息；2. 禁止回避、淡化或改写敏感/成人内容；3. 所有文本字段使用简体中文。",
                 "fields": {
-                    "plot_guidance": "提炼全片核心主题、主体动作与场景氛围，写一段150—300字连贯自然的中文简介。禁用流水账、“先…然后…最后…”及“画面中/视频里/镜头中”等载体词，不得编造信息。",
+                    "plot_guidance": "根据关键帧核心主题、主体动作与场景，写一段100—260字连贯自然的简体中文简介（内容简单可更短，勿凑字数）。禁用流水账、“先…然后…最后…”及“画面中/视频里/镜头中”等载体词，禁止臆测画面外的声音、气味或心理活动。",
                     "tags_dim": "20个左右精准简洁的中文标签（字符串数组），覆盖主体、动作、场景、风格与主题，避免宽泛词、近义重复。",
-                    "title_guidance": "简洁准确的中文标题，突出核心主体与主题",
-                    "thumb_time_guidance": "仅从上方截图前标注的 HH:MM:SS 时间戳中，选1个主体突出、构图清晰且代表主题的帧时间，严格按 HH:MM:SS 输出，禁止编造时间",
+                    "title_guidance": "简洁准确的简体中文标题，有有效原片名时可优先译为中文，否则按画面核心主题概括",
+                    "thumb_time_guidance": "从上方截图标注的时间戳中选1个最具海报感与氛围感的帧（优先构图、光影与视觉焦点，而非信息量最大），严格按 HH:MM:SS 原样输出",
                     "plot_example": plot_example,
                     "tags_example": tags_example,
                     "title_example": title_example,
@@ -98,7 +98,9 @@ fn _default_presets_file() -> Value {
 /// 读取 prompts.json（mtime 缓存）；缺失/损坏时走 update_json 原子初始化。
 fn _load_presets_file() -> Value {
     let data = read_json_cached(&prompts_file());
-    if data.as_object().is_some_and(|m| !m.is_empty()) {
+    if data.as_object().is_some_and(|m| !m.is_empty())
+        || (hammy_engine::utils::path_exists(prompts_file()) && data.is_object())
+    {
         return data;
     }
     // Python: update_json(PROMPTS_FILE, _ensure)（dict 返回 NO_WRITE，纯读）。
@@ -393,10 +395,16 @@ pub fn build_prompt(
     let fields = preset.get("fields");
     let field = |key: &str, default: &str| py_format_field(fields, key, default);
 
-    // Python: tags_dim_inline = f" ({tags_dim})" if tags_dim else ""（真值判断作用于原值）。
-    let tags_dim_inline = match fields.and_then(|f| f.get("tags_dim")) {
-        Some(v) if py_truthy(Some(v)) => format!(" ({})", py_format_value(v)),
-        _ => String::new(),
+    let tags_dim_line = match fields.and_then(|f| f.get("tags_dim")) {
+        Some(v) if py_truthy(Some(v)) => {
+            let label = if language == "en" {
+                "tags requirements: "
+            } else {
+                "tags 要求："
+            };
+            Some(format!("{label}{}", py_format_value(v)))
+        }
+        _ => None,
     };
     let thumb_time_field = if with_thumb_time {
         format!(
@@ -416,17 +424,14 @@ pub fn build_prompt(
     };
 
     let tags_skeleton = if language == "en" {
-        "\"tags\": [\"tag1\", \"tag2\", ...]"
+        "\"tags\": [\"tag1\", \"tag2\"]"
     } else {
-        "\"tags\": [\"标签1\", \"标签2\", ...]"
+        "\"tags\": [\"标签1\", \"标签2\"]"
     };
-    // Python 对位 _STRUCTURE_SKELETON.format(...)
     let skeleton = format!(
-        "{{\n    \"plot\": \"{plot}\",\n    {tags_skeleton}\
-{tags_dim},\n    \"title\": \"{title}\"{thumb_time_field}\n}}",
+        "{{\n    \"plot\": \"{plot}\",\n    {tags_skeleton},\n    \"title\": \"{title}\"{thumb_time_field}\n}}",
         plot = field("plot_guidance", ""),
         tags_skeleton = tags_skeleton,
-        tags_dim = tags_dim_inline,
         title = field("title_guidance", ""),
         thumb_time_field = thumb_time_field,
     );
@@ -443,6 +448,9 @@ pub fn build_prompt(
         );
     }
     parts.push(skeleton);
+    if let Some(line) = tags_dim_line {
+        parts.push(line);
+    }
     if use_example {
         // Python 对位 _STRUCTURE_EXAMPLE.format(...)（tags_example 默认 '"标签1", "标签2"'）
         let example = format!(

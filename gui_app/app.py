@@ -25,16 +25,12 @@ if sys.stderr is None:
     sys.stderr = open(os.devnull, "w", encoding="utf-8")
 
 # pythonnet 状态供 mainthread 选择对话框实现
+from gui_app.mainthread import set_pythonnet_status
 try:
-    from gui_app.mainthread import set_pythonnet_status
-    __import__("clr")  # 能 import 说明 pythonnet 已就绪
+    __import__("clr")
     set_pythonnet_status(True)
 except Exception:
-    try:
-        from gui_app.mainthread import set_pythonnet_status
-        set_pythonnet_status(False)
-    except Exception:
-        pass
+    set_pythonnet_status(False)
 
 
 _TEMP_DIR = APP_ROOT / "_workspace" / "temp"
@@ -46,8 +42,8 @@ os.environ.setdefault("CUDA_CACHE_PATH", str(_TEMP_DIR / "cuda"))
 os.environ["WEBVIEW2_USER_DATA_FOLDER"] = str(APP_ROOT / "_workspace" / "webview")
 
 # ── 全局崩溃日志 ──
-CRASH_LOG = Path(tempfile.gettempdir()) / "video_rename_gui_crash.log"
-CRASH_LOG_PREV = Path(tempfile.gettempdir()) / "video_rename_gui_crash.prev.log"
+CRASH_LOG = Path(tempfile.gettempdir()) / "hammy_gui_crash.log"
+CRASH_LOG_PREV = Path(tempfile.gettempdir()) / "hammy_gui_crash.prev.log"
 # GUI 就绪信号：GUI Launcher.bat 轮询到该文件后退出启动窗口
 READY_FLAG = Path(tempfile.gettempdir()) / "hammy_gui_ready.flag"
 
@@ -71,22 +67,19 @@ def _msgbox(msg: str, title: str = "错误", flags: int = 0x10) -> int:
 
 def _setup_crash_handlers() -> None:
     """注册全局异常钩子。"""
-    try:
-        def _report_main(exc_type, exc_value, exc_tb):
-            tb_text = "".join(traceback.format_exception(exc_type, exc_value, exc_tb))
-            _crash_log(tb_text)
-            _msgbox(f"程序出错:\n{tb_text[-1200:]}", "错误")
+    def _report_main(exc_type, exc_value, exc_tb):
+        tb_text = "".join(traceback.format_exception(exc_type, exc_value, exc_tb))
+        _crash_log(tb_text)
+        _msgbox(f"程序出错:\n{tb_text[-1200:]}", "错误")
 
-        def _report_thread(args):
-            tb_text = "".join(traceback.format_exception(
-                args.exc_type, args.exc_value, args.exc_traceback))
-            _crash_log(tb_text)
-            sys.stderr.write(f"[crash] 后台线程异常 ({args.thread.name}): {args.exc_value}\n")
+    def _report_thread(args):
+        tb_text = "".join(traceback.format_exception(
+            args.exc_type, args.exc_value, args.exc_traceback))
+        _crash_log(tb_text)
+        sys.stderr.write(f"[crash] 后台线程异常 ({args.thread.name}): {args.exc_value}\n")
 
-        sys.excepthook = _report_main
-        threading.excepthook = _report_thread
-    except Exception:
-        pass
+    sys.excepthook = _report_main
+    threading.excepthook = _report_thread
 
 
 _setup_crash_handlers()
@@ -169,8 +162,6 @@ _SINGLE_INSTANCE_MUTEX = None  # 持有句柄防 GC；不 CloseHandle，进程�
 def _ensure_single_instance() -> None:
     """单实例守卫：已有实例运行时激活其窗口并退出本进程。"""
     global _SINGLE_INSTANCE_MUTEX
-    if sys.platform != "win32":
-        return
     try:
         import ctypes
         import ctypes.wintypes
@@ -238,8 +229,8 @@ def _init_workspace() -> str:
     # 启动时清空源记录（缩略图/NFO 保留）
     try:
         clear_sources()
-    except Exception:
-        pass
+    except Exception as e:
+        sys.stderr.write(f"[init] 清空源记录失败: {e}\n")
 
     if not HTML_PATH.exists():
         _msgbox(f"界面文件未找到:\n{HTML_PATH}", "文件缺失")
@@ -283,7 +274,7 @@ def _bind_window_events(window, api: "Api"):
         except Exception:
             pass
         try:
-            runner = getattr(api, "_runner", None)
+            runner = api._runner
             if runner and runner._thread and runner._thread.is_alive():
                 runner._thread.join(timeout=30)
                 if runner._thread.is_alive():
@@ -305,7 +296,7 @@ def _bind_window_events(window, api: "Api"):
     def _on_closing():
         """关窗前确认（处理进行中时）。返回 False 取消关闭。"""
         try:
-            runner = getattr(api, "_runner", None)
+            runner = api._runner
             if runner and runner.is_running:
                 # 前端 confirm 在 closing 里不可靠，弹原生框
                 MB_YESNO = 0x04
@@ -335,13 +326,9 @@ def _bind_window_events(window, api: "Api"):
 
 
 def _find_window_icon_file():
-    """任务栏/标题栏图标：与托盘同一查找规则（应用根目录 ui 下 hammy.ico / icon.ico）。"""
-    uidir = APP_ROOT / "ui"
-    for name in ("hammy.ico", "icon.ico"):
-        p = uidir / name
-        if p.is_file():
-            return p
-    return None
+    """任务栏/标题栏图标路径。"""
+    p = APP_ROOT / "ui" / "hammy.ico"
+    return p if p.is_file() else None
 
 
 def _apply_window_icon_async() -> None:
@@ -385,7 +372,7 @@ def _apply_window_icon_async() -> None:
             pass
 
 
-def _start_background_loops(api=None) -> callable:
+def _start_background_loops(api: "Api") -> callable:
     """构建 webview.start 的启动回调（就绪信号 / flush / 托盘 / 图标 / 自动运行）。"""
 
     def _on_started():
@@ -404,7 +391,7 @@ def _start_background_loops(api=None) -> callable:
             except Exception:
                 pass
 
-        window = getattr(api, "_window", None) if api is not None else None
+        window = api._window
         if window is not None:
             try:
                 window.events.loaded += lambda *_a: _signal_ready()
@@ -466,13 +453,12 @@ def _start_background_loops(api=None) -> callable:
                          name="win-icon", daemon=True).start()
 
         # 本地推理自动运行（未安装/未启用时内部跳过）
-        if api is not None and hasattr(api, "auto_run_llama"):
-            def _auto_run():
-                try:
-                    api.auto_run_llama()
-                except Exception as e:
-                    sys.stderr.write(f"[auto_run] 启动本地推理失败: {e}\n")
-            threading.Thread(target=_auto_run, name="llama-auto-run", daemon=True).start()
+        def _auto_run():
+            try:
+                api.auto_run_llama()
+            except Exception as e:
+                sys.stderr.write(f"[auto_run] 启动本地推理失败: {e}\n")
+        threading.Thread(target=_auto_run, name="llama-auto-run", daemon=True).start()
 
     return _on_started
 

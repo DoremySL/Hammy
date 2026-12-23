@@ -53,10 +53,7 @@ fn real_probe_and_extract_mp4() {
     let (meta, frames) =
         probe_and_extract_keyframes(&path.to_string_lossy(), &cfg, &stop, None, &ctx)
             .expect("probe_and_extract_keyframes 失败");
-    println!(
-        "duration={}s format={} size={}",
-        meta.duration, meta.format_name, meta.size
-    );
+    println!("duration={}s size={}", meta.duration, meta.size);
     println!(
         "video={}x{} codec={:?}",
         meta.video.as_ref().and_then(|v| v.width).unwrap_or(0),

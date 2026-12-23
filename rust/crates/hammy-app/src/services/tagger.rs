@@ -66,18 +66,8 @@ pub const PRESET_TERMS_FILE: &str = "preset_terms.json";
 /// 库分组：A=角色/IP（preset char/ip 段，置顶注入）。Python 对位 `GROUP_CHAR_IP`。
 pub const GROUP_CHAR_IP: &str = "Hammy-tagger";
 
-/// C=preset general 段（查询词召回）。Python 对位 `GROUP_GENERAL`。
-pub const GROUP_GENERAL: &str = "Hammy-tagger-G";
-
-/// Python 对位 `_TAGGER_GROUPS`。
-pub const TAGGER_GROUPS: [&str; 2] = [GROUP_CHAR_IP, GROUP_GENERAL];
-
-/// Python 对位 `_SEC_KEYS`（char/ip/general 段 → entry 键）。
-pub const SEC_KEYS: [(&str, &str); 3] = [
-    ("char", "character_tags"),
-    ("ip", "ip_tags"),
-    ("general", "general_tags"),
-];
+/// Python 对位 `_SEC_KEYS`。
+pub const SEC_KEYS: [&str; 3] = ["character_tags", "ip_tags", "general_tags"];
 
 /// Python 对位 `SHARED_FILES`（共享文件长期保留；数组序 = 元组序）。
 pub const SHARED_FILES: &[&str] = &[
@@ -1407,7 +1397,16 @@ pub fn start_analyze_stream<'a>(
         "char_threshold": tag_threshold,
         "ip_threshold": ip_threshold,
     });
-    AnalyzeStream::new(&params, video_count, stop, on_log).ok()
+    match AnalyzeStream::new(&params, video_count, stop, on_log.clone()) {
+        Ok(s) => Some(s),
+        Err(e) => {
+            eprintln!("[tagger] 启动分析引擎失败: {e}");
+            if let Some(cb) = on_log {
+                cb(&format!("启动分析引擎失败: {e}"));
+            }
+            None
+        }
+    }
 }
 
 // ═══ 命令编排层（Python `api_mixins/experimental.py` tagger 段对位） ════
@@ -1557,7 +1556,7 @@ pub fn tagger_injection(
     let Some(lib) = lib else {
         // Python: lib 为 None → 原始英文名查询词（G 组按 gen_n 截断）
         let mut names: Vec<String> = Vec::new();
-        for (_, key) in SEC_KEYS.iter() {
+        for key in SEC_KEYS.iter() {
             let mut tags: Vec<Value> = entry
                 .get(*key)
                 .and_then(Value::as_array)
@@ -1578,7 +1577,7 @@ pub fn tagger_injection(
     };
     let mut hits: Vec<(f64, TagItem)> = Vec::new();
     let mut c_words: Vec<(f64, String, String)> = Vec::new();
-    for (_, key) in SEC_KEYS.iter() {
+    for key in SEC_KEYS.iter() {
         for t in entry
             .get(*key)
             .and_then(Value::as_array)
@@ -1648,7 +1647,7 @@ pub fn save_tag_results(results: &Map<String, Value>) -> std::io::Result<()> {
         for (vid, data) in &valid {
             let cat = py_or_str(data.get("category"));
             vstmt.execute(rusqlite::params![vid, cat])?;
-            for (_, gkey) in SEC_KEYS.iter() {
+            for gkey in SEC_KEYS.iter() {
                 for (pos, t) in data
                     .get(*gkey)
                     .and_then(Value::as_array)
@@ -2135,17 +2134,21 @@ impl Pipeline<'_, '_> {
         let frames = match frame_res {
             Ok(f) => f,
             Err(e) => {
-                // Python: 抽帧异常 → frames = None + 记日志
+                self.done += 1;
+                let msg = format!("抽帧异常: {}", e.chars().take(100).collect::<String>());
+                self.results.insert(
+                    vid.clone(),
+                    json!({"character_tags": [], "ip_tags": [], "error": msg}),
+                );
                 push_log(
-                    &format!(
-                        "  [{}/{}] {name} — 抽帧异常: {}",
-                        self.done + 1,
-                        self.total,
-                        e.chars().take(100).collect::<String>()
-                    ),
+                    &format!("  [{}/{}] {name} — {msg}", self.done, self.total),
                     "err",
                 );
-                Vec::new()
+                push_event(
+                    "setProgress",
+                    &[json!(self.done as i64), json!(self.total as i64)],
+                );
+                return true;
             }
         };
         if frames.is_empty() {
@@ -2479,16 +2482,7 @@ mod tests {
         assert_eq!(TAG_THRESHOLD, 0.75);
         assert_eq!(PRESET_TERMS_FILE, "preset_terms.json");
         assert_eq!(GROUP_CHAR_IP, "Hammy-tagger");
-        assert_eq!(GROUP_GENERAL, "Hammy-tagger-G");
-        assert_eq!(TAGGER_GROUPS, ["Hammy-tagger", "Hammy-tagger-G"]);
-        assert_eq!(
-            SEC_KEYS,
-            [
-                ("char", "character_tags"),
-                ("ip", "ip_tags"),
-                ("general", "general_tags")
-            ]
-        );
+        assert_eq!(SEC_KEYS, ["character_tags", "ip_tags", "general_tags"]);
         assert_eq!(
             SHARED_FILES,
             &[
@@ -2673,7 +2667,7 @@ mod tests {
                 TermLibEntry {
                     zh: "制服".into(),
                     desc: String::new(),
-                    group: GROUP_GENERAL.into(),
+                    group: "Hammy-tagger-G".into(),
                 },
             ),
             (
@@ -2681,7 +2675,7 @@ mod tests {
                 TermLibEntry {
                     zh: "库外有词条但输出未含".into(),
                     desc: String::new(),
-                    group: GROUP_GENERAL.into(),
+                    group: "Hammy-tagger-G".into(),
                 },
             ),
         ]);
@@ -3435,7 +3429,6 @@ mod tests {
                 "gpu_name",
                 "driver_version",
                 "cuda_max",
-                "vram_mb",
                 "recommended"
             ]
         );

@@ -1,15 +1,6 @@
 """管线共享数据类型。"""
 from dataclasses import dataclass
-from typing import List, NamedTuple
-
-
-class RenameRecord(NamedTuple):
-    """单条重命名结果记录。"""
-    status: str       # "ok" | "skipped" | "error"
-    old_name: str
-    new_name: str
-    # 附加信息：error 时存错误描述
-    message: str = ""
+from typing import NamedTuple
 
 
 class Frame(NamedTuple):
@@ -22,7 +13,6 @@ class Frame(NamedTuple):
 @dataclass
 class SummaryStats:
     """批处理结果统计，由管线填充后传给报告函数。"""
-    results: List[RenameRecord]
     ok: int = 0
     skipped: int = 0
     error: int = 0

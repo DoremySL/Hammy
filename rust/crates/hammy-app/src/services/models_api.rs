@@ -38,13 +38,12 @@ fn downloader() -> Arc<Downloader> {
 
 // ═══ 工具函数 ═══════════════════════════════════════════════════
 
-/// Python 对位 `_norm_source`（strip + lower，仅认 hf/ms，其余回落 "hf"）。
-fn norm_source(source: &str) -> String {
+fn norm_source(source: &str) -> Result<String, String> {
     let s = source.trim().to_ascii_lowercase();
     if s == "hf" || s == "ms" {
-        s
+        Ok(s)
     } else {
-        "hf".to_string()
+        Err(format!("不支持的模型源: {source}"))
     }
 }
 
@@ -57,15 +56,16 @@ pub fn get_models_dir() -> PathBuf {
 
 /// 搜索模型仓库；Python 对位 `model_search(...)`（cursor = 上一页 next_cursor，空串为第一页）。
 pub fn model_search(source: &str, keyword: &str, sort: &str, limit: i64, cursor: &str) -> Value {
-    let src = norm_source(source);
+    let src = match norm_source(source) {
+        Ok(s) => s,
+        Err(e) => return json!({"ok": false, "error": format!("搜索失败: {e}")}),
+    };
     match downloader().api_search_models(&src, keyword, sort, limit, cursor) {
         Ok((results, next_cursor)) => json!({
             "ok": true,
             "source": src,
             "results": results,
-            // Python 对位 `next_cursor or ""`
             "next_cursor": next_cursor.clone().unwrap_or_default(),
-            // Python 对位 `bool(next_cursor) and bool(results)`：空串游标为假
             "has_more": next_cursor.as_deref().is_some_and(|s| !s.is_empty())
                 && !results.is_empty(),
         }),
@@ -75,20 +75,25 @@ pub fn model_search(source: &str, keyword: &str, sort: &str, limit: i64, cursor:
 
 /// 用默认浏览器打开仓库页面（Python `model_open_repo` 对位；浏览器打开由分发器层执行）。
 pub fn model_open_repo(source: &str, repo_id: &str) -> Value {
-    let url = match infra_repo_page_url(&norm_source(source), repo_id) {
-        Ok(u) => u,
-        // Python 对位 `except Exception as e: return {"ok": False, "error": str(e)}`
-        Err(e) => return json!({"ok": false, "error": e.to_string()}),
-    };
     if !safe_relpath(repo_id) {
         return json!({"ok": false, "error": "仓库名不合法"});
     }
-    json!({"ok": true, "url": url})
+    let src = match norm_source(source) {
+        Ok(s) => s,
+        Err(e) => return json!({"ok": false, "error": e}),
+    };
+    match infra_repo_page_url(&src, repo_id) {
+        Ok(url) => json!({"ok": true, "url": url}),
+        Err(e) => json!({"ok": false, "error": e.to_string()}),
+    }
 }
 
 /// 获取仓库文件列表并按 gguf/mmproj 分类（Python `model_repo_files` 对位）。
 pub fn model_repo_files(source: &str, repo_id: &str, revision: &str) -> Value {
-    let src = norm_source(source);
+    let src = match norm_source(source) {
+        Ok(s) => s,
+        Err(e) => return json!({"ok": false, "error": format!("获取文件列表失败: {e}")}),
+    };
     match downloader().api_list_files(&src, repo_id, revision, None) {
         Ok(files) => {
             let classified = classify_files(&files);
@@ -165,10 +170,14 @@ fn download_after_begin(source: &str, repo_id: &str, files: &[String]) -> Value 
     let downloader = downloader();
     // Python 对位 try/except/finally：异常转错误 dict，finally 推 hfDownloadDone + end_download
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let src = match norm_source(source) {
+            Ok(s) => s,
+            Err(e) => return json!({"ok": false, "error": e}),
+        };
         let cancel_event = gates::download_controls().get_cancel_event();
         downloader
             .download_files(
-                &norm_source(source),
+                &src,
                 repo_id,
                 files,
                 &models_dir,
@@ -281,10 +290,10 @@ mod tests {
 
     #[test]
     fn norm_source_variants() {
-        assert_eq!(norm_source("hf"), "hf");
-        assert_eq!(norm_source(" MS "), "ms");
-        assert_eq!(norm_source(""), "hf");
-        assert_eq!(norm_source("bogus"), "hf");
+        assert_eq!(norm_source("hf").as_deref(), Ok("hf"));
+        assert_eq!(norm_source(" MS ").as_deref(), Ok("ms"));
+        assert!(norm_source("").is_err());
+        assert!(norm_source("bogus").is_err());
     }
 
     // ── model_open_repo ──

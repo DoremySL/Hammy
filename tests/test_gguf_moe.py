@@ -60,7 +60,8 @@ class TestReadGgufMeta(unittest.TestCase):
 
     def test_expert_count_uint64_type(self):
         # 部分模型用 uint64 存储 expert_count
-        data = _gguf_bytes([("llama.expert_count", 10, _u64(8))])
+        data = _gguf_bytes([("general.architecture", 8, _str("llama")),
+                            ("llama.expert_count", 10, _u64(8))])
         with tempfile.TemporaryDirectory() as td:
             p = Path(td) / "moe.gguf"
             p.write_bytes(data)
@@ -115,7 +116,8 @@ class TestScanModelsMoeFlag(unittest.TestCase):
     def test_moe_flags_in_scan(self):
         with tempfile.TemporaryDirectory() as td:
             (Path(td) / "moe.gguf").write_bytes(
-                _gguf_bytes([("llama.expert_count", 4, _u32(8))]))
+                _gguf_bytes([("general.architecture", 8, _str("llama")),
+                             ("llama.expert_count", 4, _u32(8))]))
             (Path(td) / "plain.gguf").write_bytes(
                 _gguf_bytes([("general.name", 8, _str("Plain"))]))
             # 投影文件应被排除在模型列表外
@@ -227,20 +229,11 @@ class TestBuildArgsKvQuant(unittest.TestCase):
         self.assertNotIn("--image-min-tokens", args)
         self.assertNotIn("--image-max-tokens", args)
 
-    def test_extra_args_flat_and_nested(self):
-        # 平铺列表 → 原样逐项传
-        args = llama_cpp._build_args(Path("m.gguf"), {"extra_args": ["-ts", "1,2"]})
-        self.assertIn("-ts", args)
-        self.assertIn("1,2", args)
-        # 嵌套列表（前端分组存储）→ 展平后逐项传
+    def test_extra_args_nested(self):
         args = llama_cpp._build_args(Path("m.gguf"),
                                      {"extra_args": [["-ts", "1,2"], ["--temp", "0.7"]]})
         i = args.index("-ts"); self.assertEqual(args[i + 1], "1,2")
         i = args.index("--temp"); self.assertEqual(args[i + 1], "0.7")
-        # 字符串 → 按空格拆分
-        args = llama_cpp._build_args(Path("m.gguf"), {"extra_args": "-ts 1,2"})
-        self.assertIn("-ts", args)
-        self.assertIn("1,2", args)
 
     def test_mmproj_cpu_offload(self):
         # 无 mmproj → 不传 --mmproj 与 --no-mmproj-offload

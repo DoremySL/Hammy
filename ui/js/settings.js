@@ -84,6 +84,7 @@ $$('#settings-tabs .tab').forEach(t => {
 });
 
 async function renderSettings() {
+  if (!$('#modal').open) return;
   const seq = ++_settingsSeq;
   const body = $('#modal-body');
   state.settingsScroll = body.scrollTop;
@@ -141,6 +142,7 @@ function updateLlamaTabVisibility() {
 }
 
 function animateModalBody() {
+  if (document.documentElement.classList.contains('no-anim')) return;
   const body = $('#modal-body');
   body.classList.remove('fade-in');
   void body.offsetWidth;
@@ -294,17 +296,20 @@ function renderConfigTab(cfg) {
   procGroup.appendChild(outputGrid);
   body.appendChild(procGroup);
   if (state.settings_scroll_to === 'ai') {
+    state.settings_scroll_to = null;
     setTimeout(() => {
       const target = body.querySelector('.group');
-      if (target) {
-        target.scrollIntoView({ behavior: 'smooth', block: 'center' });
-        target.classList.add('highlight-pulse');
-        target.addEventListener('animationend', () => {
-          target.classList.remove('highlight-pulse');
-        }, { once: true });
+      if (!target || !$('#modal').open) return;
+      const br = body.getBoundingClientRect();
+      const tr = target.getBoundingClientRect();
+      if (tr.top < br.top || tr.bottom > br.bottom) {
+        target.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
       }
-      state.settings_scroll_to = null;
-    }, 100);
+      target.classList.add('highlight-pulse');
+      target.addEventListener('animationend', () => {
+        target.classList.remove('highlight-pulse');
+      }, { once: true });
+    }, 240);
   }
 }
 
@@ -408,16 +413,15 @@ async function renderWorkspaceTabWrapper() {
           <div class="cw-skel sk-title"></div>
           <div class="cw-skel sk-btn"></div>
         </div>
-        <div class="cw-bars">
-          <div class="cw-skel sk-bar"></div><div class="cw-skel sk-bar"></div><div class="cw-skel sk-bar"></div>
+        <div class="cw-dist">
+          <div class="cw-skel sk-bar"></div>
+          <div class="cw-legend">${'<div class="cw-skel sk-legend"></div>'.repeat(3)}</div>
         </div>
       </div>
       <div class="group">
-        <h3>重命名记录</h3>
         <div class="cw-grid cw-grid-2">${'<div class="cw-skel sk-card"></div>'.repeat(2)}</div>
       </div>
       <div class="group">
-        <h3>本地缓存</h3>
         <div class="cw-grid cw-grid-3">${'<div class="cw-skel sk-card"></div>'.repeat(3)}</div>
       </div>
     </div>`;

@@ -18,8 +18,8 @@ from batch_rename.utils import fmt_size
 from .installer import start_cancel_watcher
 
 # ── 全局配置 ──
-HF_ENDPOINT = os.environ.get("HF_ENDPOINT", "https://hf-mirror.com").rstrip("/")
-MS_ENDPOINT = os.environ.get("MODELSCOPE_ENDPOINT", "https://modelscope.cn").rstrip("/")
+HF_ENDPOINT = "https://hf-mirror.com"
+MS_ENDPOINT = "https://modelscope.cn"
 DEFAULT_TIMEOUT = 30          # 网络/单请求超时(秒)
 FAIL_FAST_CONNECT_TIMEOUT = 10  # 换源模式的建连超时(秒)
 DEFAULT_RETRIES = 3
@@ -144,11 +144,11 @@ def _retry_request(req: urllib.request.Request,
             if cancel_event is not None and cancel_event.is_set():
                 raise DownloadCancelled()
             if not _retriable(e):
-                raise HttpError(f"请求失败: {getattr(req, 'full_url', req)}\n原因: {e}")
+                raise HttpError(f"请求失败: {req.full_url}\n原因: {e}")
             last_err = e
             if attempt < DEFAULT_RETRIES:
                 _backoff(cancel_event, 1.0 * attempt)
-    raise HttpError(f"请求失败({DEFAULT_RETRIES}次尝试后): {getattr(req, 'full_url', req)}\n原因: {last_err}")
+    raise HttpError(f"请求失败({DEFAULT_RETRIES}次尝试后): {req.full_url}\n原因: {last_err}")
 
 
 def get_json(url: str, params: Optional[Dict[str, Any]] = None,
@@ -219,7 +219,7 @@ class HFSource:
         if not isinstance(data, list):
             raise HttpError("文件列表格式异常")
         return [{"path": f.get("path") or "",
-                 "size": int(f.get("lfs", {}).get("size") if f.get("lfs") else f.get("size")) or 0,
+                 "size": int((f.get("lfs") or {}).get("size") or f.get("size") or 0),
                  "type": f.get("type") or "file"}
                 for f in data if f.get("path")]
 
@@ -338,10 +338,8 @@ def api_list_files(source: str, repo_id: str, revision: str = "",
     return files
 
 
-def resolve_download_url(source: str, repo_id: str, filename: str,
-                         revision: str = "") -> str:
-    s = get_source(source)
-    return s.file_url(repo_id, filename, revision or s.default_revision)
+def is_safe_relpath(rel: str) -> bool:
+    return _safe_relpath(rel)
 
 
 def repo_page_url(source: str, repo_id: str) -> str:
@@ -458,7 +456,7 @@ def _download_once(url: str, dest_path: str, filename: str,
             raise HttpError(f"本地文件大小异常: {filename}")
         raise
     with resp:
-        status = getattr(resp, "status", 200)
+        status = resp.status
         if status == 206:
             total = resumed + int(resp.headers.get("Content-Length", "0") or 0)
             mode = "ab"
@@ -679,7 +677,7 @@ def _download_file_chunked(url: str, dest_path: str, filename: str,
                     if resp is None:
                         return
                     with resp:
-                        if getattr(resp, "status", 200) == 200:
+                        if resp.status == 200:
                             raise ChunkedFallback()
                         stop_watch = (start_cancel_watcher(cancel_event, resp.close)
                                       if cancel_event else None)

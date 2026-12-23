@@ -87,8 +87,8 @@ def _decode_nfo_bytes(data: bytes) -> Optional[bytes]:
     return _XML_DECL_ENC_RE.sub(rb"\1\2utf-8\2", text.encode("utf-8"), count=1)
 
 
-def _parse_marker(nfo_path: str) -> Optional[Any]:
-    """解析 hammy 标记块，返回 (标记字段, NFO root)；无标记/解析失败/版本不符返回 None。"""
+def _parse_marker(nfo_path: str) -> Optional[tuple[Dict[str, Any], ET.Element, str]]:
+    """解析 hammy 标记块，返回 (标记字段, NFO root, XML 文本)。"""
     try:
         with open(to_long_path(nfo_path), "rb") as f:
             data = f.read()

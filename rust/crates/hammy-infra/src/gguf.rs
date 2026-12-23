@@ -202,8 +202,7 @@ fn parse_array(c: &mut Cursor) -> Result<GgufValue, KvFail> {
     for _ in 0..cnt {
         match parse_kv_value(c, at) {
             Ok(v) => arr.push(v),
-            Err(KvFail::Truncated) => return Err(KvFail::Truncated),
-            Err(KvFail::UnknownType) => break,
+            Err(e) => return Err(e),
         }
     }
     Ok(GgufValue::Array(arr))
@@ -221,44 +220,31 @@ pub struct ModelInfo {
     pub moe: bool,
 }
 
-/// Python 对位 `_extract_model_info`（键名带架构前缀，读不到返回 0）。
+/// 从 GGUF 元数据提取 ctx/层数/专家数/NextN 层数（读不到返回 0）。
 pub fn extract_model_info(meta: &BTreeMap<String, GgufValue>) -> ModelInfo {
-    let arch_raw = meta.get("general.architecture");
-    // isinstance(arch, list) → arch[0] if arch else ""
-    let arch_val: Option<&GgufValue> = match arch_raw {
-        Some(GgufValue::Array(items)) => items.first(),
-        other => other,
+    let arch = match meta.get("general.architecture") {
+        Some(v) if py_truthy(v) => py_str(v),
+        _ => {
+            return ModelInfo {
+                ctx: 0,
+                layers: 0,
+                experts: 0,
+                nextn: 0,
+                moe: false,
+            };
+        }
     };
-    // prefix = (str(arch) + ".") if arch else ""
-    let prefix = match arch_val {
-        Some(v) if py_truthy(v) => format!("{}.", py_str(v)),
-        _ => String::new(),
-    };
-    let ctx = g(
-        meta,
-        &[&format!("{prefix}context_length"), "llama.context_length"],
-    );
-    let layers = g(
-        meta,
-        &[&format!("{prefix}block_count"), "llama.block_count"],
-    );
-    let experts = g(
-        meta,
-        &[&format!("{prefix}expert_count"), "llama.expert_count"],
-    );
-    let nextn = g(
-        meta,
-        &[
-            &format!("{prefix}nextn_predict_layers"),
-            "llama.nextn_predict_layers",
-        ],
-    );
+    let prefix = format!("{arch}.");
+    let ctx = g(meta, &[&format!("{prefix}context_length")]);
+    let layers = g(meta, &[&format!("{prefix}block_count")]);
+    let experts = g(meta, &[&format!("{prefix}expert_count")]);
+    let nextn = g(meta, &[&format!("{prefix}nextn_predict_layers")]);
     ModelInfo {
         ctx,
         layers,
         experts,
         nextn,
-        moe: experts > 1, // MoE 判定标准为专家数 > 1
+        moe: experts > 1,
     }
 }
 
@@ -1099,19 +1085,6 @@ mod tests {
         );
     }
 
-    /// Python 测试直译：TestExtractModelInfo::test_arch_prefix_fallback_llama
-    #[test]
-    fn test_arch_prefix_fallback_llama() {
-        let r = info(&[
-            ("general.architecture", Str("qwen2".into())),
-            ("qwen2.context_length", Int(32768)),
-            ("llama.context_length", Int(1024)),
-            ("llama.block_count", Int(16)),
-        ]);
-        assert_eq!(r.ctx, 32768); // 架构键优先
-        assert_eq!(r.layers, 16); // 架构键缺失回退 llama
-    }
-
     /// Python 测试直译：TestExtractModelInfo::test_llama_fallback_keys
     #[test]
     fn test_llama_fallback_keys() {
@@ -1123,26 +1096,6 @@ mod tests {
         assert_eq!(r.ctx, 8192);
         assert_eq!(r.layers, 32);
         assert!(!r.moe);
-    }
-
-    /// Python 测试直译：TestExtractModelInfo::test_no_arch_key
-    #[test]
-    fn test_no_arch_key() {
-        let r = info(&[("llama.context_length", Int(4096))]);
-        assert_eq!(r.ctx, 4096);
-    }
-
-    /// Python 测试直译：TestExtractModelInfo::test_arch_as_list
-    #[test]
-    fn test_arch_as_list() {
-        let r = info(&[
-            ("general.architecture", Array(vec![Str("deepseek2".into())])),
-            ("deepseek2.context_length", Int(163840)),
-            ("deepseek2.block_count", Int(61)),
-            ("deepseek2.expert_count", Int(256)),
-        ]);
-        assert_eq!(r.ctx, 163840);
-        assert!(r.moe);
     }
 
     /// Python 测试直译：TestExtractModelInfo::test_one_expert_not_moe
@@ -1395,7 +1348,13 @@ mod tests {
     /// Python 测试直译：TestReadGgufMeta::test_expert_count_uint64_type
     #[test]
     fn test_expert_count_uint64_type() {
-        let data = gguf_bytes(&[("llama.expert_count", 10, u64_payload(8))], 3);
+        let data = gguf_bytes(
+            &[
+                ("general.architecture", 8, str_payload("llama")),
+                ("llama.expert_count", 10, u64_payload(8)),
+            ],
+            3,
+        );
         let td = tempfile::tempdir().unwrap();
         let p = td.path().join("moe.gguf");
         fs::write(&p, data).unwrap();
@@ -1493,7 +1452,13 @@ mod tests {
         let d = td.path();
         fs::write(
             d.join("moe.gguf"),
-            gguf_bytes(&[("llama.expert_count", 4, u32_payload(8))], 3),
+            gguf_bytes(
+                &[
+                    ("general.architecture", 8, str_payload("llama")),
+                    ("llama.expert_count", 4, u32_payload(8)),
+                ],
+                3,
+            ),
         )
         .unwrap();
         fs::write(

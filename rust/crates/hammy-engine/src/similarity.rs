@@ -365,7 +365,7 @@ pub fn pre_dist(fa: &[FrameHash], fb: &[FrameHash]) -> u32 {
         .map(|f| f.1)
         .collect();
     if near.is_empty() {
-        return 0;
+        return 0; // 无近邻帧时放行粗筛，交由 align 处理大平移
     }
     let mut best = u32::MAX;
     for &(_, x) in mids {
@@ -766,10 +766,6 @@ pub fn cluster_groups(
     let mut groups: Vec<(&str, Vec<&str>)> = Vec::new();
     let mut edges_by: EdgesBy = Vec::new();
     for (a, b, r) in accepted {
-        // Python 对位 `if find(a) != find(b): continue`（union 后恒假，防御性保留）
-        if find(&mut parent, a) != find(&mut parent, b) {
-            continue;
-        }
         let root = find(&mut parent, a);
         if !groups.iter().any(|(rt, _)| *rt == root) {
             groups.push((root, Vec::new()));

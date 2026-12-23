@@ -10,13 +10,10 @@ from ..env import APP_ROOT, VIDEO_FILTER_WINFORMS
 
 
 def _dialog_type(kind: str):
-    """pywebview 文件对话框枚举（6.x FileDialog，旧版本回退旧常量）；kind ∈ open/folder/save。"""
+    """pywebview 6.x 文件对话框枚举；kind ∈ open/folder/save。"""
     import webview
-    dlg = getattr(webview, "FileDialog", None)
-    if dlg:
-        return {"open": dlg.OPEN, "folder": dlg.FOLDER, "save": dlg.SAVE}[kind]
-    return {"open": webview.OPEN_DIALOG, "folder": webview.FOLDER_DIALOG,
-            "save": webview.SAVE_DIALOG}[kind]
+    dlg = webview.FileDialog
+    return {"open": dlg.OPEN, "folder": dlg.FOLDER, "save": dlg.SAVE}[kind]
 
 
 class SystemMixin:
@@ -26,26 +23,24 @@ class SystemMixin:
 
     def _initial_dir(self) -> str:
         """返回有效的对话框初始目录。"""
-        last = getattr(self, "_last_dir", "") or ""
-        if last:
+        if self._last_dir:
             try:
-                if Path(last).is_dir():
-                    return last
-            except Exception:
+                if Path(self._last_dir).is_dir():
+                    return self._last_dir
+            except OSError:
                 pass
-        # 兜底用程序所在目录
         return str(APP_ROOT)
 
     def _remember_dir(self, paths: List[str], is_folder: bool = False) -> None:
         """记住所选路径所在目录，作为下次对话框的初始位置。"""
+        if not paths:
+            return
         try:
-            if not paths:
-                return
             p = Path(paths[0])
             target = p if (is_folder and p.is_dir()) else p.parent
             if target.is_dir():
                 self._last_dir = str(target)
-        except Exception:
+        except OSError:
             pass
 
     # ── 文件选择对话框 ──
@@ -136,14 +131,11 @@ class SystemMixin:
     # ── 原生标题栏配色（随应用主题）──
 
     def set_titlebar_dark(self, dark: bool) -> Dict[str, Any]:
-        """同步原生标题栏明暗，与应用内部主题一致，避免割裂感。"""
-        if sys.platform != "win32":
-            return {"ok": True, "skipped": True}
+        """同步原生标题栏明暗，与应用内部主题一致。"""
         try:
             import ctypes
             from ctypes import wintypes
             window = self._window
-            # pywebview winforms 后端：window.native 即 BrowserForm，.Handle 为 HWND
             form = getattr(window, "native", None) if window else None
             if form is None:
                 return {"ok": False, "error": "window native form unavailable"}
@@ -153,13 +145,8 @@ class SystemMixin:
             DwmSetWindowAttribute.argtypes = [
                 wintypes.HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD,
             ]
-            DwmSetWindowAttribute.restype = ctypes.c_long  # HRESULT
-            hr = DwmSetWindowAttribute(
-                hwnd, 20, ctypes.byref(ctypes.c_int(value)), 4)
-            # 属性 20 旧版 Win10 不支持，失败回退 19
-            if hr != 0:  # S_OK == 0
-                DwmSetWindowAttribute(
-                    hwnd, 19, ctypes.byref(ctypes.c_int(value)), 4)
+            DwmSetWindowAttribute.restype = ctypes.c_long
+            DwmSetWindowAttribute(hwnd, 20, ctypes.byref(ctypes.c_int(value)), 4)
             return {"ok": True}
         except Exception as e:
             # 配色失败不阻断主题切换

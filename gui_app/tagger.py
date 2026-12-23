@@ -42,9 +42,7 @@ TAG_THRESHOLD = 0.75
 PRESET_TERMS_FILE = "preset_terms.json"  # 模型仓库预设标签包（安装时导入词条检索）
 # 库分组：A=角色/IP（preset char/ip 段，置顶注入）；C=preset general 段（查询词召回）
 GROUP_CHAR_IP = "Hammy-tagger"
-GROUP_GENERAL = "Hammy-tagger-G"
-_TAGGER_GROUPS = (GROUP_CHAR_IP, GROUP_GENERAL)
-_SEC_KEYS = (("char", "character_tags"), ("ip", "ip_tags"), ("general", "general_tags"))
+_SEC_KEYS = ("character_tags", "ip_tags", "general_tags")
 
 # 仓库文件：共享文件长期保留，构建脚本仅 TRT 安装期需要
 SHARED_FILES = ("config.json", "char_ip_map.json", PRESET_TERMS_FILE,
@@ -182,14 +180,14 @@ def tagger_injection(entry: Dict[str, Any], lib: Optional[Dict[str, Dict[str, st
     """entry → (A 组置顶注入条目[分数序], G 组查询词)；lib 缺失退化为英文名查询词。"""
     if lib is None:
         names: List[str] = []
-        for _, key in _SEC_KEYS:
+        for key in _SEC_KEYS:
             tags = entry.get(key) or []
             if key == "general_tags":
                 tags = tags[:max(0, gen_n)]
             names += [str(t.get("name")) for t in tags if t.get("name")]
         return [], " ".join(names)
     hits, c_words = [], []
-    for _, key in _SEC_KEYS:
+    for key in _SEC_KEYS:
         for t in (entry.get(key) or []):
             name = str(t.get("name") or "")
             v = lib.get(name)
@@ -224,7 +222,7 @@ def save_tag_results(results: Dict[str, Any]) -> None:
                 (vid_s, cat),
             )
             rows = []
-            for _, gkey in _SEC_KEYS:
+            for gkey in _SEC_KEYS:
                 for pos, t in enumerate(data.get(gkey) or []):
                     name = str(t.get("name") or "")
                     if name:
@@ -377,7 +375,7 @@ def get_status() -> Dict[str, Any]:
     """获取 Hammy-tagger 安装状态（后端/精度读安装时写入的配置值）。"""
     from .config_store import load_tagger_config
     cfg = load_tagger_config()
-    backend = str(cfg.get("backend") or "trt")
+    backend = cfg["backend"]
     precision = str(cfg.get("precision") or "")
     if backend != "trt":
         precision = _onnx_precision(cfg)
@@ -601,7 +599,7 @@ def ensure_model_files() -> Optional[str]:
     """分析前预检：后端模型或关键仓库文件缺失一律报重装。返回错误信息或 None。"""
     from .config_store import load_tagger_config
     cfg = load_tagger_config()
-    backend = str(cfg.get("backend") or "trt")
+    backend = cfg["backend"]
     if backend in ("webgpu", "ort"):
         model = _onnx_path(_onnx_precision(cfg))
         missing = [] if model.is_file() else [model.relative_to(_repo_dir()).as_posix()]
@@ -623,11 +621,8 @@ def remove_tagger() -> Dict[str, Any]:
         except Exception as e:
             return {"ok": False, "error": f"删除失败: {e}"}
     # 模块配置/开关/标签结果一并删除
-    try:
-        from .workspace_paths import TAGGER_CONFIG_FILE
-        shutil.rmtree(TAGGER_CONFIG_FILE.parent, ignore_errors=True)
-    except Exception:
-        pass
+    from .workspace_paths import TAGGER_CONFIG_FILE
+    shutil.rmtree(TAGGER_CONFIG_FILE.parent, ignore_errors=True)
     return {"ok": True,
             "message": "已删除 Tagger 文件夹" if existed else "目录不存在，无需删除"}
 
@@ -871,7 +866,7 @@ def start_analyze_stream(
         return None
     from .config_store import load_tagger_config
     cfg = load_tagger_config()
-    backend = str(cfg.get("backend") or "trt")
+    backend = cfg["backend"]
     precision = (str(cfg.get("precision") or "fp16") if backend == "trt"
                  else _onnx_precision(cfg))
     params = {
@@ -883,5 +878,6 @@ def start_analyze_stream(
     try:
         return AnalyzeStream(params, video_count,
                              stop_event=stop_event, on_log=on_log)
-    except Exception:
+    except Exception as e:
+        _log(f"启动分析引擎失败: {e}", on_log)
         return None

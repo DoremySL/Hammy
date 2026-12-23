@@ -37,7 +37,7 @@ def preprocess_frame_signature(jpeg: bytes) -> Optional[Tuple[bytes, int, bytes]
     try:
         im = Image.open(io.BytesIO(jpeg))
         im.load()
-    except Exception:
+    except (OSError, ValueError):
         return None
     g = im.convert("L")
     w, h = g.size
@@ -76,7 +76,7 @@ def preprocess_frame_signature(jpeg: bytes) -> Optional[Tuple[bytes, int, bytes]
         try:
             im.crop((left, top, right, bottom)).save(
                 buf, "JPEG", quality=JPEG_QUALITY, subsampling=0)
-        except Exception:
+        except (OSError, ValueError):
             return None
         out = buf.getvalue()
     dhash = dhash_gray(content.resize((9, 8), Image.BILINEAR).tobytes())

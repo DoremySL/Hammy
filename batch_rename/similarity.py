@@ -155,7 +155,7 @@ def pre_dist(fa: List[Tuple[float, int]], fb: List[Tuple[float, int]]) -> int:
     mids = src[k:k + 3]
     near = [h for t, h in other if abs(t - mids[0][0]) <= 3.0]
     if not near:
-        return 0
+        return 0  # 无近邻帧时放行粗筛，交由 align 处理大平移
     return min((x ^ y).bit_count() for _, x in mids for y in near)
 
 
@@ -265,7 +265,8 @@ def _res_height(res: str) -> int:
 def aspect_ratio(res: str) -> float:
     try:
         w, h = res.split("x")
-        return float(w) / float(h) if float(h) else 0.0
+        hf = float(h)
+        return float(w) / hf if hf else 0.0
     except (ValueError, AttributeError):
         return 0.0
 
@@ -294,8 +295,6 @@ def cluster_groups(metas: Dict[str, Dict], accepted: List[Tuple[str, str, AlignR
     groups: Dict[str, List[str]] = {}
     edges_by: Dict[str, List[Tuple[str, str, AlignResult]]] = {}
     for a, b, r in accepted:
-        if find(a) != find(b):
-            continue
         root = find(a)
         groups.setdefault(root, [])
         edges_by.setdefault(root, []).append((a, b, r))

@@ -487,7 +487,7 @@ impl TermRecall {
     ) -> Self {
         let total_items = items.len();
         // Python 对位 `self.top_k = max(1, int(top_k or 40))`：0 为假值 → 40
-        let top_k = if top_k == 0 { 40 } else { top_k };
+        let top_k = top_k.max(1);
         // Python 对位 `self.vec_top_n = max(1, int(vec_top_n or 0))`：0 → 1（or 默认与 top_k 不同）
         let vec_top_n = vec_top_n.max(1);
         // Python 对位 `max(0.0, min(1.0, ...))`（微差：NaN → Python 1.0、Rust 保持；serde_json 表达不了 NaN）
@@ -629,7 +629,10 @@ impl TermRecall {
         });
         let vec = match searched {
             Ok(v) => v,
-            Err(_) => return Vec::new(),
+            Err(e) => {
+                log::warn!("向量召回失败，沿用首轮结果: {e}");
+                return Vec::new();
+            }
         };
         let mut out: Vec<TagItem> = Vec::new();
         let mut seen: HashSet<&str> = exclude.iter().map(String::as_str).collect();
@@ -1737,8 +1740,7 @@ mod tests {
     /// 构造参数钳制逐条对位 `__init__`。
     #[test]
     fn constructor_clamps_python_semantics() {
-        // Python 对位 `max(1, int(top_k or 40))`：0 为假值 → 40
-        assert_eq!(TermRecall::new(items(), 0, None, None, 20, "on").top_k, 40);
+        assert_eq!(TermRecall::new(items(), 0, None, None, 20, "on").top_k, 1);
         assert_eq!(TermRecall::new(items(), 3, None, None, 20, "on").top_k, 3);
         // Python 对位 `max(1, int(vec_top_n or 0))`：0 → 1（注意两个 or 默认值不同）
         let tr = TermRecall::new(items(), 40, None, None, 0, "on");

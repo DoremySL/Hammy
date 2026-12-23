@@ -47,14 +47,14 @@ const SDK_MAX_RETRY_AFTER_DELAY: f64 = 60.0;
 const REFINE_INSTRUCTION_ZH: &str = concat!(
     "请以画面为最高依据，对首轮 JSON 进行修订：\n",
     "1. tags：仅当对应角色/IP/概念确实出现时，采用词条中文名并统一首轮同义自造词；严禁塞入未出现词条。\n",
-    "2. plot：仅在词条用词更准确时微调润色，保持150—300字与原约束，严禁提及词条或检索来源。\n",
+    "2. plot：仅在词条用词更准确时微调润色，保持100—260字与原约束，严禁提及词条或检索来源。\n",
     "3. title：仅在词条明显更准确时优化用词。\n",
 );
 const REFINE_INSTRUCTION_EN: &str = concat!(
     "Refine the round-1 JSON using the keyframes as ultimate truth (keep all text fields in Simplified Chinese):\n",
     "1. tags: Only when a candidate's character/IP/concept genuinely appears, adopt its Chinese name and ",
     "unify round-1 synonyms; never add unconfirmed terms.\n",
-    "2. plot: Polish only when a term improves accuracy; keep the 150-300 Chinese-character limit and ",
+    "2. plot: Polish only when a term improves accuracy; keep the 100-260 Chinese-character limit and ",
     "never mention the glossary or retrieval source.\n",
     "3. title: Update wording only if a candidate clearly improves accuracy.\n",
 );
@@ -375,8 +375,8 @@ fn strip_trailing_commas(s: &str) -> String {
     String::from_utf8(out).expect("strip_trailing_commas 不破坏 UTF-8 合法性")
 }
 
-/// Python 对位 `_extract_first_json`：提取首个完整合法的 JSON 对象；`require_key` Some 时要求含该键（大小写不敏感）。
-fn extract_first_json(text: &str, require_key: Option<&str>) -> Option<Map<String, Value>> {
+/// 提取首个包含 title 键的合法 JSON 对象。
+fn extract_first_json(text: &str) -> Option<Map<String, Value>> {
     let bytes = text.as_bytes();
     let text_len = bytes.len();
     let mut search_from = 0usize;
@@ -428,16 +428,6 @@ fn extract_first_json(text: &str, require_key: Option<&str>) -> Option<Map<Strin
             continue;
         };
         let candidate = &text[start..=end];
-        if require_key.is_none() {
-            // Python 对位 require_key=None：只做直接解析，失败即继续搜索
-            if let Some(Value::Object(m)) = parse_loose_json(candidate) {
-                return Some(m);
-            }
-            // （brace 锚定的合法 JSON 必为对象，非对象分支不可达）
-            search_from = end + 1;
-            continue;
-        }
-        // Python 对位：直接解析失败 → 尾逗号修复后重试 → 仍失败继续搜索
         let obj = match parse_loose_json(candidate) {
             Some(o) => o,
             None => match parse_loose_json(&strip_trailing_commas(candidate)) {
@@ -448,9 +438,8 @@ fn extract_first_json(text: &str, require_key: Option<&str>) -> Option<Map<Strin
                 }
             },
         };
-        // Python 对位 `isinstance(obj, dict) and any(k.lower() == require_key for k in obj)`
         match obj {
-            Value::Object(m) if m.keys().any(|k| k.to_lowercase() == require_key.unwrap()) => {
+            Value::Object(m) if m.keys().any(|k| k.to_lowercase() == "title") => {
                 return Some(m);
             }
             // 非 dict（不可达）或缺 require_key：跳过该候选继续搜索
@@ -470,7 +459,7 @@ fn parse_ai_response(raw: &str) -> Result<Map<String, Value>, AiError> {
     if let Some(Value::Object(m)) = parse_loose_json(raw) {
         return Ok(m);
     }
-    if let Some(m) = extract_first_json(raw, Some("title")) {
+    if let Some(m) = extract_first_json(raw) {
         return Ok(m);
     }
     debug!("原始内容: {}...", raw.chars().take(200).collect::<String>());
@@ -655,9 +644,7 @@ fn get_ci<'a>(data: &'a Map<String, Value>, key: &str) -> Option<&'a Value> {
 
 /// Python 对位 `data.get(key) or _get_ci(data, key) or ""` 的真值链取值；全空返回 None。
 fn data_field<'a>(data: &'a Map<String, Value>, key: &str) -> Option<&'a Value> {
-    data.get(key)
-        .filter(|v| py_truthy(v))
-        .or_else(|| get_ci(data, key).filter(|v| py_truthy(v)))
+    get_ci(data, key).filter(|v| py_truthy(v))
 }
 
 /// Python 对位 `str(v).strip()`（真值链取值 + 剥空白）。
@@ -1290,8 +1277,14 @@ fn refine_round(
             }
             // 格式错误：立即重试一次
             Err(AiError::Format(_)) | Err(AiError::TitleEmpty) => continue,
-            Err(_) => {
-                // 第二轮失败沿用首轮
+            Err(e) => {
+                warn!(
+                    "二轮修订失败，沿用首轮结果 ({}): {e}",
+                    std::path::Path::new(video_path)
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_else(|| video_path.to_string())
+                );
                 let mut r = result;
                 r.recalled = candidates.len() as i64;
                 r.recalled_keywords = keywords;
@@ -1511,10 +1504,7 @@ mod tests {
     #[test]
     fn test_basic() {
         assert_json(
-            extract_first_json(
-                "prefix {\"title\": \"x\", \"tags\": []} suffix",
-                Some("title"),
-            ),
+            extract_first_json("prefix {\"title\": \"x\", \"tags\": []} suffix"),
             json!({"title": "x", "tags": []}),
         );
     }
@@ -1523,7 +1513,7 @@ mod tests {
     #[test]
     fn test_require_key_filter() {
         assert_json(
-            extract_first_json("{\"foo\":1} {\"title\":\"x\"}", Some("title")),
+            extract_first_json("{\"foo\":1} {\"title\":\"x\"}"),
             json!({"title": "x"}),
         );
     }
@@ -1531,26 +1521,14 @@ mod tests {
     /// Python 测试直译：TestExtractFirstJson::test_no_json
     #[test]
     fn test_no_json() {
-        assert!(extract_first_json("no json here", Some("title")).is_none());
-    }
-
-    /// Python 测试直译：TestExtractFirstJson::test_require_key_none
-    #[test]
-    fn test_require_key_none() {
-        assert_json(extract_first_json("{\"a\":1}", None), json!({"a": 1}));
-    }
-
-    /// Python 测试直译：TestExtractFirstJson::test_require_key_none_invalid_skipped
-    #[test]
-    fn test_require_key_none_invalid_skipped() {
-        assert!(extract_first_json("{a: 1}", None).is_none());
+        assert!(extract_first_json("no json here").is_none());
     }
 
     /// Python 测试直译：TestExtractFirstJson::test_nested
     #[test]
     fn test_nested() {
         assert_json(
-            extract_first_json("{\"title\":\"x\",\"inner\":{\"a\":1}}", Some("title")),
+            extract_first_json("{\"title\":\"x\",\"inner\":{\"a\":1}}"),
             json!({"title": "x", "inner": {"a": 1}}),
         );
     }
@@ -1560,7 +1538,7 @@ mod tests {
     fn test_unmatched_brace_skipped() {
         // 首个 { 未配对闭合（正文中的孤立字符），应继续搜索后面的合法 JSON
         assert_json(
-            extract_first_json("broken { text {\"title\": \"x\"}", Some("title")),
+            extract_first_json("broken { text {\"title\": \"x\"}"),
             json!({"title": "x"}),
         );
     }
@@ -1568,14 +1546,14 @@ mod tests {
     /// Python 测试直译：TestExtractFirstJson::test_unmatched_brace_only
     #[test]
     fn test_unmatched_brace_only() {
-        assert!(extract_first_json("stray { only", Some("title")).is_none());
+        assert!(extract_first_json("stray { only").is_none());
     }
 
     /// Python 测试直译：TestExtractFirstJson::test_trailing_commas
     #[test]
     fn test_trailing_commas() {
         assert_json(
-            extract_first_json("{\"title\": \"x\", \"tags\": [\"a\", ], }", Some("title")),
+            extract_first_json("{\"title\": \"x\", \"tags\": [\"a\", ], }"),
             json!({"title": "x", "tags": ["a"]}),
         );
     }
@@ -1585,7 +1563,7 @@ mod tests {
     fn test_trailing_comma_inside_string_kept() {
         // 字符串内部的 ",}" 不能被尾随逗号清理误伤
         assert_json(
-            extract_first_json("{\"title\": \"a,}\", \"tags\": [],}", Some("title")),
+            extract_first_json("{\"title\": \"a,}\", \"tags\": [],}"),
             json!({"title": "a,}", "tags": []}),
         );
     }
@@ -1596,7 +1574,7 @@ mod tests {
         // 字符串值内未转义的换行（strict=False 容忍）
         let raw = "{\"title\": \"x\", \"plot\": \"a\nb\"}";
         assert_json(
-            extract_first_json(raw, Some("title")),
+            extract_first_json(raw),
             json!({"title": "x", "plot": "a\nb"}),
         );
     }
@@ -1606,7 +1584,7 @@ mod tests {
     fn test_title_key_case_insensitive() {
         // 模型偶尔输出 Title / TITLE 变体，提取时应接受
         assert_json(
-            extract_first_json("{\"Title\": \"x\", \"tags\": []}", Some("title")),
+            extract_first_json("{\"Title\": \"x\", \"tags\": []}"),
             json!({"Title": "x", "tags": []}),
         );
     }

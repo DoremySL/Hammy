@@ -122,14 +122,12 @@ pub fn norm_device(value: &str) -> &'static str {
     }
 }
 
-/// Python 对位 `_repo_dir`：模型目录（作者/仓库 布局）。
+/// 模型目录（作者/仓库 布局）。
 pub fn repo_dir() -> PathBuf {
-    // Python: MODEL_DIR / "DoremySL" / EMBED_REPO.split("/", 1)[1]
-    let name = EMBED_REPO
-        .split_once('/')
-        .map(|(_, n)| n)
-        .unwrap_or(EMBED_REPO);
-    model_dir().join("DoremySL").join(name)
+    match EMBED_REPO.split_once('/') {
+        Some((owner, name)) => model_dir().join(owner).join(name),
+        None => model_dir().join(EMBED_REPO),
+    }
 }
 
 /// Python 对位 `variant_complete`：所选设备的全部文件齐备。
@@ -201,11 +199,9 @@ pub fn get_status() -> Value {
         "model_exists": variant.is_some(),
         "ready": venv_ok && variant.is_some(),
         "dir_path": ort_dir().to_string_lossy(),
-        "model_dir_path": model_dir().to_string_lossy(),
         "worker_running": is_worker_alive(),
         "variant": variant.unwrap_or(""),
         "ort_flavor": flavor,
-        "device_match": variant.is_some() && !flavor.is_empty() && variant == Some(flavor.as_str()),
         "model_title": EMBED_TITLE,
         "repo": EMBED_REPO,
     })
@@ -675,8 +671,7 @@ pub fn remove_ort_embedding() -> Value {
             return json!({"ok": false, "error": format!("删除失败: {e}")});
         }
     }
-    // Python try/except：复位配置失败静默
-    let _ = update_config(|c| {
+    if let Err(e) = update_config(|c| {
         let exp = c
             .entry("experimental".to_string())
             .or_insert_with(|| json!({}));
@@ -685,7 +680,9 @@ pub fn remove_ort_embedding() -> Value {
             m.insert("rag_vec_device".to_string(), json!(""));
         }
         Mutate::Modified
-    });
+    }) {
+        eprintln!("[ort_embedding] 重置向量检索配置失败: {e}");
+    }
     json!({
         "ok": true,
         "message": if existed {
@@ -934,9 +931,10 @@ impl OrtEmbedBackend {
                 let mut g = p.stdin.lock().unwrap_or_else(|e| e.into_inner());
                 match g.as_mut() {
                     Some(w) => {
-                        let line = serde_json::to_string(req)
-                            .map_err(|e| e.to_string())
-                            .unwrap_or_default();
+                        let line = match serde_json::to_string(req) {
+                            Ok(s) => s,
+                            Err(e) => return Err(format!("worker 请求序列化失败: {e}")),
+                        };
                         w.write_all(line.as_bytes())
                             .and_then(|_| w.write_all(b"\n"))
                             .and_then(|_| w.flush())
@@ -987,9 +985,11 @@ impl OrtEmbedBackend {
                             return Ok(ev);
                         }
                         if let Some(cb) = on_event {
-                            // Python try/except 包裹回调
-                            let _ =
-                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cb(&ev)));
+                            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cb(&ev)))
+                                .is_err()
+                            {
+                                eprintln!("[ort_embedding] on_event 异常");
+                            }
                         }
                     }
                     Ok(None) => {
@@ -1213,8 +1213,8 @@ def _load(model_path: Path, device: str):
         with contextlib.redirect_stdout(sys.stderr):
             try:
                 ort.preload_dlls()
-            except Exception:
-                pass
+            except Exception as e:
+                sys.stderr.write(f"[ort_embed_worker] preload_dlls 失败: {e}\n")
     so = ort.SessionOptions()
     so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
     providers = (["CUDAExecutionProvider", "CPUExecutionProvider"]
@@ -1382,7 +1382,7 @@ if __name__ == "__main__":
     except Exception as e:
         try:
             _emit({"event": "error", "message": f"worker 异常退出: {e}"})
-        except Exception:
+        except OSError:
             pass
         sys.exit(1)
 "#;
@@ -1413,7 +1413,6 @@ pub fn get_rag_vec_status(exp: Option<&Value>) -> Value {
         .get("rag_vec_enabled")
         .map(|v| truthy(Some(v)))
         .unwrap_or(false));
-    // Python 对位：缺省键各自取默认值参与转换；任一转换失败双双回落 (0.45, 20)
     let th_raw = exp
         .get("rag_vec_threshold")
         .cloned()
@@ -1422,11 +1421,9 @@ pub fn get_rag_vec_status(exp: Option<&Value>) -> Value {
         .get("rag_vec_top_n")
         .cloned()
         .unwrap_or_else(|| json!(20));
-    let (threshold, top_n) = safe_float_opt(Some(&th_raw))
-        .zip(safe_int_opt(Some(&tn_raw)))
-        .unwrap_or((0.45, 20));
+    let threshold = safe_float_opt(Some(&th_raw)).unwrap_or(0.45);
+    let top_n = safe_int_opt(Some(&tn_raw)).unwrap_or(20);
     status["cfg"] = json!({
-        "device": exp.get("rag_vec_device").and_then(Value::as_str).unwrap_or(""),
         "threshold": threshold,
         "top_n": top_n,
     });
@@ -1590,7 +1587,7 @@ mod tests {
     /// WORKER_SCRIPT_SRC 与 Python 仓库文件逐字节一致（MD5 锁定，防止手抄漂移）。
     #[test]
     fn worker_script_matches_python_source() {
-        const GOLDEN_MD5: &str = "04e264de10d2047a33c1a7b01c807df3";
+        const GOLDEN_MD5: &str = "c117cb22b7ab09cbfff3fbd31c74e89c";
         let mut h = md5::Md5::new();
         h.update(WORKER_SCRIPT_SRC.as_bytes());
         assert_eq!(format!("{:x}", h.finalize()), GOLDEN_MD5);
@@ -1736,11 +1733,9 @@ mod tests {
                 "model_exists",
                 "ready",
                 "dir_path",
-                "model_dir_path",
                 "worker_running",
                 "variant",
                 "ort_flavor",
-                "device_match",
                 "model_title",
                 "repo",
             ]
@@ -1750,14 +1745,9 @@ mod tests {
         assert_eq!(st["model_exists"], false);
         assert_eq!(st["ready"], false);
         assert_eq!(st["dir_path"], ort_dir().to_string_lossy().to_string());
-        assert_eq!(
-            st["model_dir_path"],
-            model_dir().to_string_lossy().to_string()
-        );
         assert_eq!(st["worker_running"], false);
         assert_eq!(st["variant"], "");
         assert_eq!(st["ort_flavor"], "");
-        assert_eq!(st["device_match"], false);
         assert_eq!(st["model_title"], "EmbeddingGemma-300m");
         assert_eq!(st["repo"], "DoremySL/embeddinggemma-300m-ort");
 
@@ -1778,7 +1768,6 @@ mod tests {
         assert_eq!(st["ready"], true);
         assert_eq!(st["variant"], "cpu");
         assert_eq!(st["ort_flavor"], "cpu");
-        assert_eq!(st["device_match"], true);
     }
 
     // ── _items_hash / _embed_text 黄金串 ──
