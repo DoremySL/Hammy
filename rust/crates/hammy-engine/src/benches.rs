@@ -157,7 +157,7 @@ fn bench_preprocess() {
     let t = Instant::now();
     let mut alive = 0usize;
     for b in &bufs {
-        if preprocess_frame_signature(b).is_some() {
+        if preprocess_frame_signature(b, None).is_some() {
             alive += 1;
         }
     }

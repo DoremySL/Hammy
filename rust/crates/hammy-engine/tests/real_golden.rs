@@ -183,7 +183,7 @@ fn golden_videos() {
         );
 
         // ── 抽帧（ts/尺寸逐帧比对；未裁剪帧 md5 字节级，裁剪帧字节依赖编码器不比）──
-        let (_info2, frames) = probe_and_extract_keyframes(&vp_str, &cfg, &stop, None, &ctx)
+        let (_info2, frames) = probe_and_extract_keyframes(&vp_str, &cfg, &stop, &ctx)
             .expect("probe_and_extract");
         let theirs_frames = entry["frames"].as_array().unwrap();
         assert_eq!(

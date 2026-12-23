@@ -908,7 +908,7 @@ pub fn extract_frames_for_tagger(
         Some(c) => c.clone(),
         None => video_sampling_config(),
     };
-    let (_, frames) = probe_and_extract_point_keyframes(video_path, &cfg, stop, None, ctx)?;
+    let (_, frames) = probe_and_extract_point_keyframes(video_path, &cfg, stop, ctx)?;
     Ok(per_point_frames(&frames)
         .into_iter()
         .map(|f| f.b64.clone())

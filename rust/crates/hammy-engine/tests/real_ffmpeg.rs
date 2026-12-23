@@ -51,7 +51,7 @@ fn real_probe_and_extract_mp4() {
     let cfg = Config::default();
     let stop = AtomicCancel::new();
     let (meta, frames) =
-        probe_and_extract_keyframes(&path.to_string_lossy(), &cfg, &stop, None, &ctx)
+        probe_and_extract_keyframes(&path.to_string_lossy(), &cfg, &stop, &ctx)
             .expect("probe_and_extract_keyframes 失败");
     println!("duration={}s size={}", meta.duration, meta.size);
     println!(
@@ -79,8 +79,7 @@ fn real_probe_and_extract_mp4() {
 
 #[test]
 #[ignore]
-fn real_weak_container_rejected() {
-    // 弱索引容器（未转封装）不进抽取：返回元数据 + 空帧
+fn real_slow_container_select() {
     let path = test_video("hammy_bench 多种编码与容器/batch_01.ts");
     if !path.exists() {
         eprintln!("测试视频缺失，跳过");
@@ -96,11 +95,10 @@ fn real_weak_container_rejected() {
         &path.to_string_lossy(),
         &Config::default(),
         &stop,
-        None,
         &ctx,
     )
     .expect("probe_and_extract_keyframes 失败");
     println!("duration={} frames={}", meta.duration, frames.len());
     assert!(meta.duration > 0.0);
-    assert!(frames.is_empty(), "弱索引容器应明确失败（0 帧）");
+    assert!(!frames.is_empty(), "慢速容器单遍 select 应抽到帧");
 }

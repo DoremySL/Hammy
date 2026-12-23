@@ -357,7 +357,7 @@ impl FrameProducer {
 
     /// 抽帧 worker 主体：抽帧 → 写入上下文 → frames 阶段终态；Python 对位 `_extract_ctx`。
     fn extract_ctx(&self, ctx: &Arc<TaskContext>, vctx: &VideoCtx) {
-        let r = probe_and_extract_keyframes(&ctx.vp, &self.config, self.stop.as_ref(), None, vctx);
+        let r = probe_and_extract_keyframes(&ctx.vp, &self.config, self.stop.as_ref(), vctx);
         match r {
             Ok((info, frames)) => {
                 // Python 对位 `ctx.info = info or {}`

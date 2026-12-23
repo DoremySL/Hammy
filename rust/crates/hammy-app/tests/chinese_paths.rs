@@ -157,7 +157,7 @@ fn collect_probe_extract_rename_nfo_chinese() {
         ..Config::default()
     };
     let (info, frames) =
-        probe_and_extract_keyframes(&vp_str, &cfg, &stop, None, &ctx).expect("中文路径抽帧");
+        probe_and_extract_keyframes(&vp_str, &cfg, &stop, &ctx).expect("中文路径抽帧");
     assert!(info.duration > 0.0, "duration: {}", info.duration);
     assert!(!frames.is_empty(), "抽帧数: {}", frames.len());
     // 点位语义：帧带点位索引
