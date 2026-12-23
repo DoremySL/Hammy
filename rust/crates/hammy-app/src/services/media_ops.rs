@@ -12,11 +12,9 @@ use hammy_engine::utils::{normcase_normpath, path_exists, to_long_path};
 
 use crate::services::config_store;
 use crate::services::discovery;
-use crate::services::workspace_paths::{
-    stable_id, tagger_tags_file, thumb_dir, transcribe_srt_dir, transcribe_transcripts_file,
-};
+use crate::services::workspace_paths::{stable_id, thumb_dir, transcribe_srt_dir};
 use crate::services::workspace_store::{
-    append_history_entry, get_history_by_id, read_json, remove_adhoc, update_adhoc_path, write_json,
+    append_history_entry, get_history_by_id, get_history_nfo, remove_adhoc, update_adhoc_path,
 };
 
 /// Python `os.path.dirname` 对位（取目录部分；无父目录返回 ""）。
@@ -101,12 +99,14 @@ pub fn export_to_folder(items: &[Value], dest: &str, with_nfo: bool) -> Value {
                         nfo_exported = true;
                     }
                 }
-                // 其次：从缓存复制
+                // 其次：从数据库导出 NFO
                 if !nfo_exported && !vid.is_empty() {
-                    let cached = crate::services::workspace_paths::nfo_path(vid);
-                    if cached.exists() {
+                    let xml = get_history_nfo(vid);
+                    if !xml.is_empty() {
                         let nfo_target = target.with_extension("nfo");
-                        if std::fs::copy(to_long_path(&cached), to_long_path(&nfo_target)).is_ok() {
+                        if hammy_engine::nfo::write_nfo_xml(&nfo_target.to_string_lossy(), &xml)
+                            .is_ok()
+                        {
                             nfo_exported = true;
                         }
                     }
@@ -568,19 +568,8 @@ fn sync_after_manual_rename(vid: &str, old_path: &str, new_path: &str) {
     if srt.exists() {
         let _ = std::fs::rename(&srt, transcribe_srt_dir().join(format!("{new_vid}.srt")));
     }
-    for fpath in [transcribe_transcripts_file(), tagger_tags_file()] {
-        let data = read_json(&fpath, json!({}));
-        let is_dict = data.is_object();
-        let has_old = data.get(&old_vid).is_some();
-        if is_dict && has_old {
-            let mut data = data;
-            if let Some(obj) = data.as_object_mut() {
-                let v = obj.remove(&old_vid).unwrap_or(Value::Null);
-                obj.insert(new_vid.clone(), v);
-            }
-            let _ = write_json(&fpath, &data);
-        }
-    }
+    crate::services::transcribe::rename_transcript_vid(&old_vid, &new_vid);
+    crate::services::tagger::rename_tagger_vid(&old_vid, &new_vid);
 }
 
 #[cfg(test)]
@@ -732,33 +721,29 @@ mod tests {
         let srt_dir = transcribe_srt_dir();
         std::fs::create_dir_all(&srt_dir).unwrap();
         std::fs::write(srt_dir.join(format!("{old_vid}.srt")), b"s").unwrap();
-        crate::services::workspace_store::write_json(
-            &transcribe_transcripts_file(),
-            &json!({old_vid.clone(): {"language": "ja"}}),
-        )
+        crate::services::transcribe::save_transcript_records(&[(
+            old_vid.clone(),
+            "ja".to_string(),
+            String::new(),
+        )])
         .unwrap();
-        crate::services::workspace_store::write_json(
-            &tagger_tags_file(),
-            &json!({old_vid.clone(): {"character_tags": []}}),
-        )
-        .unwrap();
+        let mut tag_res = serde_json::Map::new();
+        tag_res.insert(old_vid.clone(), json!({"character_tags": []}));
+        crate::services::tagger::save_tag_results(&tag_res).unwrap();
         crate::services::workspace_store::add_adhoc_files(&[old.to_string_lossy().to_string()])
             .unwrap();
 
-        // vid 传空 → old_vid 回落 stable_id(old_path)，与预置缓存键一致
         sync_after_manual_rename("", &old.to_string_lossy(), &new.to_string_lossy());
 
         assert!(!thumb_dir().join(format!("{old_vid}.jpg")).exists());
         assert!(thumb_dir().join(format!("{new_vid}.jpg")).exists());
         assert!(!srt_dir.join(format!("{old_vid}.srt")).exists());
         assert!(srt_dir.join(format!("{new_vid}.srt")).exists());
-        let tr =
-            crate::services::workspace_store::read_json(&transcribe_transcripts_file(), json!({}));
-        assert!(tr.get(&old_vid).is_none());
-        assert_eq!(tr[&new_vid]["language"], json!("ja"));
-        let tags = crate::services::workspace_store::read_json(&tagger_tags_file(), json!({}));
-        assert!(tags.get(&old_vid).is_none());
-        assert!(tags.get(&new_vid).is_some());
+        let tr = crate::services::transcribe::load_transcript_map(None);
+        assert!(!tr.contains_key(&old_vid));
+        assert_eq!(tr.get(&new_vid).map(|x| x.0.as_str()), Some("ja"));
+        assert!(crate::services::tagger::load_tagger_entry(&old_vid).is_none());
+        assert!(crate::services::tagger::load_tagger_entry(&new_vid).is_some());
         let manifest = crate::services::workspace_store::load_manifest();
         assert_eq!(manifest["adhoc_files"][0], json!(new.to_string_lossy()));
         let _ = std::fs::remove_dir_all(&ws_root);

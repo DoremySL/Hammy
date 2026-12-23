@@ -1,17 +1,16 @@
-"""添加源时扫描带 hammy 标记的 NFO，重建 history 与 NFO 缓存。"""
+"""添加源时扫描带 hammy 标记的 NFO，重建 history 与 NFO 数据。"""
 from __future__ import annotations
 
 import codecs
 import os
 import re
-import shutil
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set
 from xml.etree import ElementTree as ET
 
-from .workspace_paths import NFO_DIR, stable_id
-from .workspace_store import append_history_entry, load_history
+from .workspace_paths import stable_id
+from .workspace_store import append_history_entry, load_history_paths
 from batch_rename.collector import is_video_file
 from batch_rename.utils import norm_path, to_long_path
 
@@ -117,10 +116,10 @@ def _parse_marker(nfo_path: str) -> Optional[Any]:
     thumb_time = (marker_el.findtext("thumb_time") or "").strip()
     if not _THUMB_TIME_RE.fullmatch(thumb_time):
         thumb_time = ""
-    return {"status": status, "processed_at": processed_at, "thumb_time": thumb_time}, root
+    return {"status": status, "processed_at": processed_at, "thumb_time": thumb_time}, root, data.decode("utf-8")
 
 
-def _build_entry(video_path: str, marker: Dict[str, Any], root: ET.Element) -> Dict[str, Any]:
+def _build_entry(video_path: str, marker: Dict[str, Any], root: ET.Element, nfo_xml: str = "") -> Dict[str, Any]:
     """由 NFO 标准元素 + 标记块重建 history 条目。"""
     original_name = (root.findtext("originaltitle") or "").strip()
     width = (root.findtext("fileinfo/streamdetails/video/width") or "").strip()
@@ -150,18 +149,11 @@ def _build_entry(video_path: str, marker: Dict[str, Any], root: ET.Element) -> D
             "codec": (root.findtext("fileinfo/streamdetails/video/codec") or "").strip(),
         },
         "processed_at": marker["processed_at"],
+        "nfo_xml": nfo_xml,
     }
     if marker["thumb_time"]:
         entry["thumb_time"] = marker["thumb_time"]
     return entry
-
-
-def _cache_nfo(nfo_path: str, vid: str) -> None:
-    try:
-        NFO_DIR.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(to_long_path(nfo_path), to_long_path(str(NFO_DIR / f"{vid}.nfo")))
-    except OSError:
-        pass
 
 
 def import_from_sources(paths: List[str]) -> Dict[str, int]:
@@ -169,11 +161,11 @@ def import_from_sources(paths: List[str]) -> Dict[str, int]:
     counts = {"imported": 0, "skipped_dup": 0, "skipped_no_video": 0, "skipped_bad": 0}
     known_ids: Set[str] = set()
     known_new_paths: Set[str] = set()
-    for e in load_history().get("entries", []):
-        if e.get("id"):
-            known_ids.add(e["id"])
-        if e.get("new_path"):
-            known_new_paths.add(norm_path(e["new_path"]))
+    for vid, _, _, new_p in load_history_paths():
+        if vid:
+            known_ids.add(vid)
+        if new_p:
+            known_new_paths.add(norm_path(new_p))
 
     stem_maps: Dict[str, Dict[str, List[str]]] = {}
     for path in paths:
@@ -182,7 +174,7 @@ def import_from_sources(paths: List[str]) -> Dict[str, int]:
             if parsed is None:
                 counts["skipped_bad"] += 1
                 continue
-            marker, root = parsed
+            marker, root, nfo_xml = parsed
             directory = str(Path(nfo_path).parent)
             if directory not in stem_maps:
                 stem_maps[directory] = _stem_video_map(directory)
@@ -195,8 +187,7 @@ def import_from_sources(paths: List[str]) -> Dict[str, int]:
             if vid in known_ids or norm_path(video_path) in known_new_paths:
                 counts["skipped_dup"] += 1
                 continue
-            append_history_entry(_build_entry(video_path, marker, root))
-            _cache_nfo(nfo_path, vid)
+            append_history_entry(_build_entry(video_path, marker, root, nfo_xml))
             known_ids.add(vid)
             known_new_paths.add(norm_path(video_path))
             counts["imported"] += 1

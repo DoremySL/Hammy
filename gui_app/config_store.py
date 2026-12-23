@@ -40,8 +40,6 @@ def _default_config() -> Dict[str, Any]:
         "active_prompt_id": "default",
         "prompt_language": "zh",
         "theme": "",
-        # NFO 输出设置项已移除（默认手动导出）；自动导出功能暂留，后续改造
-        "nfo_auto_export": False,
         "animation_enabled": True,
         "experimental": {},
         "debug_log": False,

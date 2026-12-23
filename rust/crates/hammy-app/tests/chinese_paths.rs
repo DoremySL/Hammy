@@ -178,18 +178,16 @@ fn collect_probe_extract_rename_nfo_chinese() {
         .contains("太空漫游"));
 
     // NFO 写入（中文目录）
-    hammy_engine::nfo::write_nfo(
-        &new_path,
+    let xml = hammy_engine::nfo::build_nfo_xml(
         "太空漫游",
         "中文剧情简介",
         &["科幻".to_string()],
         &json!({"duration": info.duration}),
         "测试 视频 甲.mp4",
-        None,
-        None,
         "ok",
     );
     let nfo = Path::new(&new_path).with_extension("nfo");
+    hammy_engine::nfo::write_nfo_xml(nfo.to_string_lossy().as_ref(), &xml).unwrap();
     assert!(nfo.is_file(), "NFO: {}", nfo.display());
     let nfo_text = fs::read_to_string(&nfo).unwrap();
     assert!(nfo_text.contains("太空漫游"));
@@ -226,16 +224,16 @@ fn workspace_store_history_thumbs_chinese() {
     let got = hammy_app::services::workspace_store::get_history_by_id(&vid).unwrap();
     assert_eq!(got["title"], "中文标题");
 
-    // read_json_cached mtime 缓存（中文路径）
-    let cached = hammy_app::services::workspace_store::read_json_cached(
-        &hammy_app::services::workspace_paths::history_file(),
-    );
-    assert!(!cached["entries"].as_array().unwrap().is_empty());
-
     // config 读写（中文工作区根）
     hammy_app::services::config_store::save_config(&json!({"theme": "dark"})).unwrap();
     let cfg = hammy_app::services::config_store::load_config().unwrap();
     assert_eq!(cfg["theme"], "dark");
+
+    // read_json_cached mtime 缓存（中文路径）
+    let cached = hammy_app::services::workspace_store::read_json_cached(
+        &hammy_app::services::workspace_paths::config_file(),
+    );
+    assert_eq!(cached["theme"], "dark");
 
     // 缩略图：中文路径视频 ffmpeg 抽帧直出 + 缓存帧路径直出
     //（生产在 main.rs 启动时 ensure_workspace；测试对齐）
@@ -277,12 +275,11 @@ fn transcribe_srt_export_chinese_paths() {
     let vid = hammy_app::services::workspace_paths::stable_id("视频库/视频 甲.mp4");
     let srt_body = "1\r\n00:00:00,000 --> 00:00:02,000\r\n你好，世界。\r\n";
     fs::write(srt_dir.join(format!("{vid}.srt")), srt_body).unwrap();
-    let ts_file = hammy_app::services::workspace_paths::transcribe_transcripts_file();
-    fs::create_dir_all(ts_file.parent().unwrap()).unwrap();
-    fs::write(
-        &ts_file,
-        json!({vid.clone(): {"language": "zh", "model": "whisper-turbo"}}).to_string(),
-    )
+    hammy_app::services::transcribe::save_transcript_records(&[(
+        vid.clone(),
+        "zh".to_string(),
+        "whisper-turbo".to_string(),
+    )])
     .unwrap();
 
     // 导出字幕到中文视频目录（export_srt 的 copy 路径）
@@ -325,25 +322,21 @@ fn tagger_paths_and_store_chinese() {
     );
 
     // 标签存储（中文工作区 + 中文标签名 + general 段）
-    let tags_file = hammy_app::services::workspace_paths::tagger_tags_file();
-    fs::create_dir_all(tags_file.parent().unwrap()).unwrap();
-    fs::write(
-        &tags_file,
+    let mut results = serde_json::Map::new();
+    results.insert(
+        "vid1".to_string(),
         json!({
-            "vid1": {
-                "character_tags": [{"name": "初音ミク", "score": 0.9}],
-                "ip_tags": [{"name": "ボーカロイド", "score": 0.95}],
-                "general_tags": [
-                    {"name": "1girl", "score": 0.8},
-                    {"name": "solo", "score": 0.7},
-                    {"name": "long_hair", "score": 0.6}
-                ],
-                "category": "2d"
-            }
-        })
-        .to_string(),
-    )
-    .unwrap();
+            "character_tags": [{"name": "初音ミク", "score": 0.9}],
+            "ip_tags": [{"name": "ボーカロイド", "score": 0.95}],
+            "general_tags": [
+                {"name": "1girl", "score": 0.8},
+                {"name": "solo", "score": 0.7},
+                {"name": "long_hair", "score": 0.6}
+            ],
+            "category": "2d"
+        }),
+    );
+    hammy_app::services::tagger::save_tag_results(&results).unwrap();
     let r = hammy_app::services::tagger::get_tagger_tags("vid1");
     assert_eq!(r["ok"], true);
     assert_eq!(r["character_tags"][0]["name"], "初音ミク");

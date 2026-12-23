@@ -5,9 +5,7 @@ use std::time::Instant;
 use serde_json::json;
 
 use crate::services::workspace_paths::set_workspace_root_for_tests;
-use crate::services::workspace_store::{
-    append_history_entry, begin_batch, flush_batch, reset_for_tests,
-};
+use crate::services::workspace_store::{append_history_entry, reset_for_tests};
 
 /// 确定性伪随机数（LCG）。
 fn lcg(seed: &mut u64) -> u64 {
@@ -44,7 +42,6 @@ fn bench_history_append() {
     for i in 0..2000u64 {
         append_history_entry(&hist_entry(i, &mut seed)).unwrap();
     }
-    begin_batch();
     let t = Instant::now();
     let mut s2 = seed;
     for i in 2000..2500u64 {
@@ -52,7 +49,6 @@ fn bench_history_append() {
         append_history_entry(&e).unwrap();
     }
     let ms = t.elapsed().as_secs_f64() * 1000.0;
-    let _ = flush_batch(false);
     println!("bench_history_append(500 条入 2000 条库): {ms:.1} ms");
     let _ = std::fs::remove_dir_all(&dir);
 }

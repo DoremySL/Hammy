@@ -19,6 +19,7 @@ pub mod ort_embedding;
 pub mod prompts;
 pub mod rename_aux;
 pub mod similar;
+pub mod sqlite_util;
 pub mod srt_translate;
 pub mod tagger;
 #[cfg(test)]

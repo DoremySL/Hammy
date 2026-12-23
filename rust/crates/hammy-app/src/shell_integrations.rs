@@ -263,8 +263,13 @@ fn import_term_library_cmd(app: &AppHandle) -> Result<Value, String> {
 
 /// `export_term_library` 命令体（Python config_presets.py 对位）。
 fn export_term_library_cmd(app: &AppHandle, args: &[Value]) -> Result<Value, String> {
-    // 已知名参数错先于对话框报 Some(Err)（任务契约）
-    let items = args.first().cloned().ok_or("缺少 items 参数")?;
+    let items = match args.first() {
+        Some(v) if !v.is_null() => v.clone(),
+        _ => prompts::load_term_library()
+            .get("items")
+            .cloned()
+            .unwrap_or_else(|| json!([])),
+    };
     let picked = file_dialog(app)
         .set_directory(initial_dir())
         .set_file_name("term_library.json")

@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
-use serde_json::{json, Value};
+use serde_json::json;
 
 use hammy_app::services::workspace_paths;
 use hammy_app::services::workspace_store;
@@ -60,14 +60,8 @@ fn setup(tag: &str) -> (MutexGuard<'static, ()>, TempWs) {
     (guard, TempWs(root))
 }
 
-/// Python setUp 的 `hist_file.write_text(json.dumps({"entries": []}))`。
 fn seed_history() {
-    fs::write(workspace_paths::history_file(), "{\"entries\": []}").unwrap();
-}
-
-fn read_disk() -> Value {
-    let text = fs::read_to_string(workspace_paths::history_file()).unwrap();
-    serde_json::from_str(&text).unwrap()
+    workspace_store::save_history(&json!({"entries": []})).unwrap();
 }
 
 // ═══ test_workspace_store.py 直译 ══════════════════════════════
@@ -122,57 +116,27 @@ fn test_different_id_not_deduped() {
 }
 
 #[test]
-fn test_batch_mode_defers_write() {
-    let (_g, _ws) = setup("batch_mode_defers_write");
+fn test_append_preserves_nfo_xml_when_omitted() {
+    let (_g, _ws) = setup("preserve_nfo_xml");
     seed_history();
-    workspace_store::begin_batch();
-    workspace_store::append_history_entry(
-        &json!({"id": "b1", "original_path": "/v/2.mp4", "status": "ok"}),
-    )
+    workspace_store::append_history_entry(&json!({
+        "id": "n1",
+        "original_path": "/v/1.mp4",
+        "status": "ok",
+        "nfo_xml": "<movie><title>原NFO</title></movie>",
+    }))
     .unwrap();
-    // 批量模式下磁盘未更新
-    assert_eq!(read_disk()["entries"].as_array().unwrap().len(), 0);
-    // 内存中已有
-    let h = workspace_store::load_history();
-    assert_eq!(h["entries"].as_array().unwrap().len(), 1);
-    // flush 后落盘
-    workspace_store::flush_batch(false).unwrap();
-    assert_eq!(read_disk()["entries"].as_array().unwrap().len(), 1);
-}
-
-#[test]
-fn test_flush_without_dirty_no_write() {
-    let (_g, _ws) = setup("flush_without_dirty_no_write");
-    seed_history();
-    workspace_store::begin_batch();
-    workspace_store::flush_batch(false).unwrap();
-    assert_eq!(read_disk()["entries"].as_array().unwrap().len(), 0);
-}
-
-#[test]
-fn test_batch_flush_keep_mode_persists_without_exiting() {
-    // 停止检查点语义：keep_mode 落盘后批量模式仍保持，
-    // 后续条目继续累积，最终由普通 flush_batch 收尾
-    let (_g, _ws) = setup("batch_flush_keep_mode");
-    seed_history();
-    workspace_store::begin_batch();
-    workspace_store::append_history_entry(
-        &json!({"id": "k1", "original_path": "/v/1.mp4", "status": "ok"}),
-    )
+    workspace_store::append_history_entry(&json!({
+        "id": "n1",
+        "original_path": "/v/1.mp4",
+        "status": "ok",
+        "title": "新标题",
+    }))
     .unwrap();
-    workspace_store::flush_batch(true).unwrap();
-    assert_eq!(read_disk()["entries"].as_array().unwrap().len(), 1);
-    // 仍是批量模式：k2 只进内存，磁盘不动
-    workspace_store::append_history_entry(
-        &json!({"id": "k2", "original_path": "/v/2.mp4", "status": "ok"}),
-    )
-    .unwrap();
-    assert_eq!(read_disk()["entries"].as_array().unwrap().len(), 1);
-    let h = workspace_store::load_history();
-    assert_eq!(h["entries"].as_array().unwrap().len(), 2);
-    // 最终 flush 退出批量模式并落盘
-    workspace_store::flush_batch(false).unwrap();
-    assert_eq!(read_disk()["entries"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        workspace_store::get_history_nfo("n1"),
+        "<movie><title>原NFO</title></movie>"
+    );
 }
 
 #[test]
@@ -192,31 +156,38 @@ fn test_remove_history_by_id() {
 
 #[test]
 fn test_clear_all_resets_history_manifest_and_cache_files() {
-    // 「清除全部」（clear_history/clear_thumbs/clear_nfo/clear_manifest/
-    // clear_probe/clear_similar 全开）落在 store 职责内的动作序列与断言。
     let (_g, ws) = setup("clear_all");
-    let probe = workspace_paths::probe_cache_file();
-    let similar = workspace_paths::similar_cache_file();
-    // _seed_caches：probe/similar 文件（只锁文件层效果，进程内热缓存不在本测试范围）
-    fs::write(&probe, "{\"k\": {\"mtime\": 1, \"size\": 2}}").unwrap();
-    fs::write(&similar, "{\"k\": {\"mode\": \"fast\"}}").unwrap();
+    let cache_db = workspace_paths::cache_db_file();
+    hammy_app::services::sqlite_util::with_db_tx(
+        &cache_db,
+        hammy_app::services::sqlite_util::CACHE_SCHEMA,
+        true,
+        |tx| {
+            tx.execute(
+                "INSERT INTO probe_cache (path_key, mtime, size, duration) VALUES ('k', 1, 2, 10)",
+                [],
+            )?;
+            tx.execute(
+                "INSERT INTO similar_cache (path_key, mode, mtime, size, windows_json)
+                 VALUES ('k', 'fast', 1, 2, '{}')",
+                [],
+            )?;
+            Ok(())
+        },
+    )
+    .unwrap();
     workspace_store::append_history_entry(
         &json!({"id": "a1", "original_path": "/v/1.mp4", "status": "ok"}),
     )
     .unwrap();
     workspace_store::add_root("C:/Videos").unwrap();
 
-    // clear_workspace_cache 的 store 侧动作：
-    workspace_store::save_history(&json!({"entries": []})).unwrap(); // clear_history
-    workspace_store::clear_sources().unwrap(); // clear_manifest
-    let _ = fs::remove_file(&probe); // discovery.clear_probe_cache 的文件效果
-    let _ = fs::remove_file(&similar); // SIMILAR_CACHE_FILE.unlink(missing_ok=True)
+    workspace_store::save_history(&json!({"entries": []})).unwrap();
+    workspace_store::clear_sources().unwrap();
+    hammy_app::services::sqlite_util::remove_db_files(&cache_db);
 
-    assert!(!probe.exists());
-    assert!(!similar.exists());
-    let hist: Value =
-        serde_json::from_str(&fs::read_to_string(workspace_paths::history_file()).unwrap())
-            .unwrap();
+    assert!(!cache_db.exists());
+    let hist = workspace_store::load_history();
     assert_eq!(hist.get("entries"), Some(&json!([])), "已处理记录已重置");
     let manifest = workspace_store::load_manifest();
     assert_eq!(manifest, json!({"roots": [], "adhoc_files": []}));
@@ -225,22 +196,28 @@ fn test_clear_all_resets_history_manifest_and_cache_files() {
 
 #[test]
 fn test_default_flags_keep_probe_and_similar_cache() {
-    // 默认不勾选 probe/similar（且 clear_history 等默认标志全关）时，
-    // 两文件与 history/manifest 一概不触碰。
     let (_g, _ws) = setup("clear_default_flags");
-    let probe = workspace_paths::probe_cache_file();
-    let similar = workspace_paths::similar_cache_file();
-    fs::write(&probe, "{\"k\": {\"mtime\": 1, \"size\": 2}}").unwrap();
-    fs::write(&similar, "{\"k\": {\"mode\": \"fast\"}}").unwrap();
+    let cache_db = workspace_paths::cache_db_file();
+    hammy_app::services::sqlite_util::with_db_tx(
+        &cache_db,
+        hammy_app::services::sqlite_util::CACHE_SCHEMA,
+        true,
+        |tx| {
+            tx.execute(
+                "INSERT INTO probe_cache (path_key, mtime, size, duration) VALUES ('k', 1, 2, 10)",
+                [],
+            )?;
+            Ok(())
+        },
+    )
+    .unwrap();
     workspace_store::append_history_entry(
         &json!({"id": "a1", "original_path": "/v/1.mp4", "status": "ok"}),
     )
     .unwrap();
     workspace_store::add_root("C:/Videos").unwrap();
 
-    // 全部标志为 False：clear_workspace_cache 不执行任何清除动作（store 侧零调用）
-    assert!(probe.exists());
-    assert!(similar.exists());
+    assert!(cache_db.exists());
     let h = workspace_store::load_history();
     assert_eq!(h["entries"].as_array().unwrap().len(), 1);
     let manifest = workspace_store::load_manifest();

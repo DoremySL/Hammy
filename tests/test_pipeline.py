@@ -162,7 +162,7 @@ class TestAIWorkerFailure(unittest.TestCase):
 
 
 class TestAIWorkerSuccess(unittest.TestCase):
-    """成功路径：重命名 + NFO 写入 + 回调 status=ok。"""
+    """成功路径：重命名 + 回调 status=ok。"""
 
     def test_success_rename_ok(self):
         worker, stats, _ = _make_worker()
@@ -174,37 +174,13 @@ class TestAIWorkerSuccess(unittest.TestCase):
         worker._on_file_done = _cb
         with mock.patch("batch_rename.pipeline.build_new_stem", return_value="新名"), \
              mock.patch("batch_rename.pipeline.rename_video",
-                        return_value=("C:/新名.mp4", "ok")), \
-             mock.patch("batch_rename.pipeline.write_nfo"):
+                        return_value=("C:/新名.mp4", "ok")):
             msg = worker._handle_success(
                 "C:/v.mp4", {"duration": 5.0}, "标题", "剧情", ["tag1"], 2)
 
         self.assertIn("v.mp4 -> 新名.mp4", msg)
         self.assertEqual(stats.ok, 1)
         self.assertEqual(calls, [("C:/新名.mp4", "ok", "标题", ["tag1"])])
-
-    def test_success_writes_nfo_with_namer(self):
-        """NFO 恒生成：缓存模式（nfo_target_dir + nfo_namer）下 nfo_name 透传。"""
-        cfg = Config(nfo_target_dir="C:/cache")
-        worker, stats, _ = _make_worker(config=cfg)
-        worker._nfo_namer = lambda vp: "stable-123"
-        with mock.patch("batch_rename.pipeline.build_new_stem", return_value="新名"), \
-             mock.patch("batch_rename.pipeline.rename_video",
-                        return_value=("C:/新名.mp4", "ok")), \
-             mock.patch("batch_rename.pipeline.write_nfo") as wn:
-            worker._handle_success("C:/v.mp4", {}, "标题", "剧情", ["t"], 0)
-        wn.assert_called_once()
-        _, kwargs = wn.call_args
-        self.assertEqual(kwargs["nfo_name"], "stable-123")
-
-        # 无 nfo_target_dir 时同样写 NFO（target_dir=None → 视频所在目录）
-        worker2, _, _ = _make_worker(config=Config())
-        with mock.patch("batch_rename.pipeline.build_new_stem", return_value="新名"), \
-             mock.patch("batch_rename.pipeline.rename_video",
-                        return_value=("C:/新名.mp4", "ok")), \
-             mock.patch("batch_rename.pipeline.write_nfo") as wn2:
-            worker2._handle_success("C:/v.mp4", {}, "标题", "剧情", ["t"], 0)
-        wn2.assert_called_once()
 
     def test_success_rename_failed(self):
         """rename 冲突 → status=error 计数 + 回调 error。"""

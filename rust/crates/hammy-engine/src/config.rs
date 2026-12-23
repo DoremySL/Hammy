@@ -37,7 +37,6 @@ pub struct Config {
     pub retry_times: i64,
     pub ai_timeout: i64,
     pub enforce_json_mode: bool,
-    pub nfo_target_dir: Option<String>,
     /// prompt / system_prompt 由 GUI 注入激活预设
     pub system_prompt: String,
     pub prompt: String,
@@ -70,7 +69,6 @@ impl Default for Config {
             retry_times: 2,
             ai_timeout: 60,
             enforce_json_mode: true,
-            nfo_target_dir: None,
             system_prompt: String::new(),
             prompt: String::new(),
             naming_mode: NamingMode::Date,
@@ -265,7 +263,6 @@ mod tests {
         assert_eq!(c.retry_times, 2);
         assert_eq!(c.ai_timeout, 60);
         assert!(c.enforce_json_mode);
-        assert_eq!(c.nfo_target_dir, None);
         assert_eq!(c.system_prompt, "");
         assert_eq!(c.prompt, "");
         assert_eq!(c.naming_mode, NamingMode::Date);

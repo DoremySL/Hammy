@@ -2,7 +2,6 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -27,10 +26,9 @@ use crate::services::prompts;
 use crate::services::py_compat::{truthy, value_to_str};
 use crate::services::rename_aux::{AsrInjectWorker, TaggerInjectWorker};
 use crate::services::srt_translate::py_splitlines;
-use crate::services::workspace_paths::{nfo_dir, stable_id, tagger_tags_file, transcribe_srt_dir};
-use crate::services::workspace_service;
+use crate::services::workspace_paths::{stable_id, transcribe_srt_dir};
 use crate::services::workspace_store::{
-    append_history_entry, begin_batch, flush_batch, get_history_by_id, read_json, update_adhoc_path,
+    append_history_entry, get_history_export_info, update_adhoc_path,
 };
 
 // ═══ 安全转换（Python `_safe_int`/`_safe_float` 对位） ═════════════════
@@ -140,13 +138,6 @@ pub fn build_engine_config(
     cfg.system_prompt = get_s(&active, "system_prompt", "");
 
     cfg.debug_log = truthy(cfg_dict.get("debug_log"));
-
-    // NFO 模式：默认缓存 _workspace/nfo/，自动导出开启则直写视频目录
-    cfg.nfo_target_dir = if !truthy(cfg_dict.get("nfo_auto_export")) {
-        Some(nfo_dir().to_string_lossy().to_string())
-    } else {
-        None
-    };
 
     cfg.validate();
     Ok(cfg)
@@ -293,26 +284,22 @@ fn build_tagger_meta_map(
     tcfg: &Value,
 ) -> HashMap<String, (Vec<hammy_engine::term_recall::TagItem>, String)> {
     let mut result = HashMap::new();
-    // Python: if not tcfg.get("enabled", False): return {}
     if !truthy(tcfg.get("enabled")) {
         return result;
     }
-    let tags_store = read_json(&tagger_tags_file(), json!({}));
-    if !tags_store.is_object() || tags_store.as_object().unwrap().is_empty() {
+    let vids: Vec<String> = paths.iter().map(|vp| stable_id(vp)).collect();
+    let tags_store = crate::services::tagger::load_tagger_map(Some(&vids));
+    if tags_store.is_empty() {
         return result;
     }
     let lib = crate::services::tagger::load_term_library_map();
     let gen_n = safe_int(tcfg, "general_count", 15).max(0) as usize;
 
-    for vp in paths {
-        let vid = stable_id(vp);
-        // Python: entry = tags_store.get(stable_id(vp))；falsy（缺失/空对象）跳过
-        let entry = match tags_store.get(&vid) {
-            Some(e) if truthy(Some(e)) => e,
-            _ => continue,
+    for (vp, vid) in paths.iter().zip(vids.iter()) {
+        let Some(entry) = tags_store.get(vid) else {
+            continue;
         };
         let (hits, q) = crate::services::tagger::tagger_injection(entry, lib.as_ref(), gen_n);
-        // Python: if hits or q
         if !hits.is_empty() || !q.is_empty() {
             result.insert(vp.clone(), (hits, q));
         }
@@ -327,7 +314,6 @@ fn build_transcribe_meta_map(
     prompt_language: &str,
 ) -> HashMap<String, String> {
     let mut result = HashMap::new();
-    // Python: if not wcfg.get("enabled", False): return {}
     if !truthy(wcfg.get("enabled")) {
         return result;
     }
@@ -337,12 +323,9 @@ fn build_transcribe_meta_map(
     }
     let max_chars = safe_int(wcfg, "max_chars", 2000).max(100) as usize;
     let inject_ts = truthy(wcfg.get("inject_timestamps"));
-    let store = crate::services::workspace_store::read_json(
-        &crate::services::workspace_paths::transcribe_transcripts_file(),
-        json!({}),
-    );
-    for vp in paths {
-        let vid = stable_id(vp);
+    let vids: Vec<String> = paths.iter().map(|vp| stable_id(vp)).collect();
+    let store = crate::services::transcribe::load_transcript_map(Some(&vids));
+    for (vp, vid) in paths.iter().zip(vids.iter()) {
         let srt_file = srt_dir.join(format!("{vid}.srt"));
         if !srt_file.exists() {
             continue;
@@ -356,14 +339,12 @@ fn build_transcribe_meta_map(
         }
         let text = srt_to_text(&srt_content, inject_ts);
         let lang = store
-            .get(&vid)
-            .and_then(|e| e.get("language"))
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
+            .get(vid)
+            .map(|(l, _)| l.as_str())
+            .unwrap_or("");
         let block = crate::services::rename_aux::format_transcribe_block(
             &text,
-            &lang,
+            lang,
             max_chars,
             prompt_language,
         );
@@ -408,8 +389,6 @@ pub struct PipelineRunner {
     state: Mutex<RunnerState>,
     stop: Mutex<Arc<AtomicCancel>>,
     start_lock: Mutex<()>,
-    /// 退出清理轮询用：finally 的 flush_batch 成功后置位。
-    history_flushed: Arc<AtomicBool>,
 }
 
 impl Default for PipelineRunner {
@@ -424,7 +403,6 @@ impl PipelineRunner {
             state: Mutex::new(RunnerState { thread: None }),
             stop: Mutex::new(Arc::new(AtomicCancel::new())),
             start_lock: Mutex::new(()),
-            history_flushed: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -439,11 +417,6 @@ impl PipelineRunner {
     /// 请求中止进行中的任务（Python `stop()`）。
     pub fn stop(&self) {
         self.stop.lock().unwrap().cancel();
-    }
-
-    /// 退出清理轮询用：history 已落盘信号。
-    pub fn history_flushed(&self) -> &Arc<AtomicBool> {
-        &self.history_flushed
     }
 
     /// 启动处理；已在运行时返回错误。
@@ -481,12 +454,9 @@ impl PipelineRunner {
             *guard = Arc::new(AtomicCancel::new());
             Arc::clone(&guard)
         };
-        self.history_flushed
-            .store(false, std::sync::atomic::Ordering::SeqCst);
 
         // _emit_file_done 所需上下文
         let frame_time_tags = engine_cfg.frame_time_tags;
-        let thread_stop = Arc::clone(&stop);
         let cbs = callbacks.clone();
         let progress_emit = Arc::clone(&progress);
 
@@ -509,7 +479,6 @@ impl PipelineRunner {
                     tags,
                     thumb_frames,
                     frame_time_tags,
-                    &stop,
                     &progress_emit,
                     &cbs,
                 );
@@ -517,7 +486,6 @@ impl PipelineRunner {
         );
 
         let thread_cbs = callbacks.clone();
-        let thread_history_flushed = Arc::clone(&self.history_flushed);
 
         let handle = std::thread::Builder::new()
             .name("pipeline-runner".to_string())
@@ -525,10 +493,9 @@ impl PipelineRunner {
                 runner_body(
                     paths,
                     engine_cfg,
-                    thread_stop,
+                    stop,
                     on_file_done,
                     thread_cbs,
-                    thread_history_flushed,
                     progress,
                     llama,
                 );
@@ -555,7 +522,6 @@ fn emit_file_done(
     tags: &[String],
     thumb_frames: Option<&[hammy_engine::types::Frame]>,
     frame_time_tags: i64,
-    stop: &Arc<AtomicCancel>,
     progress: &Arc<Mutex<(i64, i64)>>,
     cbs: &RunCallbacks,
 ) {
@@ -584,12 +550,21 @@ fn emit_file_done(
     if !thumb_time.is_empty() {
         entry["thumb_time"] = json!(thumb_time);
     }
-    // status=ok/skipped 才写 history
+    // status=ok/skipped 才写 history（NFO 随记录存入数据库）
     if status == "ok" || status == "skipped" {
         if frame_time_tags == 2 {
             // 先标记再写 history：缩略图回退路径需从 history 读取 thumb_time
             entry["thumb_refresh"] = json!(true);
         }
+        let info_val = serde_json::to_value(info).unwrap_or_default();
+        entry["nfo_xml"] = json!(hammy_engine::nfo::build_nfo_xml(
+            title,
+            plot,
+            tags,
+            &info_val,
+            &file_name(orig),
+            status,
+        ));
         // history 写入失败仅告警，不阻断进度与推送
         if let Err(e) = append_history_entry(&entry) {
             log_bridge::stderr_line(&format!("[runner] history 写入失败: {e}"));
@@ -611,12 +586,6 @@ fn emit_file_done(
             if !refreshed {
                 let _ = discovery::generate_thumbnail(effective_new, &vid);
             }
-        }
-    }
-    // 停止检查点：stop 后每完成一个文件即落盘一次（keep_mode）
-    if stop.is_cancelled() {
-        if let Err(e) = flush_batch(true) {
-            log_bridge::stderr_line(&format!("[runner] stop 检查点 history 落盘失败: {e}"));
         }
     }
     if status == "ok" && new_path != orig && !new_path.is_empty() {
@@ -684,7 +653,6 @@ fn runner_body(
     stop: Arc<AtomicCancel>,
     on_file_done: hammy_engine::pipeline::OnFileDone,
     cbs: RunCallbacks,
-    history_flushed: Arc<AtomicBool>,
     progress: Arc<Mutex<(i64, i64)>>,
     llama: Option<LlamaIntegration>,
 ) {
@@ -723,9 +691,6 @@ fn runner_body(
         );
     }));
 
-    // finally 对位：仅落盘成功才置信号
-    let flushed = flush_batch(false).is_ok();
-    history_flushed.store(flushed, std::sync::atomic::Ordering::SeqCst);
     log_bridge::unsubscribe(log_id);
     log::set_max_level(old_level);
 
@@ -784,7 +749,6 @@ fn run_pipeline(
         }
     };
 
-    begin_batch();
     // tagger/transcribe 配置直接读模块文件
     let tcfg = config_store::load_tagger_config();
     let wcfg = config_store::load_transcribe_config();
@@ -865,11 +829,13 @@ fn run_pipeline(
         prefill.entry(vp).or_default().extra_meta = block;
     }
     let tagged_skip: std::collections::HashSet<String> = if tagger_active {
-        let tags_store = read_json(&tagger_tags_file(), json!({}));
+        let vids: Vec<String> = paths.iter().map(|vp| stable_id(vp)).collect();
+        let tags_store = crate::services::tagger::load_tagger_map(Some(&vids));
         paths
             .iter()
-            .filter(|vp| truthy(tags_store.get(stable_id(vp))))
-            .cloned()
+            .zip(vids.iter())
+            .filter(|(_, vid)| tags_store.contains_key(*vid))
+            .map(|(vp, _)| vp.clone())
             .collect()
     } else {
         std::collections::HashSet::new()
@@ -1013,9 +979,7 @@ fn run_pipeline(
         log::debug!("[RAG] 词条检索已开启但启用组内无标签，本次不注入");
     }
 
-    // 3. 管线（NFO 以 stable_id 命名，防同 stem 互覆盖）
-    let nfo_namer: hammy_engine::pipeline::NfoNamer =
-        { Arc::new(|vp: &str| format!("{}.nfo", stable_id(vp))) };
+    // 3. 管线
     let llama_gate = llama.as_ref().map(|l| {
         hammy_engine::pipeline::ReadyGate::new(
             l.ensure.clone(),
@@ -1028,7 +992,6 @@ fn run_pipeline(
         client,
         stop.clone() as Arc<dyn CancelFlag>,
         Some(on_file_done.clone()),
-        Some(nfo_namer),
         Some(Arc::clone(&term_recall)),
         aux_stages.clone(),
         aux_workers,
@@ -1051,20 +1014,8 @@ fn run_pipeline(
     // Python join(timeout=2.0) 对位：至多等 2s，未完成则线程继续后台运行
     let _ = warm_rx.recv_timeout(std::time::Duration::from_secs(2));
 
-    // Python finally 对位：GPU 锁先于 flush/on_done 释放
+    // Python finally 对位：GPU 锁先于 on_done 释放
     drop(gpu_lock_guard);
-
-    // 4. 先落盘再通知前端（on_done 会 scan_all 重读 history）
-    if let Err(e) = flush_batch(false) {
-        if let Some(lb) = &cbs.on_log {
-            lb("err", &format!("自动重命名异常: {e}"));
-        }
-        if let Some(cb) = &cbs.on_done {
-            cb(json!({"ok": false, "error": e.to_string(),
-                      "ok_count": 0, "error_count": 0, "skipped_count": 0}));
-        }
-        return;
-    }
 
     if let Some(cb) = &cbs.on_done {
         match &pipeline.stats {
@@ -1251,44 +1202,31 @@ fn format_resolution(info: &VideoMeta) -> String {
 
 // ═══ NFO 导出（Python `export_nfo`/`export_nfo_batch` 对位） ══════════
 
-/// 导出缓存 NFO 到视频同目录（Python `export_nfo` 对位）。
+/// 将数据库中的 NFO 导出到视频目录 <新名>.nfo。
 pub fn export_nfo(vid: &str) -> Value {
-    let Some(entry) = get_history_by_id(vid) else {
+    let Some((orig_path, new_path, xml)) = get_history_export_info(vid) else {
         return json!({"ok": false, "message": "未找到已处理记录"});
     };
-    let new_path = entry
-        .get("new_path")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .or_else(|| entry.get("original_path").and_then(Value::as_str))
-        .unwrap_or("");
-    if new_path.is_empty() || !hammy_engine::utils::path_exists(new_path) {
-        return json!({"ok": false, "message": format!("视频文件不存在: {new_path}")});
+    let target_video = if !new_path.is_empty() {
+        new_path
+    } else {
+        orig_path
+    };
+    if target_video.is_empty() || !hammy_engine::utils::path_exists(&target_video) {
+        return json!({"ok": false, "message": format!("视频文件不存在: {target_video}")});
+    }
+    if xml.is_empty() {
+        return json!({"ok": false, "message": "数据库中无 NFO 数据"});
     }
 
-    let Some(cache) = workspace_service::find_cached_nfo(vid) else {
-        return json!({"ok": false,
-                      "message": "缓存中无 NFO（可能未开启 NFO 模式或处理时未生成）"});
-    };
-
-    let target = with_suffix(new_path, ".nfo");
-    match std::fs::copy(
-        hammy_engine::utils::to_long_path(&cache),
-        hammy_engine::utils::to_long_path(&target),
-    ) {
-        Ok(_) => {
-            // Python shutil.copy2 保留 mtime（std::fs::copy 不复制）
-            if let Ok(mtime) = std::fs::metadata(&cache).and_then(|m| m.modified()) {
-                let _ =
-                    filetime::set_file_mtime(&target, filetime::FileTime::from_system_time(mtime));
-            }
-            json!({
-                "ok": true,
-                "message": format!("已导出到: {}", file_name(&target.to_string_lossy())),
-                "target_path": target.to_string_lossy(),
-            })
-        }
-        Err(e) => json!({"ok": false, "message": format!("复制失败: {e}")}),
+    let target = with_suffix(&target_video, ".nfo");
+    match hammy_engine::nfo::write_nfo_xml(&target.to_string_lossy(), &xml) {
+        Ok(()) => json!({
+            "ok": true,
+            "message": format!("已导出到: {}", file_name(&target.to_string_lossy())),
+            "target_path": target.to_string_lossy(),
+        }),
+        Err(e) => json!({"ok": false, "message": format!("写入失败: {e}")}),
     }
 }
 
@@ -1429,23 +1367,13 @@ mod tests {
     // ── build_engine_config ──
 
     #[test]
-    fn build_engine_config_defaults_and_nfo_mode() {
+    fn build_engine_config_defaults() {
         let _g = crate::services::test_util::test_lock();
         crate::services::workspace_paths::set_workspace_root_for_tests(temp_ws("bec_ws"));
         crate::services::workspace_store::reset_for_tests();
         let cfg = build_engine_config(&json!({}), None).unwrap();
         assert_eq!(cfg.model, "gpt-4o");
         assert_eq!(cfg.naming_mode, NamingMode::Date);
-        assert_eq!(
-            cfg.nfo_target_dir.as_deref(),
-            Some(
-                crate::services::workspace_paths::nfo_dir()
-                    .to_string_lossy()
-                    .as_ref()
-            )
-        );
-        let cfg2 = build_engine_config(&json!({"nfo_auto_export": true}), None).unwrap();
-        assert_eq!(cfg2.nfo_target_dir, None);
         let cfg3 = build_engine_config(&json!({"naming": {"naming_mode": "DATE"}}), None).unwrap();
         assert_eq!(cfg3.naming_mode, NamingMode::None);
     }
@@ -1524,28 +1452,30 @@ mod tests {
         crate::services::workspace_store::reset_for_tests();
         let exp = json!({"enabled": true});
         assert!(build_tagger_meta_map(&["x.mp4".to_string()], &exp).is_empty());
-        let tags_file = crate::services::workspace_paths::tagger_tags_file();
-        std::fs::create_dir_all(tags_file.parent().unwrap()).unwrap();
         let vid = crate::services::workspace_paths::stable_id("x.mp4");
-        std::fs::write(
-            &tags_file,
-            json!({vid.clone(): {
+        let mut results = serde_json::Map::new();
+        results.insert(
+            vid,
+            json!({
                 "character_tags": [{"name": "hatsune miku"}],
                 "ip_tags": [{"name": "vocaloid"}, {"name": ""}],
-            }})
-            .to_string(),
-        )
-        .unwrap();
+            }),
+        );
+        crate::services::tagger::save_tag_results(&results).unwrap();
         let got = build_tagger_meta_map(&["x.mp4".to_string()], &exp);
         assert_eq!(got.len(), 1);
         let (hits, q) = got.get("x.mp4").unwrap();
         assert!(hits.is_empty());
         assert_eq!(q, "hatsune miku vocaloid");
-        std::fs::create_dir_all(crate::services::workspace_paths::workspace_root()).unwrap();
-        std::fs::write(
-            crate::services::workspace_paths::term_library_file(),
-            r#"{"mode":"on","disabled_groups":[],"items":[
-                {"keyword":"初音未来","description":"","related":"hatsune miku","group":"Hammy-tagger-G"}]}"#,
+        prompts::save_term_library(
+            &json!([{
+                "keyword": "初音未来",
+                "description": "",
+                "related": "hatsune miku",
+                "group": "Hammy-tagger-G"
+            }]),
+            &json!("on"),
+            None,
         )
         .unwrap();
         let got = build_tagger_meta_map(&["x.mp4".to_string()], &exp);
@@ -1579,12 +1509,11 @@ mod tests {
             "1\r\n00:00:00,000 --> 00:00:02,000\r\nこんにちは、世界。\r\n",
         )
         .unwrap();
-        let ts_file = crate::services::workspace_paths::transcribe_transcripts_file();
-        std::fs::create_dir_all(ts_file.parent().unwrap()).unwrap();
-        std::fs::write(
-            &ts_file,
-            json!({vid.clone(): {"language": "ja"}}).to_string(),
-        )
+        crate::services::transcribe::save_transcript_records(&[(
+            vid.clone(),
+            "ja".to_string(),
+            String::new(),
+        )])
         .unwrap();
         let got = build_transcribe_meta_map(&["x.mp4".to_string()], &exp, "zh");
         assert_eq!(got.len(), 1);

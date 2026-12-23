@@ -4,13 +4,13 @@ import hashlib
 import json
 import os
 import re
+import sqlite3
 import subprocess
 import tempfile
 import threading
 import time
-from copy import deepcopy
 from pathlib import Path
-from typing import List, Tuple, Optional, Dict, Any
+from typing import List, Tuple, Optional, Dict, Any, Set
 
 from .env import logger, SUBPROCESS_KWARGS
 from .subprocess_registry import register_subprocess, unregister_subprocess
@@ -190,53 +190,81 @@ def _probe_meta(video_path: str, stop_event: threading.Event) -> Dict[str, Any]:
     return {}
 
 
-# ── 探针缓存（meta + 关键帧时间，抽取结果不缓存）──
+# ── 探针缓存（SQLite probe_kf_cache 表）──
 
-_probe_cache: Dict[str, Dict[str, Any]] = {}
-_probe_cache_path: Optional[Path] = None
-_probe_cache_lock = threading.Lock()
+_probe_db_path: Optional[Path] = None
+_probe_init_lock = threading.Lock()
+_initialized_probe_dbs: Set[str] = set()
+_PROBE_KF_DDL = (
+    "CREATE TABLE IF NOT EXISTS probe_kf_cache ("
+    "cache_key TEXT PRIMARY KEY, "
+    "fp TEXT NOT NULL, "
+    "meta_json TEXT NOT NULL, "
+    "key_ts_json TEXT NOT NULL)"
+)
+
+
+def _connect_probe(path: Path, init_wal: bool) -> sqlite3.Connection:
+    conn = sqlite3.connect(str(path), timeout=30.0)
+    if init_wal:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=NORMAL")
+    conn.execute("PRAGMA busy_timeout=5000")
+    return conn
+
+
+def _open_probe_db(path: Path) -> sqlite3.Connection:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    key = str(path)
+    conn = None
+    try:
+        with _probe_init_lock:
+            need_init = not path.exists() or key not in _initialized_probe_dbs
+            conn = _connect_probe(path, init_wal=need_init)
+            if need_init:
+                conn.execute(_PROBE_KF_DDL)
+                _initialized_probe_dbs.add(key)
+        return conn
+    except sqlite3.DatabaseError:
+        if conn is not None:
+            conn.close()
+        with _probe_init_lock:
+            _initialized_probe_dbs.discard(key)
+            for suffix in ("", "-wal", "-shm"):
+                Path(key + suffix).unlink(missing_ok=True)
+            conn = _connect_probe(path, init_wal=True)
+            conn.execute(_PROBE_KF_DDL)
+            _initialized_probe_dbs.add(key)
+        return conn
 
 
 def init_probe_cache(path: str) -> None:
-    """加载探针缓存（GUI 启动时调用）。"""
-    global _probe_cache_path
-    with _probe_cache_lock:
-        _probe_cache_path = Path(path)
-        _probe_cache.clear()
-        try:
-            with open(_probe_cache_path, "r", encoding="utf-8") as f:
-                data = json.load(f)
-        except (OSError, ValueError):
-            return
-        if not isinstance(data, dict):
-            return
-        suffix = f":{_PROBE_CACHE_SCHEMA}"
-        _probe_cache.update((k, v) for k, v in data.items()
-                            if k.endswith(suffix) and isinstance(v, dict))
+    """绑定探针缓存库并清理过期 schema 条目。"""
+    global _probe_db_path
+    _probe_db_path = Path(path)
+    if not _probe_db_path.exists():
+        return
+    conn = _open_probe_db(_probe_db_path)
+    try:
+        conn.execute(
+            "DELETE FROM probe_kf_cache WHERE cache_key NOT LIKE ?",
+            (f"%:{_PROBE_CACHE_SCHEMA}",),
+        )
+        conn.commit()
+    finally:
+        conn.close()
 
 
 def clear_probe_cache() -> None:
-    """清空探针缓存（内存 + 磁盘）。"""
-    with _probe_cache_lock:
-        _probe_cache.clear()
-        if _probe_cache_path is not None:
-            try:
-                _probe_cache_path.unlink(missing_ok=True)
-            except OSError:
-                pass
-
-
-def _save_probe_cache_locked() -> None:
-    if _probe_cache_path is None:
+    """清空关键帧探针缓存表。"""
+    if _probe_db_path is None or not _probe_db_path.exists():
         return
+    conn = _open_probe_db(_probe_db_path)
     try:
-        _probe_cache_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = _probe_cache_path.with_suffix(_probe_cache_path.suffix + ".tmp")
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(_probe_cache, f, ensure_ascii=False)
-        os.replace(tmp, _probe_cache_path)
-    except (OSError, ValueError, TypeError):
-        logger.debug("探针缓存写入失败", exc_info=True)
+        conn.execute("DELETE FROM probe_kf_cache")
+        conn.commit()
+    finally:
+        conn.close()
 
 
 def _file_fingerprint(video_path: str, size: int) -> Optional[str]:
@@ -269,25 +297,38 @@ def _cache_lookup(video_path: str, config: Config,
                   kind: str) -> Optional[Tuple[Dict[str, Any], List[float]]]:
     """命中且内容指纹一致时返回 (meta, key_ts)；否则 None。"""
     got = _cache_key(video_path, config, kind)
-    if got is None:
+    if got is None or _probe_db_path is None or not _probe_db_path.exists():
         return None
     key, size = got
-    with _probe_cache_lock:
-        ent = _probe_cache.get(key)
-    if not ent:
+    conn = _open_probe_db(_probe_db_path)
+    try:
+        row = conn.execute(
+            "SELECT fp, meta_json, key_ts_json FROM probe_kf_cache WHERE cache_key = ?",
+            (key,),
+        ).fetchone()
+    finally:
+        conn.close()
+    if row is None:
         return None
+    cached_fp, meta_json, key_ts_json = row
     fp = _file_fingerprint(video_path, size)
-    if fp is None or fp != ent.get("fp"):
+    if fp is None or fp != cached_fp:
         return None
-    meta, key_ts = ent.get("meta"), ent.get("key_ts")
+    try:
+        meta = json.loads(meta_json)
+        key_ts = json.loads(key_ts_json)
+    except ValueError:
+        return None
     if not isinstance(meta, dict) or not isinstance(key_ts, list):
         return None
-    return deepcopy(meta), list(key_ts)
+    return meta, [float(t) for t in key_ts]
 
 
 def _cache_store(video_path: str, config: Config, kind: str,
                  meta: Dict[str, Any], key_ts: List[float]) -> None:
-    """成功探针结果写入缓存；meta 存副本，避免调用方后续修改污染条目。"""
+    """成功探针结果写入缓存。"""
+    if _probe_db_path is None:
+        return
     got = _cache_key(video_path, config, kind)
     if got is None:
         return
@@ -295,9 +336,18 @@ def _cache_store(video_path: str, config: Config, kind: str,
     fp = _file_fingerprint(video_path, size)
     if fp is None:
         return
-    with _probe_cache_lock:
-        _probe_cache[key] = {"fp": fp, "meta": deepcopy(meta), "key_ts": list(key_ts)}
-        _save_probe_cache_locked()
+    meta_json = json.dumps(meta, ensure_ascii=False)
+    key_ts_json = json.dumps(list(key_ts))
+    conn = _open_probe_db(_probe_db_path)
+    try:
+        conn.execute(
+            "INSERT OR REPLACE INTO probe_kf_cache (cache_key, fp, meta_json, key_ts_json) "
+            "VALUES (?, ?, ?, ?)",
+            (key, fp, meta_json, key_ts_json),
+        )
+        conn.commit()
+    finally:
+        conn.close()
 
 
 def _kf_from_csv_line(raw: bytes) -> Optional[float]:

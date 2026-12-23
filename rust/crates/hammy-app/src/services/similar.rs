@@ -16,8 +16,8 @@ use hammy_engine::utils::{normcase_normpath, path_stat};
 
 use crate::services::constants::PROBE_POOL_WORKERS;
 use crate::services::discovery;
-use crate::services::workspace_paths::{similar_cache_file, stable_id};
-use crate::services::workspace_store::{read_json, update_json, Mutate};
+use crate::services::sqlite_util::{with_db, with_db_tx, CACHE_SCHEMA};
+use crate::services::workspace_paths::{cache_db_file, stable_id};
 
 // ═══ FrameRunner 真实现 ══════════════════════════════════════════════
 
@@ -192,11 +192,41 @@ fn scan_inner(
         return Ok(json!({"groups": []}));
     }
 
-    // 指纹缓存（磁盘 + 会话 + 待写回）
-    let disk_cache: HashMap<String, Value> = read_json(&similar_cache_file(), json!({}))
-        .as_object()
-        .map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
-        .unwrap_or_default();
+    let cand: Vec<String> = {
+        let s: BTreeSet<&String> = pairs.iter().flat_map(|(a, b)| [a, b]).collect();
+        s.into_iter().cloned().collect()
+    };
+    let cand_keys: Vec<String> = cand.iter().map(|p| normcase_normpath(p)).collect();
+    let mut disk_cache: HashMap<String, Value> = HashMap::new();
+    let db = cache_db_file();
+    if db.exists() && !cand_keys.is_empty() {
+        let _ = with_db(&db, CACHE_SCHEMA, true, |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT mode, mtime, size, windows_json FROM similar_cache WHERE path_key = ?1",
+            )?;
+            for k in &cand_keys {
+                let mut rows = stmt.query([k])?;
+                if let Some(r) = rows.next()? {
+                    let mode: String = r.get(0)?;
+                    let mtime: i64 = r.get(1)?;
+                    let size: i64 = r.get(2)?;
+                    let windows_json: String = r.get(3)?;
+                    if let Ok(windows) = serde_json::from_str::<Value>(&windows_json) {
+                        disk_cache.insert(
+                            k.clone(),
+                            json!({
+                                "mode": mode,
+                                "mtime": mtime,
+                                "size": size,
+                                "windows": windows,
+                            }),
+                        );
+                    }
+                }
+            }
+            Ok(())
+        });
+    }
     let gfp = FpCache {
         cache: disk_cache,
         live: Mutex::new(LiveState {
@@ -207,11 +237,6 @@ fn scan_inner(
         stop,
         mode_cfg,
         mode_name,
-    };
-
-    let cand: Vec<String> = {
-        let s: BTreeSet<&String> = pairs.iter().flat_map(|(a, b)| [a, b]).collect();
-        s.into_iter().cloned().collect()
     };
     let single: HashSet<&String> = cand
         .iter()
@@ -312,7 +337,7 @@ fn scan_inner(
         }
     }
 
-    // ── 指纹缓存写回（只保留当前库内条目；无变化 NO_WRITE 不落盘） ──
+    // ── 指纹缓存写回 ──
     let cache_keys: HashSet<String> = paths.iter().map(|p| normcase_normpath(p)).collect();
     let new_fps = gfp
         .live
@@ -320,44 +345,44 @@ fn scan_inner(
         .unwrap_or_else(|e| e.into_inner())
         .new_fps
         .clone();
-    // Python: update_json(SIMILAR_CACHE_FILE, _sync_cache, default_factory=dict)
-    update_json(
-        &similar_cache_file(),
-        Some(|| json!({})),
-        |d: &mut Value| {
-            let mut changed = !new_fps.is_empty();
+    if db.exists() || !new_fps.is_empty() {
+        with_db_tx(&db, CACHE_SCHEMA, true, |tx| {
             if !cache_keys.is_empty() {
-                let stale: Vec<String> = d
-                    .as_object()
-                    .map(|m| {
-                        m.keys()
-                            .filter(|k| !cache_keys.contains(*k))
-                            .cloned()
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                for k in stale {
-                    if let Some(m) = d.as_object_mut() {
-                        m.remove(&k);
-                        changed = true;
+                let stale: Vec<String> = {
+                    let mut stmt = tx.prepare("SELECT path_key FROM similar_cache")?;
+                    let res = stmt
+                        .query_map([], |r| r.get::<_, String>(0))?
+                        .collect::<rusqlite::Result<Vec<_>>>()?
+                        .into_iter()
+                        .filter(|k| !cache_keys.contains(k))
+                        .collect();
+                    res
+                };
+                if !stale.is_empty() {
+                    let mut del = tx.prepare("DELETE FROM similar_cache WHERE path_key = ?1")?;
+                    for k in &stale {
+                        del.execute([k])?;
                     }
                 }
             }
             if !new_fps.is_empty() {
-                if let Some(m) = d.as_object_mut() {
-                    for (k, v) in &new_fps {
-                        m.insert(k.clone(), v.clone());
-                    }
+                let mut ins = tx.prepare(
+                    "INSERT OR REPLACE INTO similar_cache (path_key, mode, mtime, size, windows_json)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                )?;
+                for (k, v) in &new_fps {
+                    let mode_s = v.get("mode").and_then(Value::as_str).unwrap_or("");
+                    let mtime = v.get("mtime").and_then(Value::as_i64).unwrap_or(0);
+                    let size = v.get("size").and_then(Value::as_i64).unwrap_or(0);
+                    let win_json = serde_json::to_string(v.get("windows").unwrap_or(&json!({})))
+                        .unwrap_or_else(|_| "{}".to_string());
+                    ins.execute(rusqlite::params![k, mode_s, mtime, size, win_json])?;
                 }
             }
-            if changed {
-                Mutate::Modified
-            } else {
-                Mutate::NoWrite
-            }
-        },
-    )
-    .map_err(|e| format!("指纹缓存写入失败: {e}"))?;
+            Ok(())
+        })
+        .map_err(|e| format!("指纹缓存写入失败: {e}"))?;
+    }
 
     if accepted.is_empty() {
         return Ok(json!({"groups": []}));

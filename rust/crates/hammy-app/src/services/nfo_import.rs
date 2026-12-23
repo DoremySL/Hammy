@@ -13,8 +13,8 @@ use hammy_engine::collector::is_video_file;
 use hammy_engine::naming::path_stem;
 use hammy_engine::utils::{is_junction, normcase_normpath, py_decimal, py_path_str, to_long_path};
 
-use crate::services::workspace_paths::{nfo_dir, stable_id};
-use crate::services::workspace_store::{append_history_entry, load_history};
+use crate::services::workspace_paths::stable_id;
+use crate::services::workspace_store::{append_history_entry, load_history_paths};
 
 pub const MARKER_TAG: &str = "hammy";
 pub const MARKER_VERSION: &str = "1";
@@ -734,8 +734,38 @@ struct MarkerInfo {
     thumb_time: String,
 }
 
-/// 解析 hammy 标记块，返回 (标记字段, NFO root)；无标记/解析失败/版本不符返回 None。
-fn _parse_marker(nfo_path: &str) -> Option<(MarkerInfo, XmlElem)> {
+/// 把 XML 声明中的 encoding="..." 统一替换为 encoding="utf-8"。
+fn normalize_xml_decl_utf8(text: String) -> String {
+    let trimmed = text.trim_start();
+    if let Some(end) = trimmed.find("?>") {
+        let decl = &trimmed[..end];
+        let lower = decl.to_lowercase();
+        if let Some(pos) = lower.find("encoding") {
+            let after_key = &decl[pos + "encoding".len()..];
+            let trimmed_eq = after_key.trim_start();
+            if let Some(after_eq) = trimmed_eq.strip_prefix('=') {
+                let after_ws = after_eq.trim_start();
+                if let Some(q) = after_ws.chars().next().filter(|&c| c == '"' || c == '\'') {
+                    if let Some(close) = after_ws[1..].find(q) {
+                        let offset_start =
+                            (trimmed.as_ptr() as usize - text.as_ptr() as usize)
+                                + (after_ws.as_ptr() as usize - trimmed.as_ptr() as usize)
+                                + 1;
+                        let mut out = String::with_capacity(text.len());
+                        out.push_str(&text[..offset_start]);
+                        out.push_str("utf-8");
+                        out.push_str(&text[offset_start + close..]);
+                        return out;
+                    }
+                }
+            }
+        }
+    }
+    text
+}
+
+/// 解析 hammy 标记块，返回 (标记字段, NFO root, UTF-8 XML)；无标记/解析失败/版本不符返回 None。
+fn _parse_marker(nfo_path: &str) -> Option<(MarkerInfo, XmlElem, String)> {
     let data = fs::read(to_long_path(nfo_path)).ok()?;
     // Python: if b"hammy" not in data: return None
     if !data
@@ -745,7 +775,7 @@ fn _parse_marker(nfo_path: &str) -> Option<(MarkerInfo, XmlElem)> {
         return None;
     }
     // ET.fromstring(bytes) 解码语义对位
-    let text = decode_nfo_text(&data)?;
+    let text = normalize_xml_decl_utf8(decode_nfo_text(&data)?);
     let root = parse_xml_root(&text)?;
     let marker = root.find(MARKER_TAG)?;
     // Python: (marker_el.get("version") or "") != MARKER_VERSION
@@ -784,6 +814,7 @@ fn _parse_marker(nfo_path: &str) -> Option<(MarkerInfo, XmlElem)> {
             thumb_time,
         },
         root,
+        text,
     ))
 }
 
@@ -901,7 +932,7 @@ fn py_path_join(parent: &str, name: &str) -> String {
 }
 
 /// 由 NFO 标准元素 + 标记块重建 history 条目。
-fn _build_entry(video_path: &str, marker: &MarkerInfo, root: &XmlElem) -> Value {
+fn _build_entry(video_path: &str, marker: &MarkerInfo, root: &XmlElem, nfo_xml: &str) -> Value {
     // Python: (root.findtext("originaltitle") or "").strip()
     let original_name = root
         .findtext("originaltitle")
@@ -977,6 +1008,7 @@ fn _build_entry(video_path: &str, marker: &MarkerInfo, root: &XmlElem) -> Value 
         "processed_at": serde_json::Number::from_f64(marker.processed_at)
             .map(Value::Number)
             .unwrap_or(Value::Null),
+        "nfo_xml": nfo_xml,
     });
     if !marker.thumb_time.is_empty() {
         // Python: entry["thumb_time"] = ...（新键追加到 dict 末尾）
@@ -992,18 +1024,6 @@ fn file_name_of(p: &str) -> String {
         .unwrap_or_default()
 }
 
-/// 把 NFO 复制进缓存目录（<vid>.nfo），失败静默（Python except OSError: pass）。
-fn _cache_nfo(nfo_path: &str, vid: &str) {
-    let _ = (|| -> io::Result<()> {
-        fs::create_dir_all(to_long_path(nfo_dir()))?;
-        fs::copy(
-            to_long_path(nfo_path),
-            to_long_path(nfo_dir().join(format!("{vid}.nfo"))),
-        )?;
-        Ok(())
-    })();
-}
-
 // ═══ 导入 ══════════════════════════════════════════════════════
 
 /// 扫描源路径，导入带标记的 NFO（返回键序：imported → skipped_dup → skipped_no_video → skipped_bad）。
@@ -1016,25 +1036,12 @@ pub fn import_from_sources(paths: &[String]) -> io::Result<Value> {
     });
     let mut known_ids: HashSet<String> = HashSet::new();
     let mut known_new_paths: HashSet<String> = HashSet::new();
-    // Python: for e in load_history().get("entries", []): if e.get("id"): ...
-    for e in load_history()
-        .get("entries")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-    {
-        // Python: if e.get("id"):（真值判断）
-        match e.get("id") {
-            Some(Value::String(id)) if !id.is_empty() => {
-                known_ids.insert(id.clone());
-            }
-            _ => {}
+    for (vid, _, _, new_p) in load_history_paths() {
+        if !vid.is_empty() {
+            known_ids.insert(vid);
         }
-        match e.get("new_path") {
-            Some(Value::String(p)) if !p.is_empty() => {
-                known_new_paths.insert(_norm(p));
-            }
-            _ => {}
+        if !new_p.is_empty() {
+            known_new_paths.insert(_norm(&new_p));
         }
     }
 
@@ -1043,15 +1050,13 @@ pub fn import_from_sources(paths: &[String]) -> io::Result<Value> {
         counts[key] = json!(n + 1);
     };
 
-    // Python: stem_maps: Dict[str, Dict[str, List[str]]]（按目录缓存）
     let mut stem_maps: HashMap<String, HashMap<String, Vec<String>>> = HashMap::new();
     for path in paths {
         for nfo_path in _collect_nfo_files(path) {
-            let Some((marker, root)) = _parse_marker(&nfo_path) else {
+            let Some((marker, root, nfo_xml)) = _parse_marker(&nfo_path) else {
                 bump("skipped_bad");
                 continue;
             };
-            // Python: str(Path(nfo_path).parent)
             let directory = Path::new(&nfo_path)
                 .parent()
                 .map(py_path_str)
@@ -1059,7 +1064,6 @@ pub fn import_from_sources(paths: &[String]) -> io::Result<Value> {
             let map = stem_maps
                 .entry(directory.clone())
                 .or_insert_with(|| _stem_video_map(&directory));
-            // Python: Path(nfo_path).stem.lower()
             let stem = path_stem(Path::new(&nfo_path)).to_lowercase();
             let candidates = map.get(&stem).cloned().unwrap_or_default();
             if candidates.len() != 1 {
@@ -1072,9 +1076,8 @@ pub fn import_from_sources(paths: &[String]) -> io::Result<Value> {
                 bump("skipped_dup");
                 continue;
             }
-            let entry = _build_entry(&video_path, &marker, &root);
+            let entry = _build_entry(&video_path, &marker, &root, &nfo_xml);
             append_history_entry(&entry)?;
-            _cache_nfo(&nfo_path, &vid);
             known_ids.insert(vid);
             known_new_paths.insert(_norm(&video_path));
             bump("imported");
@@ -1194,11 +1197,13 @@ mod tests {
             </movie>";
         let nfo = dir.join("video.nfo");
         fs::write(&nfo, xml).unwrap();
-        let (marker, root) = _parse_marker(&nfo.to_string_lossy()).expect("GBK NFO 应可解析");
+        let (marker, root, nfo_xml) =
+            _parse_marker(&nfo.to_string_lossy()).expect("GBK NFO 应可解析");
         assert_eq!(marker.status, "ok");
         assert_eq!(marker.thumb_time, "00:00:10");
+        assert!(nfo_xml.contains("encoding=\"utf-8\""));
         assert_eq!(root.findtext("title").unwrap(), "中文测试");
-        let entry = _build_entry(&video.to_string_lossy(), &marker, &root);
+        let entry = _build_entry(&video.to_string_lossy(), &marker, &root, &nfo_xml);
         assert_eq!(entry["title"], json!("中文测试"));
         assert_eq!(entry["original_name"], json!("原名.mp4"));
         fs::remove_dir_all(&dir).ok();
@@ -1220,19 +1225,18 @@ mod tests {
         if !thumb_time.is_empty() {
             info["thumb_time"] = json!(thumb_time);
         }
-        let target = hammy_engine::nfo::write_nfo(
-            "C:/nonexistent/video.mp4",
+        let xml = hammy_engine::nfo::build_nfo_xml(
             "标题",
             "剧情",
             &["t1".to_string(), "t2".to_string()],
             &info,
             original_name,
-            Some(dir.to_string_lossy().as_ref()),
-            Some(name),
             status,
         );
-        assert!(!target.is_empty(), "NFO 生成失败");
-        fs::read_to_string(to_long_path(Path::new(&target))).unwrap()
+        assert!(!xml.is_empty(), "NFO 生成失败");
+        let target = dir.join(name);
+        hammy_engine::nfo::write_nfo_xml(target.to_string_lossy().as_ref(), &xml).unwrap();
+        fs::read_to_string(to_long_path(&target)).unwrap()
     }
 
     fn temp_dir_for(tag: &str) -> PathBuf {

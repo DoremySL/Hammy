@@ -1,10 +1,10 @@
 //! 视频探测、关键帧抽取（Python `batch_rename/video.py` 对位；ffprobe/ffmpeg argv 与 Python 逐参数一致，mock 单测锁定）。
 
-use std::collections::BTreeMap;
+use std::collections::HashSet;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{LazyLock, Mutex};
 
 use base64::Engine;
 use log::debug;
@@ -313,111 +313,121 @@ fn _point_regions(duration: f64, points: i64) -> Vec<(usize, f64, f64, f64)> {
         .collect()
 }
 
-// ── 探针缓存（meta + 关键帧时间；抽取结果不缓存）──
+// ── 探针缓存（SQLite probe_kf_cache 表）──
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct ProbeCacheEntry {
-    fp: String,
-    meta: VideoMeta,
-    key_ts: Vec<f64>,
+static PROBE_DB_PATH: Mutex<Option<PathBuf>> = Mutex::new(None);
+static PROBE_INIT_LOCK: Mutex<()> = Mutex::new(());
+static INITIALIZED_PROBE_DBS: LazyLock<Mutex<HashSet<String>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
+const _PROBE_KF_DDL: &str = "CREATE TABLE IF NOT EXISTS probe_kf_cache (
+    cache_key TEXT PRIMARY KEY,
+    fp TEXT NOT NULL,
+    meta_json TEXT NOT NULL,
+    key_ts_json TEXT NOT NULL
+)";
+
+fn _remove_probe_db_files(path: &Path) {
+    let base = path.to_string_lossy();
+    for suffix in ["", "-wal", "-shm"] {
+        let _ = std::fs::remove_file(to_long_path(Path::new(&format!("{base}{suffix}"))));
+    }
 }
 
-#[derive(Default)]
-struct ProbeCacheState {
-    path: Option<PathBuf>,
-    entries: BTreeMap<String, ProbeCacheEntry>,
+fn _connect_probe(path: &Path, init_wal: bool) -> rusqlite::Result<rusqlite::Connection> {
+    let conn = rusqlite::Connection::open(path)?;
+    conn.busy_timeout(std::time::Duration::from_secs(30))?;
+    if init_wal {
+        conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")?;
+    }
+    conn.execute_batch("PRAGMA busy_timeout=5000;")?;
+    Ok(conn)
 }
 
-static PROBE_CACHE: Mutex<ProbeCacheState> = Mutex::new(ProbeCacheState {
-    path: None,
-    entries: BTreeMap::new(),
-});
-
-static PROBE_CACHE_WRITE_LOCK: Mutex<()> = Mutex::new(());
-
-fn _cache_lock() -> std::sync::MutexGuard<'static, ProbeCacheState> {
-    PROBE_CACHE.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-/// 加载探针缓存（GUI 启动时调用）。
-pub fn init_probe_cache(path: &str) {
-    let path = PathBuf::from(path);
-    let mut st = _cache_lock();
-    st.entries.clear();
-    st.path = Some(path.clone());
-    let Ok(text) = std::fs::read_to_string(to_long_path(&path)) else {
-        return;
-    };
-    let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&text) else {
-        return;
-    };
-    let suffix = format!(":{_PROBE_CACHE_SCHEMA}");
-    for (k, v) in map {
-        if k.ends_with(&suffix)
-            && let Ok(ent) = serde_json::from_value::<ProbeCacheEntry>(v)
-        {
-            st.entries.insert(k, ent);
+fn _open_probe_db(path: &Path) -> rusqlite::Result<rusqlite::Connection> {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(to_long_path(parent));
+    }
+    let key = path.to_string_lossy().into_owned();
+    let _g = PROBE_INIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut inited = INITIALIZED_PROBE_DBS.lock().unwrap_or_else(|e| e.into_inner());
+    let need_init = !path.exists() || !inited.contains(&key);
+    match _connect_probe(path, need_init) {
+        Ok(conn) => {
+            if need_init {
+                if conn.execute_batch(_PROBE_KF_DDL).is_err() {
+                    drop(conn);
+                    inited.remove(&key);
+                    _remove_probe_db_files(path);
+                    let conn = _connect_probe(path, true)?;
+                    conn.execute_batch(_PROBE_KF_DDL)?;
+                    inited.insert(key);
+                    return Ok(conn);
+                }
+                inited.insert(key);
+            }
+            Ok(conn)
+        }
+        Err(_) => {
+            inited.remove(&key);
+            _remove_probe_db_files(path);
+            let conn = _connect_probe(path, true)?;
+            conn.execute_batch(_PROBE_KF_DDL)?;
+            inited.insert(key);
+            Ok(conn)
         }
     }
 }
 
-/// 清空探针缓存（内存 + 磁盘）。
+/// 绑定探针缓存库并清理过期 schema 条目。
+pub fn init_probe_cache(path: &str) {
+    let p = PathBuf::from(path);
+    *PROBE_DB_PATH.lock().unwrap_or_else(|e| e.into_inner()) = Some(p.clone());
+    if !p.exists() {
+        return;
+    }
+    if let Ok(conn) = _open_probe_db(&p) {
+        let _ = conn.execute(
+            "DELETE FROM probe_kf_cache WHERE cache_key NOT LIKE ?1",
+            [format!("%:{_PROBE_CACHE_SCHEMA}")],
+        );
+    }
+}
+
+/// 清空关键帧探针缓存表。
 pub fn clear_probe_cache() {
-    let _write_guard = PROBE_CACHE_WRITE_LOCK
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let path = {
-        let mut st = _cache_lock();
-        st.entries.clear();
-        st.path.clone()
+    let p = PROBE_DB_PATH.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let Some(p) = p else {
+        return;
     };
-    if let Some(path) = path {
-        let _ = std::fs::remove_file(to_long_path(&path));
+    if !p.exists() {
+        return;
+    }
+    if let Ok(conn) = _open_probe_db(&p) {
+        let _ = conn.execute("DELETE FROM probe_kf_cache", []);
     }
 }
 
 /// 成功探针结果写入缓存；meta 存副本，避免调用方后续修改污染条目。
 fn _cache_store(video_path: &str, config: &Config, kind: &str, meta: &VideoMeta, key_ts: &[f64]) {
+    let Some(p) = PROBE_DB_PATH.lock().unwrap_or_else(|e| e.into_inner()).clone() else {
+        return;
+    };
     let Some((key, size)) = _cache_key(video_path, config, kind) else {
         return;
     };
     let Some(fp) = _file_fingerprint(video_path, size) else {
         return;
     };
-    let _write_guard = PROBE_CACHE_WRITE_LOCK
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let (path, entries) = {
-        let mut st = _cache_lock();
-        st.entries.insert(
-            key,
-            ProbeCacheEntry {
-                fp,
-                meta: meta.clone(),
-                key_ts: key_ts.to_vec(),
-            },
-        );
-        (st.path.clone(), st.entries.clone())
-    };
-    let Some(path) = path else {
+    let (Ok(meta_json), Ok(key_ts_json)) = (serde_json::to_string(meta), serde_json::to_string(key_ts)) else {
         return;
     };
-    let result = (|| -> std::io::Result<()> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(to_long_path(parent))?;
+    if let Ok(conn) = _open_probe_db(&p) {
+        if let Err(e) = conn.execute(
+            "INSERT OR REPLACE INTO probe_kf_cache (cache_key, fp, meta_json, key_ts_json) VALUES (?1, ?2, ?3, ?4)",
+            rusqlite::params![key, fp, meta_json, key_ts_json],
+        ) {
+            debug!("探针缓存写入失败: {e}");
         }
-        let text =
-            serde_json::to_string(&entries).map_err(|e| std::io::Error::other(e.to_string()))?;
-        let file_name = path
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_default();
-        let tmp = path.with_file_name(format!("{file_name}.tmp"));
-        std::fs::write(to_long_path(&tmp), text.as_bytes())?;
-        std::fs::rename(to_long_path(&tmp), to_long_path(&path))
-    })();
-    if let Err(e) = result {
-        debug!("探针缓存写入失败: {e}");
     }
 }
 
@@ -460,11 +470,25 @@ fn _cache_key(video_path: &str, config: &Config, kind: &str) -> Option<(String, 
 /// 命中且内容指纹一致时返回 (meta, key_ts)。
 fn _cache_lookup(video_path: &str, config: &Config, kind: &str) -> Option<(VideoMeta, Vec<f64>)> {
     let (key, size) = _cache_key(video_path, config, kind)?;
-    let ent = _cache_lock().entries.get(&key)?.clone();
-    if _file_fingerprint(video_path, size)? != ent.fp {
+    let p = PROBE_DB_PATH.lock().unwrap_or_else(|e| e.into_inner()).clone()?;
+    if !p.exists() {
         return None;
     }
-    Some((ent.meta, ent.key_ts))
+    let conn = _open_probe_db(&p).ok()?;
+    let (cached_fp, meta_json, key_ts_json): (String, String, String) = conn
+        .query_row(
+            "SELECT fp, meta_json, key_ts_json FROM probe_kf_cache WHERE cache_key = ?1",
+            [&key],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .ok()?;
+    drop(conn);
+    if _file_fingerprint(video_path, size)? != cached_fp {
+        return None;
+    }
+    let meta: VideoMeta = serde_json::from_str(&meta_json).ok()?;
+    let key_ts: Vec<f64> = serde_json::from_str(&key_ts_json).ok()?;
+    Some((meta, key_ts))
 }
 
 /// 一次 ffprobe 读取：`-read_intervals spec` → stdout；失败/取消/非零退出 → None。
@@ -2793,7 +2817,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let video = dir.path().join("a.mp4");
         std::fs::write(&video, vec![b'A'; 1024]).unwrap();
-        let cache_file = dir.path().join("probe_kf_cache.json");
+        let cache_file = dir.path().join("probe_kf_cache.db");
         init_probe_cache(&cache_file.to_string_lossy());
         let counts = cache_counts();
         let runner = cache_runner(
@@ -2833,7 +2857,7 @@ mod tests {
         std::fs::write(&video, vec![b'A'; 1024]).unwrap();
         let mt = filetime::FileTime::from_unix_time(1_600_000_000, 0);
         filetime::set_file_mtime(&video, mt).unwrap();
-        init_probe_cache(&dir.path().join("p.json").to_string_lossy());
+        init_probe_cache(&dir.path().join("p.db").to_string_lossy());
         let counts = cache_counts();
         let runner = cache_runner(
             meta_json("matroska,webm", "0.0"),
@@ -2866,7 +2890,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let video = dir.path().join("a.mp4");
         std::fs::write(&video, vec![b'A'; 1024]).unwrap();
-        let cache_file = dir.path().join("p.json");
+        let cache_file = dir.path().join("p.db");
         init_probe_cache(&cache_file.to_string_lossy());
         let counts = cache_counts();
         let c2 = counts.clone();

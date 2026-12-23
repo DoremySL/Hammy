@@ -1,5 +1,4 @@
 """runner 辅助上下文 map：已有 SRT / 标签存储 → 注入上下文，损坏数据降级跳过。"""
-import json
 import sys
 import tempfile
 import threading
@@ -9,6 +8,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from gui_app.transcribe_cpp import save_transcript_records
 from gui_app.workspace_paths import stable_id
 from gui_app.runner import PipelineRunner, _asr_missing_list
 
@@ -25,10 +25,10 @@ class TestBuildTranscribeMetaMap(unittest.TestCase):
         td = Path(self._tmp.name)
         self.addCleanup(self._tmp.cleanup)
         self.srt_dir = td / "srt"
-        self.tx_file = td / "transcripts.json"
+        self.tx_db = td / "transcribe.db"
         patchers = [
             mock.patch("gui_app.workspace_paths.TRANSCRIBE_SRT_DIR", self.srt_dir),
-            mock.patch("gui_app.workspace_paths.TRANSCRIBE_TRANSCRIPTS_FILE", self.tx_file),
+            mock.patch("gui_app.workspace_paths.TRANSCRIBE_DB_FILE", self.tx_db),
         ]
         for p in patchers:
             p.start()
@@ -42,9 +42,7 @@ class TestBuildTranscribeMetaMap(unittest.TestCase):
         (self.srt_dir / f"{stable_id(vp)}.srt").write_text(content, encoding="utf-8")
 
     def _write_store(self, vp: str, lang: str = "ja"):
-        self.tx_file.parent.mkdir(parents=True, exist_ok=True)
-        self.tx_file.write_text(json.dumps(
-            {stable_id(vp): {"language": lang}}), encoding="utf-8")
+        save_transcript_records({stable_id(vp): {"language": lang}})
 
     def test_disabled_returns_empty(self):
         r = self._make_runner()._build_transcribe_meta_map(
@@ -85,25 +83,22 @@ class TestBuildTranscribeMetaMap(unittest.TestCase):
         self.assertNotIn(bad, r)
         self.assertIn(good, r)
 
-    def test_non_dict_transcripts_store_ignored(self):
+    def test_missing_transcripts_db_ignored(self):
         vp = "C:/a.mp4"
         self._write_srt(vp)
-        self.tx_file.parent.mkdir(parents=True, exist_ok=True)
-        self.tx_file.write_text("[]", encoding="utf-8")
         r = self._make_runner()._build_transcribe_meta_map([vp], EXP)
         self.assertIn("【语音辅助参考】", r[vp])
         self.assertNotIn("- 语言:", r[vp])
 
 
-class TestBuildTaggerMetaMapCorrupt(unittest.TestCase):
-    """非 dict 的标签存储按空处理，不中断批量。"""
+class TestBuildTaggerMetaMapEmpty(unittest.TestCase):
+    """未建库时标签存储按空处理，不中断批量。"""
 
-    def test_non_dict_tags_store_ignored(self):
+    def test_missing_tags_db_ignored(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        f = Path(tmp.name) / "tags.json"
-        f.write_text("[]", encoding="utf-8")
-        with mock.patch("gui_app.workspace_paths.TAGGER_TAGS_FILE", f):
+        f = Path(tmp.name) / "tagger.db"
+        with mock.patch("gui_app.workspace_paths.TAGGER_DB_FILE", f):
             r = PipelineRunner()._build_tagger_meta_map(["C:/a.mp4"], {"enabled": True})
         self.assertEqual(r, {})
 

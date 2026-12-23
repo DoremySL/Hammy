@@ -63,9 +63,26 @@ class ConfigPresetMixin:
     def get_term_library(self) -> Dict[str, Any]:
         return prompts.load_term_library()
 
-    def save_term_library(self, items: Any, mode: Any,
-                           disabled_groups: Any = None) -> Dict[str, Any]:
-        return prompts.save_term_library(items, mode, disabled_groups)
+    def set_term_mode(self, mode: Any) -> Dict[str, Any]:
+        return prompts.set_term_library_mode(mode)
+
+    def set_term_disabled_groups(self, disabled_groups: Any) -> Dict[str, Any]:
+        return prompts.set_term_library_disabled_groups(disabled_groups)
+
+    def add_term(self, item: Any) -> Dict[str, Any]:
+        return prompts.add_term(item)
+
+    def update_term(self, term_id: Any, item: Any) -> Dict[str, Any]:
+        return prompts.update_term(term_id, item)
+
+    def delete_terms(self, term_ids: Any) -> Dict[str, Any]:
+        return prompts.delete_terms(term_ids)
+
+    def import_terms_batch(self, items: Any) -> Dict[str, Any]:
+        return prompts.import_terms(items)
+
+    def get_tagger_term(self, en_name: str) -> Dict[str, Any]:
+        return {"ok": True, "item": prompts.get_tagger_term(en_name)}
 
     def import_term_library(self) -> Dict[str, Any]:
         """弹出文件选择对话框导入词条检索 JSON（不落地，返回给前端载入页面）。"""
@@ -81,7 +98,6 @@ class ConfigPresetMixin:
             data = json.loads(Path(path).read_text(encoding="utf-8"))
         except Exception as e:
             return {"ok": False, "error": f"读取/解析失败: {e}"}
-        # 支持 {items} 与纯数组两种根结构
         if isinstance(data, list):
             items = data
         elif isinstance(data, dict):
@@ -94,7 +110,7 @@ class ConfigPresetMixin:
         self._remember_dir([path])
         return {"ok": True, "items": items}
 
-    def export_term_library(self, items: Any) -> Dict[str, Any]:
+    def export_term_library(self, items: Any = None) -> Dict[str, Any]:
         """弹出保存对话框，把当前词条检索导出为 JSON 文件。"""
         try:
             result = self._invoke_dialog(_dialog_type("save"), save_filename="term_library.json",
@@ -104,7 +120,8 @@ class ConfigPresetMixin:
         if not result:
             return {"ok": False, "cancelled": True}
         path = result[0]
-        data = prompts.normalize_term_library_items(items)
+        raw = prompts.load_term_library()["items"] if items is None else items
+        data = prompts.normalize_term_library_items(raw)
         try:
             Path(path).write_text(
                 json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")

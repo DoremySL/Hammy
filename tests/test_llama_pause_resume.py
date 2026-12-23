@@ -93,7 +93,7 @@ class TestTaskHooks(unittest.TestCase):
                        side_effect=_tagger_defaults),
             mock.patch("gui_app.api_mixins.experimental.load_config",
                        return_value={"video": {"frame_max_side": 640}}),
-            mock.patch("gui_app.api_mixins.experimental.update_json"),  # 标签落盘不入真实工作区
+            mock.patch("gui_app.tagger.save_tag_results"),
             mock.patch("batch_rename.dependencies.ffmpeg_tools.ffmpeg",
                        "/fake/ffmpeg.exe"),
             mock.patch("gui_app.tagger.ensure_model_files",

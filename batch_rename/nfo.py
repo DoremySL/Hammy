@@ -1,14 +1,12 @@
-"""NFO 媒体信息文件生成。"""
+"""NFO 媒体信息 XML 生成与写入。"""
 import os
 import re
 import threading
 import time
-from pathlib import Path
-from typing import List, Dict, Any, Optional
+from typing import List, Dict, Any
 from xml.etree import ElementTree as ET
 from xml.dom import minidom
 
-from .env import logger
 from .naming import parse_creation_time
 from .utils import to_long_path
 
@@ -63,8 +61,8 @@ def _add_stream_fields(parent: ET.Element, stream: Dict[str, Any], field_map) ->
             ET.SubElement(parent, xml_tag).text = fmt(val)
 
 
-def _build_nfo_xml(title: str, plot: str, tags: List[str], info: Dict[str, Any],
-                    original_name: str, status: str = "ok") -> str:
+def build_nfo_xml(title: str, plot: str, tags: List[str], info: Dict[str, Any],
+                  original_name: str, status: str = "ok") -> str:
     """构建 NFO XML 并序列化为字符串。"""
     root = ET.Element("movie")
 
@@ -116,44 +114,17 @@ def _build_nfo_xml(title: str, plot: str, tags: List[str], info: Dict[str, Any],
     return reparsed.toprettyxml(indent="    ", encoding="utf-8").decode("utf-8")
 
 
-def write_nfo(video_path: str, title: str, plot: str, tags: List[str],
-              info: Dict[str, Any], original_name: str,
-              target_dir: Optional[str] = None,
-              nfo_name: Optional[str] = None,
-              status: str = "ok") -> str:
-    """写入 NFO；target_dir 缓存模式下可用 nfo_name 唯一命名。失败返回空串。"""
+def write_nfo_xml(target: str, content: str) -> None:
+    """原子写入 NFO XML 到目标路径。"""
+    safe_target = to_long_path(target)
+    tmp = f"{safe_target}.{os.getpid()}.{threading.get_ident()}.tmp"
     try:
-        vp = Path(video_path)
-        if target_dir:
-            target_dir_path = Path(target_dir)
-            target_dir_path.mkdir(parents=True, exist_ok=True)
-            target = str(target_dir_path / (nfo_name or f"{vp.stem}.nfo"))
-        else:
-            target = str(vp.with_suffix(".nfo"))
-        safe_target = to_long_path(target)
-        content = _build_nfo_xml(title, plot, tags, info, original_name, status)
-        # 原子写入：临时文件 + os.replace
-        tmp = f"{safe_target}.{os.getpid()}.{threading.get_ident()}.tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(content)
+        os.replace(tmp, safe_target)
+    except Exception:
         try:
-            with open(tmp, "w", encoding="utf-8") as f:
-                f.write(content)
-            os.replace(tmp, safe_target)
-        except Exception:
-            try:
-                os.remove(tmp)
-            except OSError:
-                pass
-            raise
-
-        size_mb = info.get("size", 0) / (1024 * 1024)
-        video = info.get("video", {})
-        codec_info = f'{video.get("codec") or "?"}/{video.get("height") or "?"}p' if video else ""
-        audio_count = len(info.get("audio", []))
-        audio_info = f"{audio_count}音轨" if audio_count else ""
-        size_info = f'{size_mb:.0f}MB' if size_mb > 0 else ""
-        extra = " | ".join(filter(None, [codec_info, audio_info, size_info]))
-        logger.debug(f"[NFO] 已生成: {Path(target).name}" + (f" ({extra})" if extra else ""))
-        return target
-    except Exception as e:
-        logger.warning(f"[NFO] 生成失败: {e}")
-        return ""
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise

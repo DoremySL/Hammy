@@ -9,15 +9,15 @@ import re
 import shutil
 import subprocess
 import threading
-import time
 from collections import OrderedDict
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from PIL import Image
 
-from .workspace_paths import PROBE_CACHE_FILE, stable_id, thumb_path
-from .workspace_store import get_history_by_id, load_history, load_manifest, read_json, write_json
+from .sqlite_util import CACHE_SCHEMA, connect_db
+from .workspace_paths import CACHE_DB_FILE, stable_id, thumb_path
+from .workspace_store import get_history_by_id, load_history, load_history_paths, load_manifest
 from .constants import (
     PROBE_POOL_WORKERS,
     PROBE_TIMEOUT,
@@ -191,7 +191,13 @@ def _build_history_path_index() -> Tuple[Set[str], Set[str], Dict[str, Dict[str,
 
 def processed_paths() -> Set[str]:
     """已处理视频路径集合（normcase）：ok 的现路径 + skipped 的原路径。"""
-    done, _, _ = _build_history_path_index()
+    done: Set[str] = set()
+    for _, status, orig_p, new_p in load_history_paths():
+        if status in ("ok", "skipped"):
+            if new_p:
+                done.add(norm_path(new_p))
+            if status == "skipped" and orig_p:
+                done.add(norm_path(orig_p))
     return done
 
 
@@ -219,80 +225,65 @@ _thumb_inflight: Set[str] = set()
 _thumb_inflight_lock = threading.Lock()
 
 
-_probe_mem: Dict[str, Dict[str, Any]] = {}
-_probe_loaded = False
-# 探针缓存攒批落盘：miss 只进内存，防抖后统一写盘
-_probe_dirty = False
-# _probe_mem 唯一锁：并发 probe/prune/flush 互斥；落盘写快照避免遍历期间变更
-_probe_lock = threading.Lock()
-_probe_last_flush = 0.0
-
-
 def probe_video(path: str) -> Dict[str, Any]:
     """探针元数据子集：先读缓存（mtime+size 校验），未命中真探针并写回。"""
-    global _probe_loaded, _probe_dirty
     key = norm_path(path)
     try:
         st = path_stat(path)
         mtime, size = int(st.st_mtime), st.st_size
     except OSError:
         mtime, size = 0, 0
-    with _probe_lock:
-        if not _probe_loaded:
-            _probe_mem.update(read_json(PROBE_CACHE_FILE, {}))
-            _probe_loaded = True
-        ent = _probe_mem.get(key)
-        if ent and ent.get("mtime") == mtime and ent.get("size") == size \
-                and ent.get("duration"):
-            return {k: ent.get(k) for k in ("duration", "size", "resolution",
-                                            "codec", "audio_codec", "has_audio")}
+    if CACHE_DB_FILE.exists():
+        with connect_db(CACHE_DB_FILE, CACHE_SCHEMA, cache=True) as conn:
+            row = conn.execute(
+                "SELECT mtime, size, duration, resolution, codec, audio_codec, has_audio "
+                "FROM probe_cache WHERE path_key = ?",
+                (key,),
+            ).fetchone()
+            if row and row["mtime"] == mtime and row["size"] == size and row["duration"]:
+                return {
+                    "duration": row["duration"],
+                    "size": row["size"],
+                    "resolution": row["resolution"],
+                    "codec": row["codec"],
+                    "audio_codec": row["audio_codec"],
+                    "has_audio": bool(row["has_audio"]),
+                }
     info = _ffprobe_video(path)
     if info:
-        entry = {"mtime": mtime, "size": size, **info}
-        with _probe_lock:
-            _probe_mem[key] = entry
-            _probe_dirty = True
+        with connect_db(CACHE_DB_FILE, CACHE_SCHEMA, cache=True) as conn:
+            conn.execute(
+                """INSERT OR REPLACE INTO probe_cache (
+                       path_key, mtime, size, duration, resolution, codec, audio_codec, has_audio
+                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    key, mtime, size,
+                    int(info.get("duration") or 0),
+                    str(info.get("resolution") or ""),
+                    str(info.get("codec") or ""),
+                    str(info.get("audio_codec") or ""),
+                    int(bool(info.get("has_audio"))),
+                ),
+            )
     return info
 
 
-def flush_probe_cache(force: bool = False, debounce: float = 1.5) -> None:
-    global _probe_dirty, _probe_last_flush
-    now = time.time()
-    with _probe_lock:
-        if not _probe_dirty:
-            return
-        if not force and now - _probe_last_flush < debounce:
-            return
-        snapshot = dict(_probe_mem)
-        _probe_dirty = False
-        _probe_last_flush = now
-    write_json(PROBE_CACHE_FILE, snapshot)
-
-
 def prune_probe_cache(paths) -> None:
-    global _probe_dirty
-    if not _probe_loaded:
+    if not CACHE_DB_FILE.exists():
         return
     keep = {norm_path(p) for p in paths}
-    with _probe_lock:
-        stale = [k for k in _probe_mem if k not in keep]
-        for k in stale:
-            del _probe_mem[k]
+    with connect_db(CACHE_DB_FILE, CACHE_SCHEMA, cache=True) as conn:
+        stale = [(r[0],) for r in conn.execute("SELECT path_key FROM probe_cache") if r[0] not in keep]
         if stale:
-            _probe_dirty = True
-    flush_probe_cache(force=True)
+            conn.executemany("DELETE FROM probe_cache WHERE path_key = ?", stale)
 
 
 def clear_probe_cache() -> None:
-    """清空探针缓存：内存条目与磁盘文件一并删除（清除全部缓存时调用）。"""
-    global _probe_dirty
-    with _probe_lock:
-        _probe_mem.clear()
-        _probe_dirty = False
-    try:
-        PROBE_CACHE_FILE.unlink(missing_ok=True)
-    except OSError:
-        pass
+    """清空探针缓存表。"""
+    if not CACHE_DB_FILE.exists():
+        return
+    with connect_db(CACHE_DB_FILE, CACHE_SCHEMA, cache=True) as conn:
+        conn.execute("DELETE FROM probe_cache")
 
 
 def _ffprobe_video(path: str) -> Dict[str, Any]:

@@ -31,8 +31,8 @@ class _SimilarTestBase(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
         self.root = Path(self._tmp.name)
-        p = mock.patch("gui_app.api_mixins.sources.SIMILAR_CACHE_FILE",
-                       self.root / "similar_cache.json")
+        p = mock.patch("gui_app.api_mixins.sources.CACHE_DB_FILE",
+                       self.root / "cache.db")
         p.start()
         self.addCleanup(p.stop)
         self.addCleanup(self._tmp.cleanup)

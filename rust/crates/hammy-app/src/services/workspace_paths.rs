@@ -52,19 +52,16 @@ pub fn thumb_dir() -> PathBuf {
     workspace_root().join("thumbnails")
 }
 
-/// Python 对位 `NFO_DIR`。
-pub fn nfo_dir() -> PathBuf {
-    workspace_root().join("nfo")
-}
-
-/// Python 对位 `MANIFEST_FILE`。
 pub fn manifest_file() -> PathBuf {
     workspace_root().join("manifest.json")
 }
 
-/// Python 对位 `HISTORY_FILE`。
-pub fn history_file() -> PathBuf {
-    workspace_root().join("history.json")
+pub fn workspace_db_file() -> PathBuf {
+    workspace_root().join("workspace.db")
+}
+
+pub fn cache_db_file() -> PathBuf {
+    workspace_root().join("cache.db")
 }
 
 /// Python 对位 `PROMPTS_FILE`。
@@ -75,21 +72,6 @@ pub fn prompts_file() -> PathBuf {
 /// Python 对位 `CONFIG_FILE`。
 pub fn config_file() -> PathBuf {
     workspace_root().join("config.json")
-}
-
-/// Python 对位 `PROBE_CACHE_FILE`。
-pub fn probe_cache_file() -> PathBuf {
-    workspace_root().join("probe_cache.json")
-}
-
-/// 关键帧探针缓存（meta + key_ts）。
-pub fn probe_kf_cache_file() -> PathBuf {
-    workspace_root().join("probe_kf_cache.json")
-}
-
-/// Python 对位 `SIMILAR_CACHE_FILE`。
-pub fn similar_cache_file() -> PathBuf {
-    workspace_root().join("similar_cache.json")
 }
 
 // ── 扩展模块数据目录（可插拔：卸载模块时整目录删除，config.json 不持有模块键）──
@@ -114,9 +96,8 @@ pub fn tagger_config_file() -> PathBuf {
     workspace_root().join("tagger").join("config.json")
 }
 
-/// Python 对位 `TAGGER_TAGS_FILE`（标签结果）。
-pub fn tagger_tags_file() -> PathBuf {
-    workspace_root().join("tagger").join("tags.json")
+pub fn tagger_db_file() -> PathBuf {
+    workspace_root().join("tagger").join("tagger.db")
 }
 
 /// Python 对位 `TRANSCRIBE_CONFIG_FILE`（语音转录模块配置）。
@@ -124,19 +105,13 @@ pub fn transcribe_config_file() -> PathBuf {
     workspace_root().join("transcribe").join("config.json")
 }
 
-/// Python 对位 `TRANSCRIBE_TRANSCRIPTS_FILE`（轻量转录索引）。
-pub fn transcribe_transcripts_file() -> PathBuf {
-    workspace_root().join("transcribe").join("transcripts.json")
+pub fn transcribe_db_file() -> PathBuf {
+    workspace_root().join("transcribe").join("transcribe.db")
 }
 
 /// Python 对位 `TRANSCRIBE_SRT_DIR`（SRT 字幕）。
 pub fn transcribe_srt_dir() -> PathBuf {
     workspace_root().join("transcribe").join("srt")
-}
-
-/// Python 对位 `TAG_LIBRARY_FILE`。
-pub fn term_library_file() -> PathBuf {
-    workspace_root().join("term_library.json")
 }
 
 // ═══ 稳定 ID ════════════════════════════════════════════════════
@@ -149,14 +124,8 @@ pub fn stable_id(path: &str) -> String {
     format!("{:x}", h.finalize())[..16].to_string()
 }
 
-/// Python 对位 `thumb_path`。
 pub fn thumb_path(vid: &str) -> PathBuf {
     thumb_dir().join(format!("{vid}.jpg"))
-}
-
-/// Python 对位 `nfo_path`。
-pub fn nfo_path(vid: &str) -> PathBuf {
-    nfo_dir().join(format!("{vid}.nfo"))
 }
 
 #[cfg(test)]
@@ -206,7 +175,7 @@ mod tests {
     }
 
     #[test]
-    fn thumb_and_nfo_paths() {
+    fn thumb_and_db_paths() {
         // 全局根会随其他用例切换，需持共享测试锁
         let _g = crate::services::test_util::test_lock();
         let root = workspace_root();
@@ -214,8 +183,13 @@ mod tests {
             thumb_path("abc123"),
             root.join("thumbnails").join("abc123.jpg")
         );
-        assert_eq!(nfo_path("abc123"), root.join("nfo").join("abc123.nfo"));
+        assert_eq!(workspace_db_file(), root.join("workspace.db"));
+        assert_eq!(cache_db_file(), root.join("cache.db"));
         assert_eq!(llama_config_file(), root.join("llama").join("config.json"));
-        assert_eq!(term_library_file(), root.join("term_library.json"));
+        assert_eq!(tagger_db_file(), root.join("tagger").join("tagger.db"));
+        assert_eq!(
+            transcribe_db_file(),
+            root.join("transcribe").join("transcribe.db")
+        );
     }
 }

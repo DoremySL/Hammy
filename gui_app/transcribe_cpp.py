@@ -490,3 +490,80 @@ def run_inject_batch(video_paths: List[str],
 
 # ── 转写 worker（venv 内按路径执行）──
 _WORKER_SCRIPT = Path(__file__).resolve().parent / "transcribe_worker.py"
+
+
+# ── 转写索引（SQLite transcribe.db）──
+
+
+def save_transcript_records(records: Dict[str, Dict[str, str]]) -> None:
+    if not records:
+        return
+    from .sqlite_util import TRANSCRIBE_SCHEMA, connect_db
+    from .workspace_paths import TRANSCRIBE_DB_FILE
+    with connect_db(TRANSCRIBE_DB_FILE, TRANSCRIBE_SCHEMA) as conn:
+        conn.executemany(
+            "INSERT OR REPLACE INTO transcripts (vid, language, model) VALUES (?, ?, ?)",
+            [(str(vid), str(d.get("language") or ""), str(d.get("model") or ""))
+             for vid, d in records.items()],
+        )
+
+
+def get_transcript_language(vid: str) -> str:
+    from .sqlite_util import TRANSCRIBE_SCHEMA, connect_db
+    from .workspace_paths import TRANSCRIBE_DB_FILE
+    if not TRANSCRIBE_DB_FILE.exists():
+        return ""
+    with connect_db(TRANSCRIBE_DB_FILE, TRANSCRIBE_SCHEMA) as conn:
+        row = conn.execute(
+            "SELECT language FROM transcripts WHERE vid = ?", (str(vid),)
+        ).fetchone()
+        return row["language"] if row else ""
+
+
+def list_transcribed_vids() -> List[str]:
+    from .sqlite_util import TRANSCRIBE_SCHEMA, connect_db
+    from .workspace_paths import TRANSCRIBE_DB_FILE
+    if not TRANSCRIBE_DB_FILE.exists():
+        return []
+    with connect_db(TRANSCRIBE_DB_FILE, TRANSCRIBE_SCHEMA) as conn:
+        return [r[0] for r in conn.execute("SELECT vid FROM transcripts")]
+
+
+def load_transcript_map(vids: Optional[List[str]] = None) -> Dict[str, Dict[str, str]]:
+    from .sqlite_util import TRANSCRIBE_SCHEMA, connect_db
+    from .workspace_paths import TRANSCRIBE_DB_FILE
+    if not TRANSCRIBE_DB_FILE.exists():
+        return {}
+    with connect_db(TRANSCRIBE_DB_FILE, TRANSCRIBE_SCHEMA) as conn:
+        if vids is not None:
+            keys = [str(v) for v in vids]
+            if not keys:
+                return {}
+            ph = ",".join("?" for _ in keys)
+            rows = conn.execute(
+                f"SELECT vid, language, model FROM transcripts WHERE vid IN ({ph})", keys
+            )
+        else:
+            rows = conn.execute("SELECT vid, language, model FROM transcripts")
+        return {r["vid"]: {"language": r["language"], "model": r["model"]} for r in rows}
+
+
+def clear_transcript_records() -> None:
+    from .sqlite_util import TRANSCRIBE_SCHEMA, connect_db
+    from .workspace_paths import TRANSCRIBE_DB_FILE
+    if not TRANSCRIBE_DB_FILE.exists():
+        return
+    with connect_db(TRANSCRIBE_DB_FILE, TRANSCRIBE_SCHEMA) as conn:
+        conn.execute("DELETE FROM transcripts")
+
+
+def rename_transcript_vid(old_vid: str, new_vid: str) -> None:
+    from .sqlite_util import TRANSCRIBE_SCHEMA, connect_db
+    from .workspace_paths import TRANSCRIBE_DB_FILE
+    if not TRANSCRIBE_DB_FILE.exists():
+        return
+    with connect_db(TRANSCRIBE_DB_FILE, TRANSCRIBE_SCHEMA) as conn:
+        if conn.execute("SELECT 1 FROM transcripts WHERE vid = ?", (old_vid,)).fetchone() is None:
+            return
+        conn.execute("DELETE FROM transcripts WHERE vid = ?", (new_vid,))
+        conn.execute("UPDATE transcripts SET vid = ? WHERE vid = ?", (new_vid, old_vid))

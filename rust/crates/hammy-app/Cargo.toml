@@ -30,6 +30,7 @@ tauri-plugin-dialog = "2"
 tempfile = "3"
 # NFO 重新导入按 XML 声明解码（GBK/Big5 等 CJK 编码）
 encoding_rs = "0.8"
+rusqlite.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys.workspace = true

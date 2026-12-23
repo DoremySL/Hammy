@@ -3,6 +3,7 @@
    ════════════════════════════════════════════════════════════ */
 function tmNormItems(items) {
   return (items || []).map(x => ({
+    id: x.id ?? null,
     keyword: x.keyword || '',
     description: x.description || '',
     related: x.related || '',
@@ -12,15 +13,6 @@ function tmNormItems(items) {
 
 function tmAllGroups(items) {
   return [...new Set(items.map(x => x.group).filter(Boolean))].sort();
-}
-
-async function persistTermLibrary() {
-  const r = await callApi('save_term_library', state.tmItems, state.tmMode, [...state.tmDisabled]);
-  if (!r || !r.ok) {
-    toast('保存失败: ' + ((r && r.error) || '未知错误'), 'err');
-    return false;
-  }
-  return true;
 }
 
 async function tmLeaveGuard() {
@@ -72,9 +64,15 @@ function renderTermsTab(lib) {
     </div>`;
   $$('#tm-mode-seg .pill').forEach(p => p.addEventListener('click', async () => {
     if (state.tmMode === p.dataset.mode) return;
+    const oldMode = state.tmMode;
     state.tmMode = p.dataset.mode;
     $$('#tm-mode-seg .pill').forEach(x => x.classList.toggle('active', x.dataset.mode === state.tmMode));
-    await persistTermLibrary();
+    const r = await callApi('set_term_mode', state.tmMode);
+    if (!r || !r.ok) {
+      state.tmMode = oldMode;
+      $$('#tm-mode-seg .pill').forEach(x => x.classList.toggle('active', x.dataset.mode === state.tmMode));
+      toast('保存失败: ' + ((r && r.error) || '未知错误'), 'err');
+    }
   }));
   let _tmSearchTimer = null;
   $('#tm-search').addEventListener('input', e => {
@@ -177,10 +175,13 @@ async function tmToggleGroup(g) {
   const next = new Set(old);
   next.has(g) ? next.delete(g) : next.add(g);
   state.tmDisabled = next;
-  if (!await persistTermLibrary()) {
+  const r = await callApi('set_term_disabled_groups', [...next]);
+  if (!r || !r.ok) {
     state.tmDisabled = old;
+    toast('保存失败: ' + ((r && r.error) || '未知错误'), 'err');
     return;
   }
+  state.tmDisabled = new Set(r.disabled_groups || []);
   const dd = $('#tm-group-dd');
   if (dd) dd.querySelector('.dd-panel').innerHTML = tmGroupDdOptions();
   renderTermRows();
@@ -278,15 +279,17 @@ function tmRowMenu(e, idx) {
 }
 
 async function tmDeleteIndices(delList) {
-  const before = state.tmItems;
   const delSet = new Set(delList);
   if (!await showConfirm(`确定删除选中的 ${delList.length} 个词条？`, { okText: '删除' })) return;
   if (delSet.has(state.tmEditIdx) && !state.tmAddMode && !await tmLeaveGuard()) return;
-  state.tmItems = before.filter((_, i) => !delSet.has(i));
-  if (!await persistTermLibrary()) {
-    state.tmItems = before;
+  const ids = delList.map(i => state.tmItems[i]?.id).filter(id => id != null);
+  const r = await callApi('delete_terms', ids);
+  if (!r || !r.ok) {
+    toast('删除失败: ' + ((r && r.error) || '未知错误'), 'err');
     return;
   }
+  state.tmItems = state.tmItems.filter((_, i) => !delSet.has(i));
+  if (Array.isArray(r.disabled_groups)) state.tmDisabled = new Set(r.disabled_groups);
   state.tmSelected.clear();
   state.tmSelAnchor = null;
   if (state.tmAddMode) {
@@ -299,6 +302,7 @@ async function tmDeleteIndices(delList) {
     const shift = [...delSet].filter(i => i < state.tmEditIdx).length;
     state.tmEditIdx -= shift;
   }
+  tmRenderGroupDd();
   renderTermRows();
 }
 
@@ -473,12 +477,12 @@ async function tmApplyAdd() {
   if (tmRelatedDupCheck(state.tmItems, f.group, f.related, -1)) {
     toast('该英文名在 tagger 分组已存在: ' + f.related, 'err'); return;
   }
-  const item = { keyword: f.keyword, description: f.description, related: f.related, group: f.group };
-  state.tmItems.unshift(item);
-  if (!await persistTermLibrary()) {
-    state.tmItems.shift();
+  const r = await callApi('add_term', { keyword: f.keyword, description: f.description, related: f.related, group: f.group });
+  if (!r || !r.ok) {
+    toast('添加失败: ' + ((r && r.error) || '未知错误'), 'err');
     return;
   }
+  state.tmItems.unshift(r.item);
   state.tmDirty = false;
   if (state.tmGroupFilter && state.tmGroupFilter !== '__default__' && state.tmGroupFilter !== f.group) {
     state.tmGroupFilter = f.group;
@@ -501,12 +505,15 @@ async function tmApplyEdit() {
   if (tmRelatedDupCheck(state.tmItems, f.group, f.related, idx)) {
     toast('该英文名在 tagger 分组已存在: ' + f.related, 'err'); return;
   }
-  const old = { ...state.tmItems[idx] };
-  state.tmItems[idx] = { keyword: f.keyword, description: f.description, related: f.related, group: f.group };
-  if (!await persistTermLibrary()) {
-    state.tmItems[idx] = old;
+  const r = await callApi('update_term', state.tmItems[idx].id, {
+    keyword: f.keyword, description: f.description, related: f.related, group: f.group,
+  });
+  if (!r || !r.ok) {
+    toast('保存失败: ' + ((r && r.error) || '未知错误'), 'err');
     return;
   }
+  state.tmItems[idx] = r.item;
+  if (Array.isArray(r.disabled_groups)) state.tmDisabled = new Set(r.disabled_groups);
   state.tmDirty = false;
   const ed = $('#tm-editor');
   const ng = ed && ed.querySelector('#tm-f-newgroup');
@@ -547,12 +554,12 @@ async function importTerms() {
   const skipped = incoming.length - fresh.length;
   if (state.tmItems.length &&
       !await showConfirm(`将追加 ${fresh.length} 个新词条${skipped ? `（跳过已存在 ${skipped} 个）` : ''}，确定继续？`, { okText: '追加导入' })) return;
-  const before = state.tmItems;
-  state.tmItems = [...fresh, ...before];
-  if (!await persistTermLibrary()) {
-    state.tmItems = before;
+  const r = await callApi('import_terms_batch', fresh);
+  if (!r || !r.ok) {
+    toast('导入保存失败: ' + ((r && r.error) || '未知错误'), 'err');
     return;
   }
+  state.tmItems = [...(r.items || []), ...state.tmItems];
   state.tmSelected.clear();
   state.tmSelAnchor = null;
   state.tmEditIdx = -1;
@@ -562,12 +569,12 @@ async function importTerms() {
   renderTermRows();
   tmRenderEditor();
   refreshTaggerSearchCache();
-  toast(`已导入 ${fresh.length} 个新词条` +
+  toast(`已导入 ${r.imported} 个新词条` +
     (relSkipped ? `，另跳过 ${relSkipped} 个英文名重复的 tagger 条目` : ''), 'ok');
 }
 
 async function exportTerms() {
-  const res = await callApi('export_term_library', tmNormItems(state.tmItems));
+  const res = await callApi('export_term_library');
   if (!res || res.cancelled) return;
   if (res.ok) toast('已导出到: ' + (res.path || ''), 'ok');
   else toast('导出失败: ' + (res.error || ''), 'err');
@@ -599,11 +606,8 @@ function tmRelatedDupCheck(items, group, related, excludeIdx) {
     (x.related || '').toLowerCase() === related.toLowerCase());
 }
 
-async function openTermLibraryEditor(prefill, targetIdx = -1) {
-  const cur = await callApi('get_term_library');
-  if (!cur) return;
-  const items = tmNormItems(cur.items);
-  const isEdit = targetIdx >= 0;
+async function openTermLibraryEditor(prefill, targetItem = null) {
+  const isEdit = !!(targetItem && targetItem.id != null);
   const bg = document.createElement('div');
   bg.className = 'tm-editor-bg';
   bg.innerHTML = `
@@ -635,23 +639,14 @@ async function openTermLibraryEditor(prefill, targetIdx = -1) {
   bg.querySelector('#tm-add-cancel').onclick = () => bg.remove();
   bg.querySelector('#tm-add-save').onclick = async () => {
     const f = tmCollectFields(root);
-    if (isEdit) f.related = items[targetIdx].related;  // 英文映射键只读
+    if (isEdit) f.related = targetItem.related || '';
     if (!f.keyword) { kwEl.focus(); return; }
-    if (items.some((x, i) => i !== targetIdx && x.keyword.toLowerCase() === f.keyword.toLowerCase())) {
-      toast('词条已存在: ' + f.keyword, 'err');
-      kwEl.focus(); kwEl.select();
-      return;
-    }
-    if (tmRelatedDupCheck(items, f.group, f.related, targetIdx)) {
-      toast('该英文名在 tagger 分组已存在: ' + f.related, 'err');
-      return;
-    }
     const entry = { keyword: f.keyword, description: f.description, related: f.related, group: f.group };
-    if (isEdit) items.splice(targetIdx, 1, entry);
-    else items.unshift(entry);
     const saveBtn = bg.querySelector('#tm-add-save');
     saveBtn.disabled = true;
-    const r = await callApi('save_term_library', items, cur.mode || 'off', cur.disabled_groups || []);
+    const r = isEdit
+      ? await callApi('update_term', targetItem.id, entry)
+      : await callApi('add_term', entry);
     if (r && r.ok) {
       bg.remove();
       toast(isEdit ? `已保存: ${f.keyword}` : `已加入词条检索: ${f.keyword}`, 'ok');
@@ -670,12 +665,9 @@ async function openTermAddToSearch(name, asRelated, group = '') {
 }
 
 async function openTaggerTermEdit(enName) {
-  const cur = await callApi('get_term_library');
-  if (!cur) return;
-  const items = tmNormItems(cur.items);
-  const idx = items.findIndex(x => TAGGER_TERM_GROUPS.includes(x.group) && x.related === enName);
-  if (idx < 0) { await openTermAddToSearch(enName, true, 'Hammy-tagger-G'); return; }
-  return openTermLibraryEditor({ ...items[idx] }, idx);
+  const res = await callApi('get_tagger_term', enName);
+  if (!res || !res.item) { await openTermAddToSearch(enName, true, 'Hammy-tagger-G'); return; }
+  return openTermLibraryEditor({ ...res.item }, res.item);
 }
 
 async function deleteTaggerTag(vid, group, name) {

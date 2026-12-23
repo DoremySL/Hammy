@@ -1,6 +1,7 @@
 """关键帧探针缓存：命中/内容指纹/配置隔离/失败不写/清除。"""
-import json
+import contextlib
 import os
+import sqlite3
 import sys
 import tempfile
 import threading
@@ -22,7 +23,7 @@ class TestProbeCache(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.video = Path(self.tmp.name, "a.mp4")
         self.video.write_bytes(b"A" * 1024)
-        self.cache_file = Path(self.tmp.name, "probe_kf_cache.json")
+        self.cache_file = Path(self.tmp.name, "cache.db")
         video_mod.init_probe_cache(str(self.cache_file))
         self.cfg = Config(sampling_points=5, frames_per_point=3)
         self.calls = []
@@ -127,8 +128,13 @@ class TestProbeCache(unittest.TestCase):
         self.assertEqual(self.calls.count("meta"), 2)
 
     def test_old_schema_entries_pruned(self):
-        self.cache_file.write_text(json.dumps({"0:0:5:3:direct:1": {"fp": "x"}}),
-                                   encoding="utf-8")
+        with contextlib.closing(sqlite3.connect(str(self.cache_file))) as conn:
+            conn.execute(video_mod._PROBE_KF_DDL)
+            conn.execute(
+                "INSERT INTO probe_kf_cache VALUES (?, ?, ?, ?)",
+                ("0:0:5:3:direct:1", "x", "{}", "[]"),
+            )
+            conn.commit()
         video_mod.init_probe_cache(str(self.cache_file))
         self._run()
         self.assertEqual(self.calls, ["meta", "probe"])
@@ -152,7 +158,9 @@ class TestProbeCache(unittest.TestCase):
         self._run()
         self.assertTrue(self.cache_file.exists())
         video_mod.clear_probe_cache()
-        self.assertFalse(self.cache_file.exists())
+        with contextlib.closing(sqlite3.connect(str(self.cache_file))) as conn:
+            cnt = conn.execute("SELECT COUNT(*) FROM probe_kf_cache").fetchone()[0]
+        self.assertEqual(cnt, 0)
         self._run()
         self.assertEqual(self.calls.count("probe"), 2)
 

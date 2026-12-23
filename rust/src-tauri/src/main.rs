@@ -111,7 +111,7 @@ fn main() {
                 hammy_app::crash_log::show_msgbox(&msg, "依赖缺失");
                 std::process::exit(1);
             }
-            // Python `_init_workspace` 对位：预写 + 清空来源（history/缩略图/NFO 保留）
+            // Python `_init_workspace` 对位：预写 + 清空来源（history/缩略图保留）
             if let Err(e) = hammy_app::services::workspace_store::ensure_workspace() {
                 hammy_app::crash_log::write(&format!("ensure_workspace 失败: {e}\n"));
                 hammy_app::crash_log::show_msgbox(

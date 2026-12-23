@@ -34,18 +34,14 @@ pub fn cleanup_once(app: &AppHandle) {
     }
     // Python: api.stop_similar_scan()
     let _ = crate::services::similar::stop_similar_scan();
-    // Python 同款轮询：等 history 落盘信号，最长 30s
+    // 等 runner 完成当前文件
     if state.runner.is_running() {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         while state.runner.is_running() && std::time::Instant::now() < deadline {
-            if state.runner.history_flushed().load(Ordering::SeqCst) {
-                break;
-            }
             std::thread::sleep(std::time::Duration::from_millis(500));
         }
-        // Python: 线程仍存活即告警
         if state.runner.is_running() {
-            let msg = "[cleanup] runner 未在 30s 内完成 history 落盘，最后一批处理记录可能丢失\n";
+            let msg = "[cleanup] runner 未在 30s 内退出\n";
             log_bridge::stderr_line(msg);
             crate::crash_log::write(msg);
         }

@@ -116,40 +116,35 @@ def _onnx_precision(cfg: Dict[str, Any]) -> str:
     return precision if precision in ("fp16", "fp32") else "fp32"
 
 
-_lib_cache: Dict[str, Any] = {"mtime": None, "map": None}
+_lib_cache: Dict[str, Any] = {"sig": None, "map": None}
 
 
 def load_term_library_map() -> Optional[Dict[str, Dict[str, str]]]:
-    """词条库英文名 → {zh, desc, group}（A/C 组全量，mtime 缓存）；None = 库缺失/损坏。"""
-    from .workspace_paths import TERM_LIBRARY_FILE
-    from .workspace_store import read_json
+    """词条库英文名 → {zh, desc, group}（A/C 组全量）；None = 库缺失/空。"""
+    from . import prompts
+    from .workspace_paths import WORKSPACE_DB_FILE
     global _lib_cache
     try:
-        mtime = TERM_LIBRARY_FILE.stat().st_mtime
+        st = WORKSPACE_DB_FILE.stat()
+        sig = (str(WORKSPACE_DB_FILE), st.st_mtime_ns, st.st_size, prompts.term_library_version())
     except OSError:
-        _lib_cache = {"mtime": None, "map": None}
+        _lib_cache = {"sig": None, "map": None}
         return None
-    if _lib_cache["mtime"] == mtime:
+    if _lib_cache["sig"] == sig:
         return _lib_cache["map"]
     mapping: Optional[Dict[str, Dict[str, str]]] = None
     try:
-        data = read_json(TERM_LIBRARY_FILE, None)
-        items = data.get("items") if isinstance(data, dict) else None
-        if isinstance(items, list):
+        rows = prompts.load_tagger_term_rows()
+        if rows is not None:
             lib: Dict[str, Dict[str, str]] = {}
             dup: List[str] = []
-            for it in items:
-                if not isinstance(it, dict) or str(it.get("group") or "") not in _TAGGER_GROUPS:
-                    continue
-                en = str(it.get("related") or "").strip()
-                zh = str(it.get("keyword") or "").strip()
+            for zh, desc, en, grp in rows:
                 if not en or not zh:
                     continue
                 if en in lib:
                     dup.append(en)
-                    continue  # 首见为准
-                lib[en] = {"zh": zh, "desc": str(it.get("description") or "").strip(),
-                           "group": str(it.get("group") or "")}
+                    continue
+                lib[en] = {"zh": zh, "desc": desc, "group": grp}
             if lib:
                 mapping = lib
             if dup:
@@ -158,13 +153,13 @@ def load_term_library_map() -> Optional[Dict[str, Dict[str, str]]]:
     except Exception as e:
         _log(f"[词条检索] 词条库解析失败，本次不过滤降级为仅英文: {e}")
         mapping = None
-    _lib_cache = {"mtime": mtime, "map": mapping}
+    _lib_cache = {"sig": sig, "map": mapping}
     return mapping
 
 
 def import_preset_terms(log_fn: Optional[Callable[[str], None]] = None) -> Dict[str, Any]:
     """安装尾部导入预设标签包到词条检索库（幂等，按英文名去重）。"""
-    from .prompts import load_term_library, save_term_library
+    from .prompts import import_terms
     from .workspace_store import read_json
     src = _repo_dir() / PRESET_TERMS_FILE
     if not src.is_file():
@@ -177,33 +172,9 @@ def import_preset_terms(log_fn: Optional[Callable[[str], None]] = None) -> Dict[
     if not entries:
         _log("[词条检索] 预设标签包格式无效，跳过导入", log_fn)
         return {"imported": 0, "skipped": 0}
-    lib = load_term_library()  # {mode, disabled_groups, items}
-    items = lib["items"]
-    lib_en = {it["related"] for it in items if it.get("group") in _TAGGER_GROUPS}
-    lib_kw = {it["keyword"] for it in items}
-    fresh, skipped = [], 0
-    for it in entries:
-        if not isinstance(it, dict):
-            continue
-        en = str(it.get("related") or "").strip()
-        zh = str(it.get("keyword") or "").strip()
-        if not en or not zh:
-            continue
-        if en in lib_en or zh in lib_kw:
-            skipped += 1
-            continue
-        entry = {"keyword": zh,
-                 "description": str(it.get("description") or "").strip(),
-                 "related": en,
-                 "group": str(it.get("group") or "")}
-        items.append(entry)
-        lib_en.add(en)
-        lib_kw.add(zh)
-        fresh.append(entry)
-    if fresh:
-        save_term_library(items, lib["mode"], lib["disabled_groups"])
-    _log(f"[词条检索] 预设标签导入完成: 新增 {len(fresh)} 条，跳过 {skipped} 条（已存在）", log_fn)
-    return {"imported": len(fresh), "skipped": skipped, "mode": lib["mode"]}
+    r = import_terms(entries)
+    _log(f"[词条检索] 预设标签导入完成: 新增 {r['imported']} 条，跳过 {r['skipped']} 条（已存在）", log_fn)
+    return {"imported": r["imported"], "skipped": r["skipped"], "mode": r["mode"]}
 
 
 def tagger_injection(entry: Dict[str, Any], lib: Optional[Dict[str, Dict[str, str]]],
@@ -237,27 +208,169 @@ def tagger_injection(entry: Dict[str, Any], lib: Optional[Dict[str, Dict[str, st
 
 
 def save_tag_results(results: Dict[str, Any]) -> None:
-    """将辅助分类标签结果合并保存到 tagger/tags.json（失败条目不落盘）。"""
-    from .workspace_paths import TAGGER_TAGS_FILE
-    from .workspace_store import update_json
+    """将辅助分类标签结果合并保存到 tagger.db。"""
+    from .sqlite_util import TAGGER_SCHEMA, connect_db
+    from .workspace_paths import TAGGER_DB_FILE
 
-    def _mutate(current):
-        if not isinstance(current, dict):
-            current = {}
-        for vid, data in results.items():
-            if data.get("error"):
-                continue
-            entry = {
-                "character_tags": data.get("character_tags", []),
-                "ip_tags": data.get("ip_tags", []),
-                "general_tags": data.get("general_tags", []),
+    valid = [(vid, data) for vid, data in results.items() if not data.get("error")]
+    if not valid:
+        return
+    with connect_db(TAGGER_DB_FILE, TAGGER_SCHEMA) as conn:
+        for vid, data in valid:
+            vid_s = str(vid)
+            cat = str(data.get("category") or "")
+            conn.execute(
+                "INSERT OR REPLACE INTO tagger_videos (vid, category) VALUES (?, ?)",
+                (vid_s, cat),
+            )
+            rows = []
+            for _, gkey in _SEC_KEYS:
+                for pos, t in enumerate(data.get(gkey) or []):
+                    name = str(t.get("name") or "")
+                    if name:
+                        rows.append((vid_s, gkey, name, float(t.get("score") or 0), pos))
+            if rows:
+                conn.executemany(
+                    "INSERT OR REPLACE INTO tagger_tags (vid, group_name, name, score, pos) "
+                    "VALUES (?, ?, ?, ?, ?)",
+                    rows,
+                )
+
+
+def load_tagger_entry(vid: str) -> Optional[Dict[str, Any]]:
+    """查询单个视频的 tagger 结果。"""
+    from .sqlite_util import TAGGER_SCHEMA, connect_db
+    from .workspace_paths import TAGGER_DB_FILE
+    if not TAGGER_DB_FILE.exists():
+        return None
+    with connect_db(TAGGER_DB_FILE, TAGGER_SCHEMA) as conn:
+        vrow = conn.execute(
+            "SELECT category FROM tagger_videos WHERE vid = ?", (str(vid),)
+        ).fetchone()
+        if vrow is None:
+            return None
+        entry: Dict[str, Any] = {
+            "character_tags": [],
+            "ip_tags": [],
+            "general_tags": [],
+        }
+        if vrow["category"]:
+            entry["category"] = vrow["category"]
+        for r in conn.execute(
+            "SELECT group_name, name, score FROM tagger_tags WHERE vid = ? ORDER BY pos ASC",
+            (str(vid),),
+        ):
+            if r["group_name"] in entry:
+                entry[r["group_name"]].append({"name": r["name"], "score": r["score"]})
+        return entry
+
+
+def load_tagger_map(vids: Optional[List[str]] = None) -> Dict[str, Dict[str, Any]]:
+    """批量加载 tagger 结果（vids=None 时全量）。"""
+    from .sqlite_util import TAGGER_SCHEMA, connect_db
+    from .workspace_paths import TAGGER_DB_FILE
+    if not TAGGER_DB_FILE.exists():
+        return {}
+    out: Dict[str, Dict[str, Any]] = {}
+    with connect_db(TAGGER_DB_FILE, TAGGER_SCHEMA) as conn:
+        if vids is not None:
+            keys = [str(v) for v in vids]
+            if not keys:
+                return {}
+            ph = ",".join("?" for _ in keys)
+            vrows = conn.execute(f"SELECT vid, category FROM tagger_videos WHERE vid IN ({ph})", keys)
+            trows = conn.execute(
+                f"SELECT vid, group_name, name, score FROM tagger_tags "
+                f"WHERE vid IN ({ph}) ORDER BY vid, pos ASC",
+                keys,
+            )
+        else:
+            vrows = conn.execute("SELECT vid, category FROM tagger_videos")
+            trows = conn.execute(
+                "SELECT vid, group_name, name, score FROM tagger_tags ORDER BY vid, pos ASC"
+            )
+        for r in vrows:
+            ent: Dict[str, Any] = {
+                "character_tags": [],
+                "ip_tags": [],
+                "general_tags": [],
             }
-            if data.get("category"):
-                entry["category"] = data["category"]
-            current[vid] = entry
-        return current
+            if r["category"]:
+                ent["category"] = r["category"]
+            out[r["vid"]] = ent
+        for r in trows:
+            ent = out.get(r["vid"])
+            if ent is not None and r["group_name"] in ent:
+                ent[r["group_name"]].append({"name": r["name"], "score": r["score"]})
+    return out
 
-    update_json(TAGGER_TAGS_FILE, _mutate, default_factory=dict)
+
+def get_tagged_vids() -> List[str]:
+    from .sqlite_util import TAGGER_SCHEMA, connect_db
+    from .workspace_paths import TAGGER_DB_FILE
+    if not TAGGER_DB_FILE.exists():
+        return []
+    with connect_db(TAGGER_DB_FILE, TAGGER_SCHEMA) as conn:
+        return [
+            r[0]
+            for r in conn.execute(
+                "SELECT DISTINCT vid FROM tagger_tags "
+                "WHERE group_name IN ('character_tags', 'ip_tags')"
+            )
+        ]
+
+
+def get_category_map() -> Dict[str, str]:
+    from .sqlite_util import TAGGER_SCHEMA, connect_db
+    from .workspace_paths import TAGGER_DB_FILE
+    if not TAGGER_DB_FILE.exists():
+        return {}
+    with connect_db(TAGGER_DB_FILE, TAGGER_SCHEMA) as conn:
+        return {
+            r[0]: r[1]
+            for r in conn.execute("SELECT vid, category FROM tagger_videos WHERE category != ''")
+        }
+
+
+def delete_tagger_tag(vid: str, group: str, name: str) -> bool:
+    """删除指定视频的一条 tagger 标签，返回角色/IP 段是否仍非空。"""
+    from .sqlite_util import TAGGER_SCHEMA, connect_db
+    from .workspace_paths import TAGGER_DB_FILE
+    if not TAGGER_DB_FILE.exists():
+        return False
+    vid_s = str(vid)
+    with connect_db(TAGGER_DB_FILE, TAGGER_SCHEMA) as conn:
+        conn.execute(
+            "DELETE FROM tagger_tags WHERE vid = ? AND group_name = ? AND name = ?",
+            (vid_s, group, name),
+        )
+        row = conn.execute(
+            "SELECT 1 FROM tagger_tags WHERE vid = ? "
+            "AND group_name IN ('character_tags', 'ip_tags') LIMIT 1",
+            (vid_s,),
+        ).fetchone()
+        return row is not None
+
+
+def clear_tagger_tags() -> None:
+    from .sqlite_util import TAGGER_SCHEMA, connect_db
+    from .workspace_paths import TAGGER_DB_FILE
+    if not TAGGER_DB_FILE.exists():
+        return
+    with connect_db(TAGGER_DB_FILE, TAGGER_SCHEMA) as conn:
+        conn.execute("DELETE FROM tagger_videos")
+
+
+def rename_tagger_vid(old_vid: str, new_vid: str) -> None:
+    from .sqlite_util import TAGGER_SCHEMA, connect_db
+    from .workspace_paths import TAGGER_DB_FILE
+    if not TAGGER_DB_FILE.exists():
+        return
+    with connect_db(TAGGER_DB_FILE, TAGGER_SCHEMA) as conn:
+        if conn.execute("SELECT 1 FROM tagger_videos WHERE vid = ?", (old_vid,)).fetchone() is None:
+            return
+        conn.execute("DELETE FROM tagger_videos WHERE vid = ?", (new_vid,))
+        conn.execute("UPDATE tagger_videos SET vid = ? WHERE vid = ?", (new_vid, old_vid))
 
 
 def get_status() -> Dict[str, Any]:

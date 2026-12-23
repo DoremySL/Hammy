@@ -1,11 +1,11 @@
 //! NFO 媒体信息文件生成（Python `batch_rename/nfo.py` 对位；XML 与 minidom.toprettyxml 输出逐字节一致）。
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use chrono::{DateTime, Datelike, Local};
-use log::{debug, warn};
+use log::warn;
 use serde_json::Value;
 
 use crate::naming::parse_creation_time;
@@ -431,32 +431,17 @@ fn _build_nfo_xml(
 
 static _TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
-/// 写入 NFO 文件；返回最终路径，失败返回空串。
-// Python 签名即 9 参（write_nfo 的 GUI 调用面），不改形
-#[allow(clippy::too_many_arguments)]
-pub fn write_nfo(
-    video_path: &str,
+/// 生成 NFO XML 内容；失败返回空串。
+pub fn build_nfo_xml(
     title: &str,
     plot: &str,
     tags: &[String],
     info: &Value,
     original_name: &str,
-    target_dir: Option<&str>,
-    nfo_name: Option<&str>,
     status: &str,
 ) -> String {
-    match write_nfo_inner(
-        video_path,
-        title,
-        plot,
-        tags,
-        info,
-        original_name,
-        target_dir,
-        nfo_name,
-        status,
-    ) {
-        Ok(target) => target,
+    match _build_nfo_xml(title, plot, tags, info, original_name, status) {
+        Ok(xml) => xml,
         Err(e) => {
             warn!("[NFO] 生成失败: {e}");
             String::new()
@@ -464,38 +449,14 @@ pub fn write_nfo(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn write_nfo_inner(
-    video_path: &str,
-    title: &str,
-    plot: &str,
-    tags: &[String],
-    info: &Value,
-    original_name: &str,
-    target_dir: Option<&str>,
-    nfo_name: Option<&str>,
-    status: &str,
-) -> Result<String, String> {
-    let vp = Path::new(video_path);
-    let target: PathBuf = match target_dir {
-        Some(dir) if !dir.is_empty() => {
-            let target_dir_path = Path::new(dir);
-            fs::create_dir_all(to_long_path(target_dir_path)).map_err(|e| e.to_string())?;
-            let name = match nfo_name {
-                Some(n) if !n.is_empty() => n.to_string(),
-                // Python 对位 `nfo_name or f"{vp.stem}.nfo"`
-                _ => format!("{}.nfo", crate::naming::path_stem(vp)),
-            };
-            target_dir_path.join(name)
-        }
-        _ => vp.with_extension("nfo"),
+/// 原子写入 NFO XML 到目标路径。
+pub fn write_nfo_xml(target: &str, content: &str) -> Result<(), String> {
+    let safe_target = to_long_path(Path::new(target));
+    let content = if cfg!(windows) {
+        content.replace('\n', "\r\n")
+    } else {
+        content.to_string()
     };
-    let safe_target = to_long_path(&target);
-    let content = _build_nfo_xml(title, plot, tags, info, original_name, status)?;
-    // Python 对位 text-mode write（newline=None）：\n → CRLF 仅落盘层转换（golden 对拍以构建串为准）
-    let content = content.replace('\n', "\r\n");
-
-    // 原子写入：临时文件 + rename（Python 对位 os.replace）
     let tmp = format!(
         "{}.{}.{}.tmp",
         safe_target.to_string_lossy(),
@@ -510,79 +471,7 @@ fn write_nfo_inner(
         let _ = fs::remove_file(&tmp);
         return Err(e);
     }
-
-    // 汇总日志（与 Python 逐字段对位）
-    let size_mb = match info.get("size") {
-        None => 0.0,
-        Some(Value::Number(n)) => n.as_f64().unwrap_or(0.0) / (1024.0 * 1024.0),
-        // Python 对位 bool 可参与除法（True == 1）
-        Some(Value::Bool(b)) => f64::from(i32::from(*b)) / (1024.0 * 1024.0),
-        Some(Value::Null) => {
-            return Err("unsupported operand type(s) for /: 'NoneType' and 'int'".to_string());
-        }
-        Some(_) => return Err("size is not a number".to_string()),
-    };
-    // Python 对位 `info.get("video", {})` 真值判断
-    let video = match info.get("video") {
-        None | Some(Value::Null) => None,
-        Some(Value::Object(m)) if !m.is_empty() => Some(m),
-        Some(Value::Object(_)) => None,
-        Some(Value::String(s)) if s.is_empty() => None,
-        Some(Value::Number(n)) if n.as_f64() == Some(0.0) => None,
-        Some(Value::Bool(false)) => None,
-        Some(Value::Array(a)) if a.is_empty() => None,
-        Some(_) => return Err("video is not a dict".to_string()),
-    };
-    // Python 对位 `video.get("codec") or "?"`：falsy → "?"
-    let or_q = |v: Option<&Value>| -> String {
-        match v {
-            None | Some(Value::Null) => "?".to_string(),
-            Some(Value::String(s)) if s.is_empty() => "?".to_string(),
-            Some(Value::Number(n)) if n.as_f64() == Some(0.0) => "?".to_string(),
-            Some(Value::Bool(false)) => "?".to_string(),
-            Some(Value::Array(a)) if a.is_empty() => "?".to_string(),
-            Some(Value::Object(m)) if m.is_empty() => "?".to_string(),
-            Some(other) => py_str(other),
-        }
-    };
-    let codec_info = match video {
-        Some(v) => format!("{}/{}p", or_q(v.get("codec")), or_q(v.get("height"))),
-        None => String::new(),
-    };
-    // Python 对位 `len(info.get("audio", []))`：str/dict 也参与 len()
-    let audio_count = match info.get("audio") {
-        None => 0usize,
-        Some(Value::Array(a)) => a.len(),
-        Some(Value::String(s)) => s.chars().count(),
-        Some(Value::Object(m)) => m.len(),
-        Some(Value::Null) => return Err("object of type 'NoneType' has no len()".to_string()),
-        Some(_) => return Err("audio has no len()".to_string()),
-    };
-    let audio_info = if audio_count > 0 {
-        format!("{audio_count}音轨")
-    } else {
-        String::new()
-    };
-    let size_info = if size_mb > 0.0 {
-        format!("{size_mb:.0}MB")
-    } else {
-        String::new()
-    };
-    let extra = [codec_info, audio_info, size_info]
-        .into_iter()
-        .filter(|s| !s.is_empty())
-        .collect::<Vec<_>>()
-        .join(" | ");
-    let name = target
-        .file_name()
-        .map(|n| n.to_string_lossy().to_string())
-        .unwrap_or_default();
-    if extra.is_empty() {
-        debug!("[NFO] 已生成: {name}");
-    } else {
-        debug!("[NFO] 已生成: {name} ({extra})");
-    }
-    Ok(target.to_string_lossy().to_string())
+    Ok(())
 }
 
 #[cfg(test)]
@@ -760,20 +649,18 @@ mod tests {
     }
 
     #[test]
-    fn write_nfo_smoke() {
+    fn write_nfo_xml_smoke() {
         let d = tempfile::tempdir().unwrap();
-        let out = write_nfo(
-            "C:/nonexistent/视频.mp4",
+        let xml = build_nfo_xml(
             "标题",
             "剧情",
             &["t1".to_string()],
             &json!({"duration": 120.0}),
             "视频.mp4",
-            Some(d.path().to_string_lossy().as_ref()),
-            None,
             "ok",
         );
-        assert!(out.ends_with("视频.nfo"), "out: {out}");
+        let out = d.path().join("视频.nfo");
+        write_nfo_xml(out.to_string_lossy().as_ref(), &xml).unwrap();
         let content = fs::read_to_string(&out).unwrap();
         assert!(content.starts_with("<?xml version=\"1.0\" encoding=\"utf-8\"?>"));
         assert!(content.contains("<title>标题</title>"));

@@ -31,8 +31,9 @@ use crate::services::installer::{ensure_module_venv, install_progress, InstallSt
 use crate::services::py_compat::{
     as_dyn_log, install_cancelled, tail_chars, trunc200, truthy, value_to_str,
 };
-use crate::services::workspace_paths::{tagger_config_file, tagger_tags_file};
-use crate::services::workspace_store::{update_json, write_json, Mutate};
+use crate::services::sqlite_util::{with_db, with_db_tx, TAGGER_SCHEMA};
+use crate::services::workspace_paths::{tagger_config_file, tagger_db_file, workspace_db_file};
+use crate::services::workspace_store::Mutate;
 
 // ═══ 路径常量 → 函数（Python :38-40 模块常量对位） ══════════════
 
@@ -230,15 +231,17 @@ pub struct TermLibEntry {
     pub group: String,
 }
 
-/// Python 对位 `_zh_cache = {"mtime": None, "map": {}}`（模块级缓存）。
+/// 词条库映射缓存签名。
+type LibCacheSig = (String, std::time::SystemTime, u64, u64);
+
 struct LibCache {
-    mtime: Option<std::time::SystemTime>,
+    sig: Option<LibCacheSig>,
     map: Option<HashMap<String, TermLibEntry>>,
 }
 
 static LIB_CACHE: LazyLock<Mutex<LibCache>> = LazyLock::new(|| {
     Mutex::new(LibCache {
-        mtime: None,
+        sig: None,
         map: None,
     })
 });
@@ -262,76 +265,64 @@ pub fn py_or_str(v: Option<&Value>) -> String {
     }
 }
 
-/// 词条库英文标签名 → {zh, desc, group}（mtime 缓存）；Python 对位 `load_term_library_map`（None = 库缺失/损坏/无条目，重复取首见）。
+/// 词条库英文标签名 → {zh, desc, group}（库文件签名+版本号缓存）；None = 库缺失/无条目，重复取首见。
 pub fn load_term_library_map() -> Option<HashMap<String, TermLibEntry>> {
-    let path = crate::services::workspace_paths::term_library_file();
-    // Python: TERM_LIBRARY_FILE.stat().st_mtime（OSError → 缓存重置 + None）
-    let mtime = match std::fs::metadata(&path).and_then(|m| m.modified()) {
-        Ok(t) => t,
-        Err(_) => {
-            let mut cache = LIB_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-            cache.mtime = None;
-            cache.map = None;
-            return None;
-        }
+    let path = workspace_db_file();
+    let Ok(md) = std::fs::metadata(&path) else {
+        let mut cache = LIB_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        cache.sig = None;
+        cache.map = None;
+        return None;
     };
+    let Ok(mtime) = md.modified() else {
+        let mut cache = LIB_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        cache.sig = None;
+        cache.map = None;
+        return None;
+    };
+    let sig: LibCacheSig = (
+        path.to_string_lossy().into_owned(),
+        mtime,
+        md.len(),
+        crate::services::prompts::term_library_version(),
+    );
     {
         let cache = LIB_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-        if cache.mtime == Some(mtime) {
+        if cache.sig.as_ref() == Some(&sig) {
             return cache.map.clone();
         }
     }
     let mut mapping: Option<HashMap<String, TermLibEntry>> = None;
-    // Python: data = read_json(TERM_LIBRARY_FILE, None)；items 为 list 才进入
-    let data = crate::services::workspace_store::read_json(&path, Value::Null);
-    let items = data.get("items").cloned().unwrap_or(Value::Null);
-    if let Some(list) = items.as_array() {
+    if let Some(rows) = crate::services::prompts::load_tagger_term_rows() {
         let mut lib: HashMap<String, TermLibEntry> = HashMap::new();
         let mut dup: Vec<String> = Vec::new();
-        for it in list {
-            let Some(obj) = it.as_object() else {
-                continue; // 非 dict 跳过
-            };
-            // Python: str(it.get("group") or "") not in _TAGGER_GROUPS
-            if !TAGGER_GROUPS.contains(&py_or_str(obj.get("group")).as_str()) {
-                continue;
-            }
-            let en = py_or_str(obj.get("related")).trim().to_string();
-            let zh = py_or_str(obj.get("keyword")).trim().to_string();
+        for (zh, desc, en, grp) in rows {
             if en.is_empty() || zh.is_empty() {
                 continue;
             }
             if lib.contains_key(&en) {
                 dup.push(en);
-                continue; // 首见为准
+                continue;
             }
-            lib.insert(
-                en,
-                TermLibEntry {
-                    zh,
-                    desc: py_or_str(obj.get("description")).trim().to_string(),
-                    group: py_or_str(obj.get("group")).to_string(),
-                },
-            );
+            lib.insert(en, TermLibEntry { zh, desc, group: grp });
         }
         if !lib.is_empty() {
             mapping = Some(lib);
         }
         if !dup.is_empty() {
-            let mut uniq = dup.clone();
-            uniq.sort();
-            uniq.dedup();
+            dup.sort();
+            dup.dedup();
             push_log(
                 &format!(
                     "[词条检索] 词条库存在重复英文名（取首见为准，请清理）: {}",
-                    uniq.join(", ")
+                    dup.join(", ")
                 ),
                 "info",
             );
         }
     }
     let mut cache = LIB_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    cache.mtime = Some(mtime);
+    cache.sig = Some(sig);
     cache.map = mapping.clone();
     mapping
 }
@@ -348,7 +339,6 @@ pub fn import_preset_terms(log_fn: Option<&dyn Fn(&str)>) -> Result<Value, Strin
         return Ok(json!({"imported": 0, "skipped": 0, "missing": true}));
     }
     let data = crate::services::workspace_store::read_json(&src, Value::Null);
-    // Python: data 本身是 list → entries；否则 dict 的 items 键为 list 才有效
     let entries = match &data {
         Value::Array(_) => Some(data.clone()),
         Value::Object(_) => match data.get("items") {
@@ -357,75 +347,21 @@ pub fn import_preset_terms(log_fn: Option<&dyn Fn(&str)>) -> Result<Value, Strin
         },
         _ => None,
     };
-    let entries = match entries {
-        Some(e) if !e.as_array().map(Vec::is_empty).unwrap_or(true) => e,
-        _ => {
-            log("[词条检索] 预设标签包格式无效，跳过导入");
-            return Ok(json!({"imported": 0, "skipped": 0}));
-        }
+    let Some(entries) = entries.filter(|e| !e.as_array().map(Vec::is_empty).unwrap_or(true)) else {
+        log("[词条检索] 预设标签包格式无效，跳过导入");
+        return Ok(json!({"imported": 0, "skipped": 0}));
     };
-    let lib = crate::services::prompts::load_term_library();
-    let mut items: Vec<Value> = lib
-        .get("items")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let mode = lib.get("mode").and_then(Value::as_str).unwrap_or("off");
-    let disabled_groups = lib.get("disabled_groups").cloned().unwrap_or(json!([]));
-    // Python: lib_en 为 tagger 两分组；lib_kw 为全库 keyword
-    let mut lib_en: std::collections::HashSet<String> = items
-        .iter()
-        .filter(|it| TAGGER_GROUPS.contains(&it.get("group").and_then(Value::as_str).unwrap_or("")))
-        .filter_map(|it| it.get("related").and_then(Value::as_str))
-        .map(str::to_string)
-        .collect();
-    let mut lib_kw: std::collections::HashSet<String> = items
-        .iter()
-        .filter_map(|it| it.get("keyword").and_then(Value::as_str))
-        .map(str::to_string)
-        .collect();
-    let mut fresh: Vec<Value> = Vec::new();
-    let mut skipped = 0usize;
-    for it in entries.as_array().unwrap() {
-        let Some(obj) = it.as_object() else {
-            continue; // 非 dict 跳过
-        };
-        let en = py_or_str(obj.get("related")).trim().to_string();
-        let zh = py_or_str(obj.get("keyword")).trim().to_string();
-        if en.is_empty() || zh.is_empty() {
-            continue;
-        }
-        if lib_en.contains(&en) || lib_kw.contains(&zh) {
-            skipped += 1;
-            continue;
-        }
-        let description = py_or_str(obj.get("description")).trim().to_string();
-        let entry = json!({
-            "keyword": zh,
-            "description": description,
-            "related": en,
-            // Python: "group": str(it.get("group") or "")——原样保存
-            "group": py_or_str(obj.get("group")),
-        });
-        items.push(entry.clone());
-        lib_en.insert(entry["related"].as_str().unwrap().to_string());
-        lib_kw.insert(entry["keyword"].as_str().unwrap().to_string());
-        fresh.push(entry);
-    }
-    if !fresh.is_empty() {
-        crate::services::prompts::save_term_library(
-            &Value::Array(items),
-            &json!(mode),
-            Some(&disabled_groups),
-        )
-        .map_err(|e| e.to_string())?;
-    }
+    let r = crate::services::prompts::import_terms(&entries).map_err(|e| e.to_string())?;
+    let imported = r["imported"].as_u64().unwrap_or(0);
+    let skipped = r["skipped"].as_u64().unwrap_or(0);
     log(&format!(
-        "[词条检索] 预设标签导入完成: 新增 {} 条，跳过 {} 条（已存在）",
-        fresh.len(),
-        skipped
+        "[词条检索] 预设标签导入完成: 新增 {imported} 条，跳过 {skipped} 条（已存在）"
     ));
-    Ok(json!({"imported": fresh.len(), "skipped": skipped, "mode": mode}))
+    Ok(json!({
+        "imported": imported,
+        "skipped": skipped,
+        "mode": r["mode"],
+    }))
 }
 
 /// Python 对位 `get_status`：安装状态（键序 dir_exists → backend → precision → ready）。
@@ -1485,10 +1421,129 @@ fn tagger_log() -> LogFn {
     Arc::new(|m: &str| push_log(m, "info"))
 }
 
-/// Python 对位 `_load_tags`：读取 tagger 标签存储（缺失/损坏按空 dict 处理）。
-fn load_tags() -> Value {
-    // Python 对位: read_json_cached(TAGGER_TAGS_FILE)——高频轮询读走 mtime 缓存
-    crate::services::workspace_store::read_json_cached(&tagger_tags_file())
+/// 加载单个视频的 tagger 结果；不存在返回 None。
+pub fn load_tagger_entry(vid: &str) -> Option<Value> {
+    let db = tagger_db_file();
+    if !db.exists() {
+        return None;
+    }
+    with_db(&db, TAGGER_SCHEMA, false, |conn| {
+        let mut vstmt = conn.prepare("SELECT category FROM tagger_videos WHERE vid = ?1")?;
+        let mut vrows = vstmt.query([vid])?;
+        let Some(vr) = vrows.next()? else {
+            return Ok(None);
+        };
+        let cat: String = vr.get(0)?;
+        let mut entry = json!({
+            "character_tags": [],
+            "ip_tags": [],
+            "general_tags": [],
+        });
+        if !cat.is_empty() {
+            entry["category"] = json!(cat);
+        }
+        let mut tstmt = conn.prepare(
+            "SELECT group_name, name, score FROM tagger_tags WHERE vid = ?1 ORDER BY pos ASC",
+        )?;
+        let mut trows = tstmt.query([vid])?;
+        while let Some(r) = trows.next()? {
+            let group: String = r.get(0)?;
+            let name: String = r.get(1)?;
+            let score: f64 = r.get(2)?;
+            if let Some(arr) = entry.get_mut(&group).and_then(Value::as_array_mut) {
+                arr.push(json!({"name": name, "score": score}));
+            }
+        }
+        Ok(Some(entry))
+    })
+    .ok()
+    .flatten()
+}
+
+/// 批量加载 tagger 结果（vids=None 时全量，保持插入序）。
+pub fn load_tagger_map(vids: Option<&[String]>) -> Map<String, Value> {
+    let db = tagger_db_file();
+    if !db.exists() {
+        return Map::new();
+    }
+    if let Some(keys) = vids {
+        if keys.is_empty() {
+            return Map::new();
+        }
+    }
+    with_db(&db, TAGGER_SCHEMA, false, |conn| {
+        let mut out = Map::new();
+        match vids {
+            Some(keys) => {
+                let mut vstmt = conn.prepare("SELECT category FROM tagger_videos WHERE vid = ?1")?;
+                let mut tstmt = conn.prepare(
+                    "SELECT group_name, name, score FROM tagger_tags WHERE vid = ?1 ORDER BY pos ASC",
+                )?;
+                for vid in keys {
+                    let mut vrows = vstmt.query([vid])?;
+                    let Some(vr) = vrows.next()? else {
+                        continue;
+                    };
+                    let cat: String = vr.get(0)?;
+                    let mut entry = json!({
+                        "character_tags": [],
+                        "ip_tags": [],
+                        "general_tags": [],
+                    });
+                    if !cat.is_empty() {
+                        entry["category"] = json!(cat);
+                    }
+                    let mut trows = tstmt.query([vid])?;
+                    while let Some(r) = trows.next()? {
+                        let group: String = r.get(0)?;
+                        let name: String = r.get(1)?;
+                        let score: f64 = r.get(2)?;
+                        if let Some(arr) = entry.get_mut(&group).and_then(Value::as_array_mut) {
+                            arr.push(json!({"name": name, "score": score}));
+                        }
+                    }
+                    out.insert(vid.clone(), entry);
+                }
+            }
+            None => {
+                let mut vstmt =
+                    conn.prepare("SELECT vid, category FROM tagger_videos ORDER BY rowid ASC")?;
+                let mut vrows = vstmt.query([])?;
+                while let Some(r) = vrows.next()? {
+                    let vid: String = r.get(0)?;
+                    let cat: String = r.get(1)?;
+                    let mut entry = json!({
+                        "character_tags": [],
+                        "ip_tags": [],
+                        "general_tags": [],
+                    });
+                    if !cat.is_empty() {
+                        entry["category"] = json!(cat);
+                    }
+                    out.insert(vid, entry);
+                }
+                let mut tstmt = conn.prepare(
+                    "SELECT vid, group_name, name, score FROM tagger_tags ORDER BY vid, pos ASC",
+                )?;
+                let mut trows = tstmt.query([])?;
+                while let Some(r) = trows.next()? {
+                    let vid: String = r.get(0)?;
+                    let group: String = r.get(1)?;
+                    let name: String = r.get(2)?;
+                    let score: f64 = r.get(3)?;
+                    if let Some(arr) = out
+                        .get_mut(&vid)
+                        .and_then(|e| e.get_mut(&group))
+                        .and_then(Value::as_array_mut)
+                    {
+                        arr.push(json!({"name": name, "score": score}));
+                    }
+                }
+            }
+        }
+        Ok(out)
+    })
+    .unwrap_or_default()
 }
 
 /// 单个 tags entry → (置顶注入条目[分数序], C 段查询词)；Python 对位 `tagger_injection`
@@ -1574,33 +1629,44 @@ pub fn tagger_injection(
     (hits.into_iter().map(|(_, it)| it).collect(), query)
 }
 
-/// 将辅助分类标签结果合并保存到 tagger/tags.json（失败条目不落盘）；Python 对位 `save_tag_results`。
+/// 将辅助分类标签结果合并保存到 tagger.db（失败条目不落盘）。
 pub fn save_tag_results(results: &Map<String, Value>) -> std::io::Result<()> {
-    update_json(&tagger_tags_file(), Some(|| json!({})), |current| {
-        // Python: if not isinstance(current, dict): current = {}
-        if !current.is_object() {
-            *current = json!({});
+    let valid: Vec<(&String, &Value)> = results
+        .iter()
+        .filter(|(_, data)| !truthy(data.get("error")))
+        .collect();
+    if valid.is_empty() {
+        return Ok(());
+    }
+    with_db_tx(&tagger_db_file(), TAGGER_SCHEMA, false, |tx| {
+        let mut vstmt =
+            tx.prepare("INSERT OR REPLACE INTO tagger_videos (vid, category) VALUES (?1, ?2)")?;
+        let mut tstmt = tx.prepare(
+            "INSERT OR REPLACE INTO tagger_tags (vid, group_name, name, score, pos)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+        )?;
+        for (vid, data) in &valid {
+            let cat = py_or_str(data.get("category"));
+            vstmt.execute(rusqlite::params![vid, cat])?;
+            for (_, gkey) in SEC_KEYS.iter() {
+                for (pos, t) in data
+                    .get(*gkey)
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .enumerate()
+                {
+                    let name = py_or_str(t.get("name"));
+                    if name.is_empty() {
+                        continue;
+                    }
+                    let score = t.get("score").and_then(Value::as_f64).unwrap_or(0.0);
+                    tstmt.execute(rusqlite::params![vid, gkey, name, score, pos as i64])?;
+                }
+            }
         }
-        for (vid, data) in results {
-            // Python: if data.get("error"): continue
-            if truthy(data.get("error")) {
-                continue;
-            }
-            let mut entry = json!({
-                "character_tags": data.get("character_tags").cloned().unwrap_or(json!([])),
-                "ip_tags": data.get("ip_tags").cloned().unwrap_or(json!([])),
-                "general_tags": data.get("general_tags").cloned().unwrap_or(json!([])),
-            });
-            if truthy(data.get("category")) {
-                entry["category"] = data.get("category").cloned().unwrap_or(Value::Null);
-            }
-            if let Some(obj) = current.as_object_mut() {
-                obj.insert(vid.clone(), entry);
-            }
-        }
-        Mutate::Modified
+        Ok(())
     })
-    .map(|_| ())
 }
 
 /// 获取 Hammy-tagger 安装状态与模块配置（Python `get_tagger_status`）。
@@ -2164,16 +2230,13 @@ fn general_count() -> usize {
     .max(0) as usize
 }
 
-/// 获取指定视频的可展示 tagger 标签（仅映射命中，附中文=库 keyword）；Python `get_tagger_tags` 对位。
+/// 获取指定视频的可展示 tagger 标签（仅映射命中，附中文=库 keyword）。
 pub fn get_tagger_tags(video_id: &str) -> Value {
-    // Python: entry = _load_tags().get(video_id); if not entry: return …
-    let store = load_tags();
-    let Some(entry) = store.get(video_id).filter(|e| truthy(Some(*e))) else {
+    let Some(entry) = load_tagger_entry(video_id) else {
         return json!({"ok": false, "character_tags": [], "ip_tags": [], "general_tags": []});
     };
     let lib = load_term_library_map();
     let gen_n = general_count();
-    // Python: data = {"ok": True, **entry}——ok 首位，entry 键序随其后
     let mut data = Map::new();
     data.insert("ok".to_string(), Value::Bool(true));
     if let Some(obj) = entry.as_object() {
@@ -2182,13 +2245,11 @@ pub fn get_tagger_tags(video_id: &str) -> Value {
         }
     }
     for group in ["character_tags", "ip_tags", "general_tags"] {
-        // Python: tags = list(data.get(group) or [])
         let arr = data
             .get(group)
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
-        // Python: lib 非 None 时拷贝 tag 并附 zh/desc（cached 读取与缓存共享，必须拷贝再改）
         let mut out: Vec<Value> = match &lib {
             None => arr,
             Some(lib) => arr
@@ -2202,7 +2263,6 @@ pub fn get_tagger_tags(video_id: &str) -> Value {
                 })
                 .collect(),
         };
-        // Python: if group == "general_tags": tags = tags[:gen_n]
         if group == "general_tags" {
             out.truncate(gen_n);
         }
@@ -2211,133 +2271,159 @@ pub fn get_tagger_tags(video_id: &str) -> Value {
     Value::Object(data)
 }
 
-/// 删除指定视频的一条 tagger 标签（返回 char_ip=角色/IP 段是否仍非空）；Python 对位 `delete_tagger_tag`。
+/// 删除指定视频的一条 tagger 标签（返回 char_ip=角色/IP 段是否仍非空）。
 pub fn delete_tagger_tag(video_id: &str, group: &str, name: &str) -> Value {
     if group != "character_tags" && group != "ip_tags" && group != "general_tags" {
         return json!({"ok": false, "error": format!("无效的标签组: {group}")});
     }
-    let written = update_json(&tagger_tags_file(), Some(|| json!({})), |current| {
-        if !current.is_object() {
-            *current = json!({});
-        }
-        // Python: entry = current.get(str(video_id)); if isinstance(entry, dict): …
-        if let Some(entry) = current
-            .as_object_mut()
-            .and_then(|o| o.get_mut(video_id))
-            .filter(|e| e.is_object())
-        {
-            // Python: entry[group] = tags（分组不存在时也写回空数组）
-            let mut tags = entry
-                .get(group)
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default();
-            tags.retain(|t| py_or_str(t.get("name")) != name);
-            if let Some(obj) = entry.as_object_mut() {
-                obj.insert(group.to_string(), Value::Array(tags));
-            }
-        }
-        Mutate::Modified
-    });
-    if let Err(e) = written {
-        return json!({"ok": false, "error": format!("保存标签失败: {e}")});
+    let db = tagger_db_file();
+    if !db.exists() {
+        return json!({"ok": true, "char_ip": false});
     }
-    let entry = load_tags().get(video_id).cloned().unwrap_or(json!({}));
-    let char_ip = truthy(entry.get("character_tags")) || truthy(entry.get("ip_tags"));
-    json!({"ok": true, "char_ip": char_ip})
+    match with_db_tx(&db, TAGGER_SCHEMA, false, |tx| {
+        tx.execute(
+            "DELETE FROM tagger_tags WHERE vid = ?1 AND group_name = ?2 AND name = ?3",
+            rusqlite::params![video_id, group, name],
+        )?;
+        let char_ip = tx
+            .query_row(
+                "SELECT 1 FROM tagger_tags
+                 WHERE vid = ?1 AND group_name IN ('character_tags', 'ip_tags') LIMIT 1",
+                [video_id],
+                |r| r.get::<_, i64>(0),
+            )
+            .is_ok();
+        Ok(char_ip)
+    }) {
+        Ok(char_ip) => json!({"ok": true, "char_ip": char_ip}),
+        Err(e) => json!({"ok": false, "error": format!("保存标签失败: {e}")}),
+    }
 }
 
-/// 视频 ID → 可展示标签名列表（英文名+中文名）；Python `get_tagger_all_tags` 对位。
+/// 视频 ID → 可展示标签名列表（英文名+中文名）。
 pub fn get_tagger_all_tags() -> Value {
     let lib = load_term_library_map();
     let gen_n = general_count();
-    let store = load_tags();
+    let store = load_tagger_map(None);
     let mut out = Map::new();
-    if let Some(obj) = store.as_object() {
-        for (vid, data) in obj {
-            let mut names: Vec<String> = Vec::new();
-            for group in ["character_tags", "ip_tags", "general_tags"] {
-                let Some(arr) = data.get(group).and_then(Value::as_array) else {
+    for (vid, data) in store {
+        let mut names: Vec<String> = Vec::new();
+        for group in ["character_tags", "ip_tags", "general_tags"] {
+            let Some(arr) = data.get(group).and_then(Value::as_array) else {
+                continue;
+            };
+            let arr_slice: &[Value] = if group == "general_tags" {
+                &arr[..gen_n.min(arr.len())]
+            } else {
+                arr
+            };
+            for t in arr_slice {
+                let n = py_or_str(t.get("name"));
+                if n.is_empty() {
                     continue;
-                };
-                // Python: if group == "general_tags": tags = tags[:gen_n]
-                let all: Vec<Value> = arr.clone();
-                let arr_slice: &[Value] = if group == "general_tags" {
-                    &all[..gen_n.min(all.len())]
-                } else {
-                    &all[..]
-                };
-                for t in arr_slice {
-                    let n = py_or_str(t.get("name"));
-                    if n.is_empty() {
+                }
+                if let Some(lib) = &lib {
+                    if !lib.contains_key(&n) {
                         continue;
                     }
-                    if let Some(lib) = &lib {
-                        if !lib.contains_key(&n) {
-                            continue;
-                        }
-                    }
-                    if !names.contains(&n) {
-                        names.push(n.clone());
-                    }
-                    if let Some(lib) = &lib {
-                        let z = &lib[&n].zh;
-                        if !z.is_empty() && !names.contains(z) {
-                            names.push(z.clone());
-                        }
+                }
+                if !names.contains(&n) {
+                    names.push(n.clone());
+                }
+                if let Some(lib) = &lib {
+                    let z = &lib[&n].zh;
+                    if !z.is_empty() && !names.contains(z) {
+                        names.push(z.clone());
                     }
                 }
             }
-            if !names.is_empty() {
-                out.insert(vid.clone(), json!(names));
-            }
+        }
+        if !names.is_empty() {
+            out.insert(vid, json!(names));
         }
     }
     Value::Object(out)
 }
 
-/// 清除所有已保存的 tagger 标签（Python `clear_tagger_tags`）。
+/// 清除所有已保存的 tagger 标签。
 pub fn clear_tagger_tags() -> Value {
-    if let Err(e) = write_json(&tagger_tags_file(), &json!({})) {
-        return json!({"ok": false, "error": format!("清除标签失败: {e}")});
+    let db = tagger_db_file();
+    if db.exists() {
+        if let Err(e) = with_db_tx(&db, TAGGER_SCHEMA, false, |tx| {
+            tx.execute("DELETE FROM tagger_videos", [])?;
+            Ok(())
+        }) {
+            return json!({"ok": false, "error": format!("清除标签失败: {e}")});
+        }
     }
     json!({"ok": true, "message": "已清除所有IP标签数据"})
 }
 
-/// 返回已有 IP 标签数据的视频 ID 列表；Python `get_tagger_tagged_ids` 对位。
+/// 返回已有 IP 标签数据的视频 ID 列表。
 pub fn get_tagger_tagged_ids() -> Value {
-    let store = load_tags();
-    Value::Array(
-        store
-            .as_object()
-            .map(|m| {
-                m.iter()
-                    .filter(|(_, data)| {
-                        truthy(data.get("character_tags")) || truthy(data.get("ip_tags"))
-                    })
-                    .map(|(vid, _)| json!(vid))
-                    .collect()
-            })
-            .unwrap_or_default(),
-    )
+    let db = tagger_db_file();
+    if !db.exists() {
+        return json!([]);
+    }
+    let vids = with_db(&db, TAGGER_SCHEMA, false, |conn| {
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT vid FROM tagger_tags
+             WHERE group_name IN ('character_tags', 'ip_tags')",
+        )?;
+        let res = stmt
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(res)
+    })
+    .unwrap_or_default();
+    json!(vids)
 }
 
-/// 返回视频 ID → 分类；Python `get_tagger_category_ids` 对位。
+/// 返回视频 ID → 分类。
 pub fn get_tagger_category_ids() -> Value {
-    let store = load_tags();
+    let db = tagger_db_file();
+    if !db.exists() {
+        return json!({});
+    }
+    let pairs = with_db(&db, TAGGER_SCHEMA, false, |conn| {
+        let mut stmt = conn.prepare("SELECT vid, category FROM tagger_videos WHERE category != ''")?;
+        let res = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(res)
+    })
+    .unwrap_or_default();
     let mut out = Map::new();
-    if let Some(m) = store.as_object() {
-        for (vid, data) in m {
-            // Python: if data.get("category") → {vid: str(data["category"])}
-            if truthy(data.get("category")) {
-                out.insert(
-                    vid.clone(),
-                    Value::String(data.get("category").map(value_to_str).unwrap_or_default()),
-                );
-            }
-        }
+    for (vid, cat) in pairs {
+        out.insert(vid, Value::String(cat));
     }
     Value::Object(out)
+}
+
+/// 重命名 tagger 数据库中的视频 ID。
+pub fn rename_tagger_vid(old_vid: &str, new_vid: &str) {
+    let db = tagger_db_file();
+    if !db.exists() {
+        return;
+    }
+    let _ = with_db_tx(&db, TAGGER_SCHEMA, false, |tx| {
+        let exists = tx
+            .query_row(
+                "SELECT 1 FROM tagger_videos WHERE vid = ?1",
+                [old_vid],
+                |r| r.get::<_, i64>(0),
+            )
+            .is_ok();
+        if !exists {
+            return Ok(());
+        }
+        tx.execute("DELETE FROM tagger_videos WHERE vid = ?1", [new_vid])?;
+        tx.execute(
+            "UPDATE tagger_videos SET vid = ?1 WHERE vid = ?2",
+            rusqlite::params![new_vid, old_vid],
+        )?;
+        Ok(())
+    });
 }
 
 // ═══ 测试 ═══════════════════════════════════════════════════════
@@ -2562,12 +2648,6 @@ mod tests {
 
     // ── load_term_library_map ──
 
-    fn set_mtime(path: &Path, t: std::time::SystemTime) {
-        let f = std::fs::OpenOptions::new().write(true).open(path).unwrap();
-        f.set_times(std::fs::FileTimes::new().set_modified(t))
-            .unwrap();
-    }
-
     /// Python 测试直译 TestTaggerInjection：注入拆分（A 组置顶/G 组查询词/库外丢弃）。
     #[test]
     fn tagger_injection_split() {
@@ -2629,66 +2709,41 @@ mod tests {
         assert!(q.contains("hakurei_reimu"));
     }
 
-    /// load_term_library_map：读取 + mtime 缓存命中/失效 + 组过滤 + 重复首见。
+    /// load_term_library_map：读取 + 版本失效 + 组过滤 + 重复首见。
     #[test]
     fn load_term_library_map_read_cache_and_dedup() {
         let _g = test_lock();
         let app = temp("lib_app");
         set_roots(temp("lib_ws"), app.clone());
-        // 文件缺失 → None（缓存重置）
         assert!(load_term_library_map().is_none());
-        let lib_path = crate::services::workspace_paths::term_library_file();
-        std::fs::create_dir_all(crate::services::workspace_paths::workspace_root()).unwrap();
-        std::fs::write(
-            &lib_path,
-            r#"{"mode":"on","disabled_groups":[],"items":[
-                {"keyword":"一个女孩","description":"","related":"1girl","group":"Hammy-tagger"},
-                {"keyword":"东方Project","description":"","related":"touhou","group":"Hammy-tagger"},
-                {"keyword":"制服","description":"","related":"","group":"画质"},
-                {"keyword":"重复二","description":"","related":"1girl","group":"Hammy-tagger"}]}"#,
+        crate::services::prompts::save_term_library(
+            &json!([
+                {"keyword": "一个女孩", "description": "", "related": "1girl", "group": "Hammy-tagger"},
+                {"keyword": "东方Project", "description": "", "related": "touhou", "group": "Hammy-tagger"},
+                {"keyword": "制服", "description": "", "related": "", "group": "画质"},
+                {"keyword": "重复二", "description": "", "related": "1girl", "group": "Hammy-tagger"}
+            ]),
+            &json!("on"),
+            None,
         )
         .unwrap();
-        let t = std::time::SystemTime::now();
-        set_mtime(&lib_path, t);
         let m1 = load_term_library_map().unwrap();
         assert_eq!(m1.get("1girl").map(|e| e.zh.as_str()), Some("一个女孩"));
         assert_eq!(m1.get("touhou").map(|e| e.zh.as_str()), Some("东方Project"));
-        assert_eq!(m1.len(), 2); // 非 tagger 组 / 重复 related（首见为准）不计入
-                                 // 缓存命中：改文件内容但 mtime 拨回 → 仍返回旧缓存
-        std::fs::write(
-            &lib_path,
-            r#"{"mode":"on","items":[{"keyword":"新内容","description":"","related":"changed","group":"Hammy-tagger"}]}"#,
+        assert_eq!(m1.len(), 2);
+
+        // 版本号递增后自动刷新
+        crate::services::prompts::save_term_library(
+            &json!([
+                {"keyword": "新内容", "description": "", "related": "changed", "group": "Hammy-tagger"}
+            ]),
+            &json!("on"),
+            None,
         )
         .unwrap();
-        set_mtime(&lib_path, t);
-        let hit = load_term_library_map().unwrap();
-        assert!(!hit.contains_key("changed"));
-        assert_eq!(hit.get("1girl").map(|e| e.zh.as_str()), Some("一个女孩"));
-        // mtime 变化 → 重新读取
-        set_mtime(&lib_path, t + Duration::from_secs(5));
         let m2 = load_term_library_map().unwrap();
         assert!(m2.contains_key("changed"));
         assert!(!m2.contains_key("1girl"));
-        // 损坏容错：items 非 list → None（不 panic；仍缓存）
-        std::fs::write(&lib_path, "not json at all").unwrap();
-        set_mtime(&lib_path, t + Duration::from_secs(10));
-        assert!(load_term_library_map().is_none());
-        // 修复文件（mtime 变化）→ 恢复读取
-        std::fs::write(
-            &lib_path,
-            r#"{"mode":"on","items":[{"keyword":"修复","description":"","related":"fixed","group":"Hammy-tagger"}]}"#,
-        )
-        .unwrap();
-        set_mtime(&lib_path, t + Duration::from_secs(15));
-        assert!(load_term_library_map().unwrap().contains_key("fixed"));
-        // 非 dict 顶层 → None（Python isinstance(data, dict) 为假）
-        std::fs::write(&lib_path, "[1, 2]").unwrap();
-        set_mtime(&lib_path, t + Duration::from_secs(20));
-        assert!(load_term_library_map().is_none());
-        // items 缺失 → None
-        std::fs::write(&lib_path, r#"{"mode": 3}"#).unwrap();
-        set_mtime(&lib_path, t + Duration::from_secs(25));
-        assert!(load_term_library_map().is_none());
     }
 
     // ── get_status ──
@@ -3185,20 +3240,15 @@ mod tests {
         // category ids
         assert_eq!(get_tagger_category_ids().to_string(), r#"{"vid1":"2d"}"#);
         // get_tagger_tags：ok + 原始键序 + zh（库映射命中）；未映射条目被过滤
-        std::fs::create_dir_all(crate::services::workspace_paths::workspace_root()).unwrap();
-        let lib_t = std::time::SystemTime::now();
-        std::fs::write(
-            crate::services::workspace_paths::term_library_file(),
-            r#"{"mode":"on","disabled_groups":[],"items":[
-                {"keyword":"一个女孩","description":"","related":"1girl","group":"Hammy-tagger"},
-                {"keyword":"东方Project","description":"","related":"Touhou","group":"Hammy-tagger"}]}"#,
+        crate::services::prompts::save_term_library(
+            &json!([
+                {"keyword": "一个女孩", "description": "", "related": "1girl", "group": "Hammy-tagger"},
+                {"keyword": "东方Project", "description": "", "related": "Touhou", "group": "Hammy-tagger"}
+            ]),
+            &json!("on"),
+            None,
         )
         .unwrap();
-        // mtime 粒度粗于连续写入间隔，显式拨 mtime 保证缓存失效
-        set_mtime(
-            &crate::services::workspace_paths::term_library_file(),
-            lib_t,
-        );
         let r = get_tagger_tags("vid1");
         let keys: Vec<&str> = r.as_object().unwrap().keys().map(String::as_str).collect();
         assert_eq!(
@@ -3234,9 +3284,8 @@ mod tests {
             get_tagger_all_tags().to_string(),
             r#"{"vid1":["1girl","一个女孩","Touhou","东方Project"]}"#
         );
-        // 库缺失（None）→ 不过滤、无 zh（文件已删，下一次 stat 失败即重置缓存）
-        std::fs::remove_file(crate::services::workspace_paths::term_library_file()).unwrap();
-        reset_for_tests();
+        // 库为空 → 不过滤、无 zh
+        crate::services::prompts::save_term_library(&json!([]), &json!("on"), None).unwrap();
         let r = get_tagger_tags("vid1");
         assert_eq!(r["character_tags"][0]["name"], "1girl");
         assert_eq!(r["character_tags"][0].get("zh"), None);
@@ -3308,7 +3357,9 @@ mod tests {
         let cfg = tagger_config_file();
         std::fs::create_dir_all(cfg.parent().unwrap()).unwrap();
         std::fs::write(&cfg, b"{}").unwrap();
-        std::fs::write(tagger_tags_file(), b"{}").unwrap();
+        let mut res = serde_json::Map::new();
+        res.insert("v1".to_string(), json!({"character_tags": []}));
+        save_tag_results(&res).unwrap();
 
         let r = remove_tagger();
         assert_eq!(r["ok"], true);

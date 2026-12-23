@@ -24,14 +24,16 @@ use serde_json::{json, Value};
 use hammy_app::services::config_store::update_config;
 use hammy_app::services::nfo_import;
 use hammy_app::services::prompts::{
-    build_prompt, delete_preset, get_active, get_preset, get_prompts_page, list_presets,
-    load_term_library, normalize_disabled_groups, normalize_term_library_items, save_preset,
-    save_term_library, set_active,
+    add_term, build_prompt, delete_preset, delete_terms, get_active, get_preset, get_prompts_page,
+    get_tagger_term, import_terms, list_presets, load_term_library, normalize_disabled_groups,
+    normalize_term_library_items, save_preset, save_term_library, set_active,
+    set_term_library_disabled_groups, set_term_library_mode, update_term,
 };
+use hammy_app::services::sqlite_util;
 use hammy_app::services::workspace_paths;
 use hammy_app::services::workspace_service::{
-    clear_workspace_cache, find_cached_nfo, prune_missing_history, reconcile_history,
-    remove_history_for_path, restore_video, restore_videos, workspace_stats,
+    clear_workspace_cache, prune_missing_history, reconcile_history, remove_history_for_path,
+    restore_video, restore_videos, workspace_stats,
 };
 use hammy_app::services::workspace_store;
 use hammy_app::services::workspace_store::{append_history_entry, load_history};
@@ -68,13 +70,12 @@ fn setup(tag: &str) -> (MutexGuard<'static, ()>, TempWs) {
     (guard, TempWs(root))
 }
 
-/// Python setUp 的 `hist_file.write_text(json.dumps({"entries": []}))`。
 fn seed_history() {
-    fs::write(workspace_paths::history_file(), "{\"entries\": []}").unwrap();
+    workspace_store::save_history(&json!({"entries": []})).unwrap();
 }
 
 fn read_disk() -> Value {
-    serde_json::from_str(&fs::read_to_string(workspace_paths::history_file()).unwrap()).unwrap()
+    workspace_store::load_history()
 }
 
 fn entries(v: &Value) -> &[Value] {
@@ -139,19 +140,16 @@ fn disabled_groups_non_list() {
 /// TestDisabledGroupsRoundtrip::test_roundtrip_keeps_live_groups
 #[test]
 fn roundtrip_keeps_live_groups() {
-    let (_g, ws) = setup("pt_live_groups");
+    let (_g, _ws) = setup("pt_live_groups");
     let items = json!([{"keyword": "a", "group": "画质"}, {"keyword": "b", "group": ""}]);
     save_term_library(&items, &json!("enhanced"), Some(&json!(["画质", ""]))).unwrap();
-    let disk: Value =
-        serde_json::from_str(&fs::read_to_string(ws.0.join("term_library.json")).unwrap()).unwrap();
-    assert_eq!(disk["disabled_groups"], json!(["画质", ""]));
     assert_eq!(load_term_library()["disabled_groups"], json!(["画质", ""]));
 }
 
 /// TestDisabledGroupsRoundtrip::test_stale_groups_pruned_on_save
 #[test]
 fn stale_groups_pruned_on_save() {
-    let (_g, ws) = setup("pt_stale");
+    let (_g, _ws) = setup("pt_stale");
     let items = json!([{"keyword": "a", "group": "画质"}]);
     save_term_library(
         &items,
@@ -159,55 +157,35 @@ fn stale_groups_pruned_on_save() {
         Some(&json!(["画质", "已删组", ""])),
     )
     .unwrap();
-    let disk: Value =
-        serde_json::from_str(&fs::read_to_string(ws.0.join("term_library.json")).unwrap()).unwrap();
-    assert_eq!(disk["disabled_groups"], json!(["画质"]));
     assert_eq!(load_term_library()["disabled_groups"], json!(["画质"]));
 }
 
 /// TestDisabledGroupsRoundtrip::test_default_param_empty
 #[test]
 fn disabled_groups_default_param_empty() {
-    let (_g, ws) = setup("pt_dg_default");
+    let (_g, _ws) = setup("pt_dg_default");
     save_term_library(&json!([{"keyword": "a", "group": ""}]), &json!("on"), None).unwrap();
-    let disk: Value =
-        serde_json::from_str(&fs::read_to_string(ws.0.join("term_library.json")).unwrap()).unwrap();
-    assert_eq!(disk["disabled_groups"], json!([]));
-}
-
-/// TestDisabledGroupsRoundtrip::test_load_legacy_file_without_field
-#[test]
-fn load_legacy_file_without_field() {
-    let (_g, ws) = setup("pt_legacy");
-    fs::write(
-        ws.0.join("term_library.json"),
-        r#"{"mode": "on", "items": [{"keyword": "a"}]}"#,
-    )
-    .unwrap();
-    let loaded = load_term_library();
-    assert_eq!(loaded["disabled_groups"], json!([]));
-    assert_eq!(loaded["items"][0]["keyword"], json!("a"));
+    assert_eq!(load_term_library()["disabled_groups"], json!([]));
 }
 
 /// TestSaveLoadRoundtrip::test_roundtrip_on
 #[test]
 fn roundtrip_on() {
-    let (_g, ws) = setup("pt_rt_on");
+    let (_g, _ws) = setup("pt_rt_on");
     save_term_library(
         &json!([{"keyword": "海边", "description": "海边的场景"}]),
         &json!("on"),
         None,
     )
     .unwrap();
-    let disk: Value =
-        serde_json::from_str(&fs::read_to_string(ws.0.join("term_library.json")).unwrap()).unwrap();
-    assert_eq!(disk["mode"], json!("on"));
     let loaded = load_term_library();
     assert_eq!(loaded["mode"], json!("on"));
-    assert_eq!(
-        loaded["items"],
-        json!([{"keyword": "海边", "description": "海边的场景", "related": "", "group": ""}])
-    );
+    let item = &loaded["items"][0];
+    assert!(item["id"].as_i64().is_some());
+    assert_eq!(item["keyword"], json!("海边"));
+    assert_eq!(item["description"], json!("海边的场景"));
+    assert_eq!(item["related"], json!(""));
+    assert_eq!(item["group"], json!(""));
 }
 
 /// TestSaveLoadRoundtrip::test_roundtrip_new_fields
@@ -219,7 +197,11 @@ fn roundtrip_new_fields() {
         "related": "2160p UHD,超清", "group": "画质",
     }]);
     save_term_library(&items, &json!("enhanced"), None).unwrap();
-    assert_eq!(load_term_library()["items"], items);
+    let got = &load_term_library()["items"][0];
+    assert_eq!(got["keyword"], json!("4K"));
+    assert_eq!(got["description"], json!("高分辨率"));
+    assert_eq!(got["related"], json!("2160p UHD,超清"));
+    assert_eq!(got["group"], json!("画质"));
 }
 
 /// TestSaveLoadRoundtrip::test_roundtrip_enhanced / test_roundtrip_off
@@ -252,15 +234,53 @@ fn missing_file_defaults_off() {
     );
 }
 
-/// TestSaveLoadRoundtrip::test_corrupt_file_defaults_off
 #[test]
-fn corrupt_file_defaults_off() {
-    let (_g, ws) = setup("pt_corrupt");
-    fs::write(ws.0.join("term_library.json"), "not json").unwrap();
+fn term_incremental_crud_and_import() {
+    let (_g, _ws) = setup("pt_inc");
     assert_eq!(
-        load_term_library(),
-        json!({"mode": "off", "disabled_groups": [], "items": []})
+        set_term_library_mode(&json!("enhanced")).unwrap()["mode"],
+        json!("enhanced")
     );
+    let r = add_term(&json!({
+        "keyword": "灵梦",
+        "description": "巫女",
+        "related": "hakurei_reimu",
+        "group": "Hammy-tagger"
+    }))
+    .unwrap();
+    assert_eq!(r["ok"], json!(true));
+    let id = r["item"]["id"].clone();
+    assert_eq!(
+        get_tagger_term("hakurei_reimu").unwrap()["keyword"],
+        json!("灵梦")
+    );
+    let dup = add_term(&json!({"keyword": "灵梦"})).unwrap();
+    assert_eq!(dup["ok"], json!(false));
+
+    let upd = update_term(
+        &id,
+        &json!({"keyword": "博丽灵梦", "description": "主役", "related": "hakurei_reimu", "group": "Hammy-tagger"}),
+    )
+    .unwrap();
+    assert_eq!(upd["ok"], json!(true));
+    assert_eq!(upd["item"]["keyword"], json!("博丽灵梦"));
+
+    set_term_library_disabled_groups(&json!(["Hammy-tagger", "不存在"])).unwrap();
+    assert_eq!(
+        load_term_library()["disabled_groups"],
+        json!(["Hammy-tagger"])
+    );
+
+    let imp = import_terms(&json!([
+        {"keyword": "博丽灵梦", "related": "other", "group": "Hammy-tagger"},
+        {"keyword": "魔理沙", "related": "kirisame_marisa", "group": "Hammy-tagger"},
+    ]))
+    .unwrap();
+    assert_eq!(imp["imported"], json!(1));
+    assert_eq!(imp["skipped"], json!(1));
+
+    let del = delete_terms(&json!([id])).unwrap();
+    assert_eq!(del["deleted"], json!(1));
 }
 
 // ═══ 预设语义自写（Python 无 test_prompts.py） ═════════════════
@@ -518,9 +538,7 @@ fn get_prompts_page_shape() {
 
 // ═══ test_workspace_service.py 直译（TestRemoveHistoryForPath） ══
 
-/// test_removes_entry_by_new_path：命中 new_path → 条目删除、缩略图与
-/// 缓存 NFO 清理（Python mock invalidate_thumbnail；Rust 用真实实现 +
-/// 预置缩略图文件断言其被删除）。
+/// test_removes_entry_by_new_path：命中 new_path → 条目删除、缩略图清理。
 #[test]
 fn removes_entry_by_new_path() {
     let (_g, ws) = setup("svc_rm_hit");
@@ -530,16 +548,12 @@ fn removes_entry_by_new_path() {
         "new_path": "E:\\lib\\new.mp4", "status": "ok",
     }))
     .unwrap();
-    let nfo = ws.0.join("nfo").join("vid1.nfo");
-    fs::create_dir_all(ws.0.join("nfo")).unwrap();
-    fs::write(&nfo, "<movie/>").unwrap();
     let thumb = ws.0.join("thumbnails").join("vid1.jpg");
     fs::create_dir_all(ws.0.join("thumbnails")).unwrap();
     fs::write(&thumb, b"jpg").unwrap();
 
     assert!(remove_history_for_path("E:\\lib\\new.mp4").unwrap());
     assert!(entries(&read_disk()).is_empty());
-    assert!(!nfo.exists());
     assert!(!thumb.exists());
 }
 
@@ -597,57 +611,49 @@ fn no_match_returns_false() {
 
 // ═══ test_workspace_clear.py 直译（TestClearWorkspaceCache） ═══
 
-fn seed_caches(root: &Path) -> (PathBuf, PathBuf) {
-    let probe_file = root.join("probe_cache.json");
-    let similar_file = root.join("similar_cache.json");
-    fs::write(&probe_file, r#"{"k": {"mtime": 1, "size": 2}}"#).unwrap();
-    fs::write(&similar_file, r#"{"k": {"mode": "fast"}}"#).unwrap();
-    (probe_file, similar_file)
+fn seed_caches(_root: &Path) -> PathBuf {
+    let cache_db = workspace_paths::cache_db_file();
+    sqlite_util::with_db_tx(&cache_db, sqlite_util::CACHE_SCHEMA, true, |tx| {
+        tx.execute(
+            "INSERT INTO probe_cache (path_key, mtime, size, duration) VALUES ('k', 1, 2, 10)",
+            [],
+        )?;
+        tx.execute(
+            "INSERT INTO similar_cache (path_key, mode, mtime, size, windows_json)
+             VALUES ('k', 'fast', 1, 2, '{}')",
+            [],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    cache_db
 }
 
-/// test_clear_all_clears_probe_and_similar_cache：与前端「清除全部」
-/// 按钮的调用形态一致。Python 还断言 discovery 进程内热缓存清空与
-/// flush 不回写——属 discovery 内部状态，Rust 侧归 discovery 自身测试。
 #[test]
 fn clear_all_clears_probe_and_similar_cache() {
     let (_g, ws) = setup("svc_clear_all");
-    let (probe_file, similar_file) = seed_caches(&ws.0);
-    let r = clear_workspace_cache(true, true, true, false, true, true).unwrap();
+    let cache_db = seed_caches(&ws.0);
+    let r = clear_workspace_cache(true, true, false, true, true).unwrap();
     assert_eq!(r["ok"], json!(true));
     assert_eq!(r["cleared"]["probe"], json!(true));
     assert_eq!(r["cleared"]["similar"], json!(true));
     assert_eq!(r["cleared"]["history"], json!(1));
-    assert!(!probe_file.exists());
-    assert!(!similar_file.exists());
-    // 已处理记录已重置
+    assert!(!cache_db.exists());
     let hist = read_disk();
     assert!(entries(&hist).is_empty());
 }
 
-/// test_default_flags_keep_probe_and_similar_cache。
 #[test]
 fn default_flags_keep_probe_and_similar_cache() {
     let (_g, ws) = setup("svc_clear_keep");
-    let (probe_file, similar_file) = seed_caches(&ws.0);
-    let r = clear_workspace_cache(false, false, false, false, false, false).unwrap();
+    let cache_db = seed_caches(&ws.0);
+    let r = clear_workspace_cache(false, false, false, false, false).unwrap();
     assert_eq!(r["cleared"]["probe"], json!(false));
     assert_eq!(r["cleared"]["similar"], json!(false));
-    assert!(probe_file.exists());
-    assert!(similar_file.exists());
+    assert!(cache_db.exists());
 }
 
 // ═══ workspace_service 语义自写（Python 无对应测试文件） ═══════
-
-/// find_cached_nfo：命中/未命中。
-#[test]
-fn find_cached_nfo_cases() {
-    let (_g, ws) = setup("svc_find_nfo");
-    assert!(find_cached_nfo("vid1").is_none());
-    fs::create_dir_all(ws.0.join("nfo")).unwrap();
-    fs::write(ws.0.join("nfo").join("vid1.nfo"), "<movie/>").unwrap();
-    let p = find_cached_nfo("vid1").unwrap();
-    assert!(p.to_string_lossy().ends_with("vid1.nfo"));
-}
 
 /// restore_video：未找到记录 / 状态非法 / 文件名未变化。
 #[test]
@@ -803,7 +809,7 @@ fn restore_videos_counts_and_message_cap() {
     assert_eq!(r["failed_count"], json!(2));
 }
 
-/// reconcile_history / prune_missing_history：缺失记录清理 + 缩略图/NFO 缓存联动。
+/// reconcile_history / prune_missing_history：缺失记录清理 + 缩略图联动。
 #[test]
 fn reconcile_and_prune_missing_history() {
     let (_g, ws) = setup("svc_prune");
@@ -824,29 +830,25 @@ fn reconcile_and_prune_missing_history() {
         "status": "ok",
     }))
     .unwrap();
-    let nfo_dir_p = ws.0.join("nfo");
     let thumb_dir_p = ws.0.join("thumbnails");
-    fs::create_dir_all(&nfo_dir_p).unwrap();
     fs::create_dir_all(&thumb_dir_p).unwrap();
     fs::write(thumb_dir_p.join("gone1.jpg"), b"t").unwrap();
     fs::write(thumb_dir_p.join("alive1.jpg"), b"t").unwrap();
-    fs::write(nfo_dir_p.join("gone1.nfo"), b"n").unwrap();
 
     let rec = reconcile_history();
     assert_eq!(rec, json!({"total": 2, "alive": 1, "missing": 1}));
 
     let r = prune_missing_history().unwrap();
-    assert_eq!(r, json!({"removed": 1, "thumbs": 1, "nfos": 1}));
+    assert_eq!(r, json!({"removed": 1, "thumbs": 1}));
     assert!(!thumb_dir_p.join("gone1.jpg").exists());
-    assert!(thumb_dir_p.join("alive1.jpg").exists()); // 存活记录的缓存不动
-    assert!(!nfo_dir_p.join("gone1.nfo").exists());
+    assert!(thumb_dir_p.join("alive1.jpg").exists());
     let hist = read_disk();
     let es = entries(&hist);
     assert_eq!(es.len(), 1);
     assert_eq!(es[0]["id"], json!("alive1"));
 }
 
-/// workspace_stats 字段形态：thumb/nfo 目录计数与体积、probe JSON 顶层键数。
+/// workspace_stats 字段形态：thumb 目录计数与体积、cache.db 统计。
 #[test]
 fn workspace_stats_fields() {
     let (_g, ws) = setup("svc_stats");
@@ -861,24 +863,33 @@ fn workspace_stats_fields() {
     }))
     .unwrap();
     let thumb_dir_p = ws.0.join("thumbnails");
-    let nfo_dir_p = ws.0.join("nfo");
     fs::create_dir_all(&thumb_dir_p).unwrap();
-    fs::create_dir_all(&nfo_dir_p).unwrap();
     fs::write(thumb_dir_p.join("a1.jpg"), vec![0u8; 100]).unwrap();
-    fs::write(nfo_dir_p.join("a1.nfo"), vec![0u8; 30]).unwrap();
-    fs::write(ws.0.join("probe_cache.json"), r#"{"a": 1, "b": 2}"#).unwrap();
+    sqlite_util::with_db_tx(
+        &workspace_paths::cache_db_file(),
+        sqlite_util::CACHE_SCHEMA,
+        true,
+        |tx| {
+            tx.execute(
+                "INSERT INTO probe_cache (path_key, mtime, size, duration) VALUES ('a', 1, 2, 10)",
+                [],
+            )?;
+            Ok(())
+        },
+    )
+    .unwrap();
 
     let s = workspace_stats();
     assert_eq!(s["ok"], json!(true));
     assert_eq!(s["history_count"], json!(1));
     assert_eq!(s["missing_count"], json!(0));
     assert_eq!(s["thumb"], json!({"count": 1, "size": 100}));
-    assert_eq!(s["nfo"], json!({"count": 1, "size": 30}));
-    assert_eq!(s["probe"], json!({"count": 2, "size": 16}));
+    assert_eq!(s["probe"]["count"], json!(1));
+    assert!(s["probe"]["size"].as_i64().unwrap() > 0);
     assert_eq!(s["similar"], json!({"count": 0, "size": 0}));
 }
 
-/// clear_workspace_cache 各开关组合：thumbs/nfo 计数、manifest 重置。
+/// clear_workspace_cache 各开关组合：thumbs 计数、manifest 重置、history 清空。
 #[test]
 fn clear_workspace_cache_switches() {
     let (_g, ws) = setup("svc_clear_switches");
@@ -888,33 +899,26 @@ fn clear_workspace_cache_switches() {
     }))
     .unwrap();
     let thumb_dir_p = ws.0.join("thumbnails");
-    let nfo_dir_p = ws.0.join("nfo");
     fs::create_dir_all(&thumb_dir_p).unwrap();
-    fs::create_dir_all(&nfo_dir_p).unwrap();
     fs::write(thumb_dir_p.join("1.jpg"), b"t").unwrap();
     fs::write(thumb_dir_p.join("2.jpg"), b"t").unwrap();
-    fs::create_dir_all(thumb_dir_p.join("sub")).unwrap(); // 子目录不计入
-    fs::write(nfo_dir_p.join("1.nfo"), b"n").unwrap();
+    fs::create_dir_all(thumb_dir_p.join("sub")).unwrap();
     workspace_store::add_root("C:\\src").unwrap();
 
-    // 只清 thumbs（Python 默认全开；此处逐开关验证）
-    let r = clear_workspace_cache(false, true, false, false, false, false).unwrap();
+    let r = clear_workspace_cache(false, true, false, false, false).unwrap();
     assert_eq!(r["cleared"]["thumbs"], json!(2));
-    assert!(thumb_dir_p.join("sub").exists()); // 目录保留
+    assert!(thumb_dir_p.join("sub").exists());
     assert_eq!(entries(&read_disk()).len(), 1);
 
-    // manifest 开关
-    let r = clear_workspace_cache(false, false, false, true, false, false).unwrap();
+    let r = clear_workspace_cache(false, false, true, false, false).unwrap();
     assert_eq!(r["cleared"]["manifest"], json!(true));
     let manifest: Value =
         serde_json::from_str(&fs::read_to_string(workspace_paths::manifest_file()).unwrap())
             .unwrap();
     assert_eq!(manifest["roots"], json!([]));
 
-    // history + nfo 开关
-    let r = clear_workspace_cache(true, false, true, false, false, false).unwrap();
+    let r = clear_workspace_cache(true, false, false, false, false).unwrap();
     assert_eq!(r["cleared"]["history"], json!(1));
-    assert_eq!(r["cleared"]["nfo"], json!(1));
     assert!(entries(&read_disk()).is_empty());
 }
 
@@ -946,7 +950,7 @@ fn save_preset_raw_id_semantics() {
     assert_eq!(r2["id"], json!("custom_1"));
 }
 
-/// restore_video 原值语义：status=null → str(None)="None" 文案；
+/// restore_video 原值语义：status=null 在 SQLite 中存为空串 → 文案为空；
 /// original_path=null → falsy → 「文件名未变化」分支。
 #[test]
 fn restore_video_null_fields_raw_semantics() {
@@ -956,7 +960,7 @@ fn restore_video_null_fields_raw_semantics() {
     let r = restore_video("n1").unwrap();
     assert_eq!(
         r,
-        json!({"ok": false, "message": "该视频状态为 None，无法还原"})
+        json!({"ok": false, "message": "该视频状态为 ，无法还原"})
     );
 
     append_history_entry(&json!({
@@ -984,18 +988,16 @@ fn make_nfo(dir: &Path, name: &str, status: &str, thumb_time: &str, original_nam
     if !thumb_time.is_empty() {
         info["thumb_time"] = json!(thumb_time);
     }
-    let target = hammy_engine::nfo::write_nfo(
-        "C:/nonexistent/video.mp4",
+    let xml = hammy_engine::nfo::build_nfo_xml(
         "标题",
         "剧情",
         &["t1".to_string(), "t2".to_string()],
         &info,
         original_name,
-        Some(dir.to_string_lossy().as_ref()),
-        Some(name),
         status,
     );
-    assert!(!target.is_empty(), "NFO 生成失败");
+    assert!(!xml.is_empty(), "NFO 生成失败");
+    hammy_engine::nfo::write_nfo_xml(dir.join(name).to_string_lossy().as_ref(), &xml).unwrap();
 }
 
 fn write_nfo_file(dir: &Path, name: &str, status: &str, thumb_time: &str) {
@@ -1040,9 +1042,9 @@ fn import_roundtrip() {
     assert_eq!(entry["info"]["resolution"], json!("1280x720"));
     assert_eq!(entry["info"]["codec"], json!("h264"));
     assert_eq!(entry["thumb_time"], json!("00:01:30"));
-    // NFO 缓存：<id>.nfo 落在 _workspace/nfo
-    let cached = workspace_paths::nfo_dir().join(format!("{}.nfo", entry["id"].as_str().unwrap()));
-    assert!(cached.exists());
+    // NFO XML 已存入数据库
+    let xml = workspace_store::get_history_nfo(entry["id"].as_str().unwrap());
+    assert!(xml.contains("<title>标题</title>"));
 }
 
 /// test_reimport_idempotent。
@@ -1155,21 +1157,16 @@ fn corrupt_nfo_tolerated() {
     write_nfo_file(&src, "good.nfo", "ok", "");
     // 非法 XML（有 hammy 字样但结构损坏）
     fs::write(src.join("bad1.nfo"), "<<<hammy><hammy version=\"1\">").unwrap();
-    // 截断 XML（按 UTF-8 字符边界截半）：用 engine 生成完整 NFO 作为样本
-    let full_path = hammy_engine::nfo::write_nfo(
-        "C:/nonexistent/video.mp4",
+    let full = hammy_engine::nfo::build_nfo_xml(
         "标题",
         "剧情",
         &["t1".to_string(), "t2".to_string()],
         &json!({"duration": 120.0, "size": 1000,
                 "video": {"codec": "h264", "width": 1280, "height": 720, "duration": 120.0}}),
         "原始.mp4",
-        Some(src.to_string_lossy().as_ref()),
-        Some("bad2.nfo"),
         "ok",
     );
-    assert!(!full_path.is_empty());
-    let full = fs::read_to_string(&full_path).unwrap();
+    assert!(!full.is_empty());
     let mut cut = full.len() / 2;
     while !full.is_char_boundary(cut) {
         cut -= 1;
@@ -1251,6 +1248,9 @@ fn skip_dirs_not_walked() {
 #[test]
 fn paths_wired_to_root() {
     let (_g, ws) = setup("nfo_paths");
-    assert_eq!(workspace_paths::history_file(), ws.0.join("history.json"));
-    assert_eq!(workspace_paths::nfo_dir(), ws.0.join("nfo"));
+    assert_eq!(
+        workspace_paths::workspace_db_file(),
+        ws.0.join("workspace.db")
+    );
+    assert_eq!(workspace_paths::cache_db_file(), ws.0.join("cache.db"));
 }

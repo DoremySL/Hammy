@@ -34,9 +34,9 @@ def _redirect_workspace_files(ws_dir):
     from gui_app.api_mixins import experimental
     config_file = ws_dir / "config.json"
     tagger_file = ws_dir / "tagger" / "config.json"
-    tagger_tags = ws_dir / "tagger" / "tags.json"
+    tagger_db = ws_dir / "tagger" / "tagger.db"
     transcribe_file = ws_dir / "transcribe" / "config.json"
-    transcribe_tx = ws_dir / "transcribe" / "transcripts.json"
+    transcribe_db = ws_dir / "transcribe" / "transcribe.db"
     transcribe_srt = ws_dir / "transcribe" / "srt"
     llama_file = ws_dir / "llama" / "config.json"
     mcfgs_file = ws_dir / "llama" / "model_configs.json"
@@ -49,21 +49,19 @@ def _redirect_workspace_files(ws_dir):
         mock.patch.object(config_store, "LLAMA_CONFIG_FILE", llama_file),
         mock.patch.object(config_store, "LLAMA_MODEL_CONFIGS_FILE", mcfgs_file),
         # experimental（模块级导入）
-        mock.patch.object(experimental, "TAGGER_TAGS_FILE", tagger_tags),
-        mock.patch.object(experimental, "TRANSCRIBE_TRANSCRIPTS_FILE", transcribe_tx),
         mock.patch.object(experimental, "TRANSCRIBE_SRT_DIR", transcribe_srt),
         mock.patch.object(experimental, "LLAMA_CONFIG_FILE", llama_file),
-        # 源模块 workspace_paths（tagger / transcribe_cpp / runner 函数内导入）
+        # 源模块 workspace_paths
         mock.patch.object(workspace_paths, "TAGGER_CONFIG_FILE", tagger_file),
-        mock.patch.object(workspace_paths, "TAGGER_TAGS_FILE", tagger_tags),
+        mock.patch.object(workspace_paths, "TAGGER_DB_FILE", tagger_db),
         mock.patch.object(workspace_paths, "TRANSCRIBE_CONFIG_FILE", transcribe_file),
-        mock.patch.object(workspace_paths, "TRANSCRIBE_TRANSCRIPTS_FILE", transcribe_tx),
+        mock.patch.object(workspace_paths, "TRANSCRIBE_DB_FILE", transcribe_db),
         mock.patch.object(workspace_paths, "TRANSCRIBE_SRT_DIR", transcribe_srt),
         mock.patch.object(workspace_paths, "LLAMA_SCAN_CACHE_FILE", scan_cache),
     ]
     paths = {
-        "config": config_file, "tagger": tagger_file, "tagger_tags": tagger_tags,
-        "transcribe": transcribe_file, "transcribe_tx": transcribe_tx,
+        "config": config_file, "tagger": tagger_file, "tagger_db": tagger_db,
+        "transcribe": transcribe_file, "transcribe_db": transcribe_db,
         "transcribe_srt": transcribe_srt, "llama": llama_file, "mcfgs": mcfgs_file,
         "scan_cache": scan_cache,
     }
@@ -553,19 +551,21 @@ class TestTaggerTagDelete(_WorkspaceTestCase):
         return ExperimentalMixin()
 
     def _seed(self):
-        self._write("tagger_tags", {
+        from gui_app.tagger import save_tag_results
+        save_tag_results({
             "vid1": {"character_tags": [{"name": "hakurei_reimu", "score": 0.9}],
                      "ip_tags": [{"name": "touhou", "score": 0.95}],
                      "general_tags": [{"name": "1girl", "score": 0.8}],
                      "category": "2d"}})
 
     def test_delete_removes_tag_only(self):
+        from gui_app.tagger import load_tagger_entry
         api = self._api()
         self._seed()
         r = api.delete_tagger_tag("vid1", "ip_tags", "touhou")
         self.assertTrue(r["ok"])
         self.assertIs(r["char_ip"], True)  # 角色段仍在
-        disk = self._read("tagger_tags")["vid1"]
+        disk = load_tagger_entry("vid1")
         self.assertEqual(disk["ip_tags"], [])
         self.assertEqual([t["name"] for t in disk["character_tags"]], ["hakurei_reimu"])
         self.assertEqual(disk["category"], "2d")  # 其余字段不动
@@ -591,7 +591,8 @@ class TestTaggerGeneralCount(_WorkspaceTestCase):
                 for i in range(20)]
 
     def _seed(self):
-        self._write("tagger_tags", {
+        from gui_app.tagger import save_tag_results
+        save_tag_results({
             "vid1": {"character_tags": [{"name": "hakurei_reimu", "score": 0.9}],
                      "ip_tags": [{"name": "touhou", "score": 0.95}],
                      "general_tags": self._GENERAL,

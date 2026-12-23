@@ -1,4 +1,4 @@
-"""JSON 原子读写、进程内缓存与批量落盘、Manifest/History CRUD。"""
+"""JSON 原子读写、Manifest CRUD 与 History SQLite 存储。"""
 from __future__ import annotations
 
 import json
@@ -7,31 +7,25 @@ import shutil
 import sys
 import threading
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 from batch_rename.utils import norm_path
+from .sqlite_util import WORKSPACE_SCHEMA, connect_db
 from .workspace_paths import (
-    HISTORY_FILE,
     MANIFEST_FILE,
-    NFO_DIR,
     THUMB_DIR,
+    WORKSPACE_DB_FILE,
     WORKSPACE_DIR,
 )
 
 _lock = threading.RLock()
 
-# mutator 返回此哨兵 → 跳过写入（读+按需补全场景不产生磁盘写）
+# mutator 返回此哨兵 → 跳过写入
 NO_WRITE = object()
-
-# ── History 进程内缓存（按 mtime 失效）+ 批量落盘 ──
-_hist_cache: Optional[Dict[str, Any]] = None
-_hist_mtime: Optional[float] = None
-_batch_mode: bool = False
-_batch_dirty: bool = False
 
 
 def _backup_corrupt_json(path: Path) -> None:
-    """JSON 解析失败时把原文件备份为 <name>.json.bak（保留最新一份）再回退默认。"""
+    """JSON 解析失败时把原文件备份为 <name>.json.bak 再回退默认。"""
     try:
         if path.exists() and path.stat().st_size > 0:
             shutil.copy2(str(path), str(path) + ".bak")
@@ -45,21 +39,20 @@ def _backup_corrupt_json(path: Path) -> None:
 
 
 def ensure_workspace() -> None:
-    """首次运行时创建 _workspace 目录结构。"""
+    """首次运行时创建 _workspace 目录结构与数据库表。"""
     WORKSPACE_DIR.mkdir(parents=True, exist_ok=True)
     THUMB_DIR.mkdir(parents=True, exist_ok=True)
-    NFO_DIR.mkdir(parents=True, exist_ok=True)
     if not MANIFEST_FILE.exists():
         write_json(MANIFEST_FILE, {"roots": [], "adhoc_files": []})
-    if not HISTORY_FILE.exists():
-        write_json(HISTORY_FILE, {"entries": []})
+    with connect_db(WORKSPACE_DB_FILE, WORKSPACE_SCHEMA):
+        pass
 
 
-# ── JSON 读写（线程安全） ──
+# ── JSON 读写（配置/清单使用） ──
 
 
 def read_json(path: Path, default: Any) -> Any:
-    """读 JSON；缺失/损坏/不可读返回 default（写侧原子替换，读无需加锁）。"""
+    """读 JSON；缺失/损坏/不可读返回 default。"""
     try:
         if not path.exists():
             return default
@@ -72,12 +65,11 @@ def read_json(path: Path, default: Any) -> Any:
         return default
 
 
-# read_json_cached 的进程内缓存：{路径: ((mtime_ns, size), 解析结果)}
 _json_read_cache: Dict[str, Tuple[Any, Any]] = {}
 
 
 def read_json_cached(path: Path) -> Dict[str, Any]:
-    """mtime 缓存版读 JSON（dict 专用）：高频轮询免重复读盘；update_json 写后主动失效。"""
+    """mtime 缓存版读 JSON（dict 专用）；update_json 写后主动失效。"""
     key = str(path)
     try:
         st = path.stat()
@@ -100,13 +92,13 @@ def write_json(path: Path, data: Any) -> None:
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False, indent=2)
         os.replace(tmp, path)
+        _json_read_cache.pop(str(path), None)
 
 
 def update_json(path: Path, mutator: Callable[[Any], Any],
                 default_factory: Optional[Callable[[], Any]] = None) -> Any:
-    """原子读-改-写（进程内由 RLock 串行化；跨进程由单实例守卫保证无并发）。"""
+    """原子读-改-写（进程内由 RLock 串行化）。"""
     with _lock:
-        # 内联读：不走 read_json 的缓存快照路径
         try:
             if path.exists():
                 with open(path, "r", encoding="utf-8") as f:
@@ -116,20 +108,19 @@ def update_json(path: Path, mutator: Callable[[Any], Any],
             else:
                 current = default_factory() if default_factory else None
         except json.JSONDecodeError:
-            _backup_corrupt_json(path)  # 损坏先留档再回退默认
+            _backup_corrupt_json(path)
             current = default_factory() if default_factory else None
         except OSError:
             current = default_factory() if default_factory else None
         result = mutator(current)
         if result is NO_WRITE:
             return current
-        # 内联写：避免重复获取锁
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_suffix(path.suffix + ".tmp")
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(result, f, ensure_ascii=False, indent=2)
         os.replace(tmp, path)
-        _json_read_cache.pop(str(path), None)  # 写后失效缓存
+        _json_read_cache.pop(str(path), None)
         return result
 
 
@@ -149,7 +140,6 @@ def save_manifest(data: Dict[str, Any]) -> None:
 
 
 def _update_manifest(mutator: Callable[[Dict[str, Any]], Any]) -> Any:
-    """在单个临界区内读-改-写 manifest（非 dict 时回落默认结构）。"""
     def _wrapped(current):
         if not isinstance(current, dict):
             current = _default_manifest()
@@ -158,7 +148,7 @@ def _update_manifest(mutator: Callable[[Dict[str, Any]], Any]) -> Any:
 
 
 def add_root(path: str) -> Dict[str, Any]:
-    """追加一个根（文件夹或文件）。返回更新后的 manifest。"""
+    """追加一个根（文件夹或文件）。"""
     norm = norm_path(path)
 
     def _mutate(m):
@@ -205,7 +195,7 @@ def remove_adhoc(path: str) -> Dict[str, Any]:
 
 
 def update_adhoc_path(old_path: str, new_path: str) -> bool:
-    """把 manifest 中 adhoc_files 的 old_path 替换为 new_path（含去重），返回是否发生替换。"""
+    """把 manifest 中 adhoc_files 的 old_path 替换为 new_path。"""
     target = norm_path(old_path)
     changed = {"v": False}
 
@@ -238,92 +228,169 @@ def clear_sources() -> Dict[str, Any]:
     return load_manifest()
 
 
-# ── History：每个视频的改名记录 + 标签 ──
+# ── History：每个视频的改名记录 + 标签（SQLite） ──
 
 
-def _current_history_mtime() -> Optional[float]:
-    try:
-        return HISTORY_FILE.stat().st_mtime
-    except OSError:
-        return None
+def _row_to_entry(row: Any, tags: List[str]) -> Dict[str, Any]:
+    entry: Dict[str, Any] = {
+        "id": row["id"],
+        "original_path": row["original_path"],
+        "new_path": row["new_path"],
+        "original_name": row["original_name"],
+        "new_name": row["new_name"],
+        "status": row["status"],
+        "title": row["title"],
+        "plot": row["plot"],
+        "tags": tags,
+        "info": {
+            "duration": row["duration"],
+            "size": row["size"],
+            "resolution": row["resolution"],
+            "codec": row["codec"],
+        },
+        "processed_at": row["processed_at"],
+    }
+    if row["thumb_time"]:
+        entry["thumb_time"] = row["thumb_time"]
+    return entry
 
 
-def _load_history_locked() -> Dict[str, Any]:
-    """读取 history 到进程内缓存；磁盘 mtime 未变则直接复用缓存。"""
-    global _hist_cache, _hist_mtime
-    mtime = _current_history_mtime()
-    if _hist_cache is not None and _hist_mtime == mtime:
-        return _hist_cache
-    data = read_json(HISTORY_FILE, {"entries": []})
-    if not isinstance(data, dict) or not isinstance(data.get("entries"), list):
-        data = {"entries": []}
-    _hist_cache = data
-    _hist_mtime = mtime
-    return data
+def _upsert_entry_conn(conn, entry: Dict[str, Any]) -> None:
+    vid = str(entry.get("id") or "")
+    orig = str(entry.get("original_path") or "")
+    info = entry.get("info") or {}
+    if "nfo_xml" in entry:
+        nfo_xml = str(entry.get("nfo_xml") or "")
+    else:
+        row = conn.execute(
+            "SELECT nfo_xml FROM history WHERE id = ? AND original_path = ?",
+            (vid, orig),
+        ).fetchone()
+        nfo_xml = row["nfo_xml"] if row else ""
+    conn.execute(
+        """INSERT OR REPLACE INTO history (
+               id, original_path, new_path, original_name, new_name,
+               status, title, plot, thumb_time, duration, size,
+               resolution, codec, processed_at, nfo_xml
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+        (
+            vid,
+            orig,
+            str(entry.get("new_path") or ""),
+            str(entry.get("original_name") or ""),
+            str(entry.get("new_name") or ""),
+            str(entry.get("status") or ""),
+            str(entry.get("title") or ""),
+            str(entry.get("plot") or ""),
+            str(entry.get("thumb_time") or ""),
+            float(info.get("duration") or 0),
+            int(info.get("size") or 0),
+            str(info.get("resolution") or ""),
+            str(info.get("codec") or ""),
+            float(entry.get("processed_at") or 0),
+            nfo_xml,
+        ),
+    )
+    tags = entry.get("tags") or []
+    if tags:
+        conn.executemany(
+            "INSERT INTO history_tags (id, original_path, pos, tag) VALUES (?, ?, ?, ?)",
+            [(vid, orig, i, str(t)) for i, t in enumerate(tags)],
+        )
 
 
 def load_history() -> Dict[str, Any]:
-    with _lock:
-        return _load_history_locked()
+    with connect_db(WORKSPACE_DB_FILE, WORKSPACE_SCHEMA) as conn:
+        rows = conn.execute("SELECT * FROM history ORDER BY rowid ASC").fetchall()
+        tag_map: Dict[Tuple[str, str], List[str]] = {}
+        for tr in conn.execute(
+            "SELECT id, original_path, tag FROM history_tags ORDER BY pos ASC"
+        ):
+            tag_map.setdefault((tr["id"], tr["original_path"]), []).append(tr["tag"])
+        entries = [
+            _row_to_entry(r, tag_map.get((r["id"], r["original_path"]), []))
+            for r in rows
+        ]
+    return {"entries": entries}
+
+
+def load_history_paths() -> List[Tuple[str, str, str, str]]:
+    """仅读取 (id, status, original_path, new_path)，供路径索引/去重判重。"""
+    if not WORKSPACE_DB_FILE.exists():
+        return []
+    with connect_db(WORKSPACE_DB_FILE, WORKSPACE_SCHEMA) as conn:
+        return [
+            (r["id"], r["status"], r["original_path"], r["new_path"])
+            for r in conn.execute("SELECT id, status, original_path, new_path FROM history")
+        ]
 
 
 def save_history(data: Dict[str, Any]) -> None:
-    global _hist_cache, _hist_mtime
-    with _lock:
-        write_json(HISTORY_FILE, data)
-        _hist_cache = data
-        _hist_mtime = _current_history_mtime()
-
-
-def begin_batch() -> None:
-    """进入批量处理模式：append_history_entry 只更新内存缓存，延迟到 flush_batch 落盘。"""
-    global _batch_mode, _batch_dirty
-    with _lock:
-        _load_history_locked()  # 预热缓存
-        _batch_mode = True
-        _batch_dirty = False
-
-
-def flush_batch(keep_mode: bool = False) -> None:
-    """结束批量模式并把累积的 history 变更一次性原子落盘。"""
-    global _batch_mode, _batch_dirty
-    with _lock:
-        dirty = _batch_dirty
-        if not keep_mode:
-            _batch_mode = False
-        _batch_dirty = False
-        if dirty and _hist_cache is not None:
-            save_history(_hist_cache)
+    entries = data.get("entries", []) if isinstance(data, dict) else []
+    with connect_db(WORKSPACE_DB_FILE, WORKSPACE_SCHEMA) as conn:
+        conn.execute("DELETE FROM history")
+        for entry in entries:
+            _upsert_entry_conn(conn, entry)
 
 
 def append_history_entry(entry: Dict[str, Any]) -> None:
-    """追加一条处理记录（去重：同 id+original_path 覆盖）。"""
-    global _batch_dirty
-    with _lock:
-        h = _load_history_locked()
-        entries = h.get("entries", [])
-        key = (entry.get("id"), entry.get("original_path"))
-        entries = [e for e in entries
-                   if (e.get("id"), e.get("original_path")) != key]
-        entries.append(entry)
-        h["entries"] = entries
-        if _batch_mode:
-            _batch_dirty = True
-        else:
-            save_history(h)
+    """写入或覆盖一条处理记录（主键 id + original_path）。"""
+    with connect_db(WORKSPACE_DB_FILE, WORKSPACE_SCHEMA) as conn:
+        _upsert_entry_conn(conn, entry)
 
 
 def get_history_by_id(vid: str) -> Optional[Dict[str, Any]]:
-    h = load_history()
-    for e in h.get("entries", []):
-        if e.get("id") == vid:
-            return e
-    return None
+    with connect_db(WORKSPACE_DB_FILE, WORKSPACE_SCHEMA) as conn:
+        row = conn.execute(
+            "SELECT * FROM history WHERE id = ? LIMIT 1", (vid,)
+        ).fetchone()
+        if row is None:
+            return None
+        tags = [
+            r["tag"]
+            for r in conn.execute(
+                "SELECT tag FROM history_tags WHERE id = ? AND original_path = ? ORDER BY pos ASC",
+                (row["id"], row["original_path"]),
+            )
+        ]
+        return _row_to_entry(row, tags)
+
+
+def get_history_export_info(vid: str) -> Optional[Tuple[str, str, str]]:
+    """读取导出 NFO 所需字段 (original_path, new_path, nfo_xml)。"""
+    if not WORKSPACE_DB_FILE.exists():
+        return None
+    with connect_db(WORKSPACE_DB_FILE, WORKSPACE_SCHEMA) as conn:
+        row = conn.execute(
+            "SELECT original_path, new_path, nfo_xml FROM history WHERE id = ? LIMIT 1",
+            (vid,),
+        ).fetchone()
+        return (row["original_path"], row["new_path"], row["nfo_xml"]) if row else None
+
+
+def get_history_nfo(vid: str) -> str:
+    """读取指定视频的 NFO XML；不存在返回空串。"""
+    if not WORKSPACE_DB_FILE.exists():
+        return ""
+    with connect_db(WORKSPACE_DB_FILE, WORKSPACE_SCHEMA) as conn:
+        row = conn.execute(
+            "SELECT nfo_xml FROM history WHERE id = ? LIMIT 1", (vid,)
+        ).fetchone()
+        return row["nfo_xml"] if row else ""
 
 
 def remove_history_by_id(vid: str) -> None:
-    """删除指定 id 的 history 记录（还原后调用）。"""
-    with _lock:
-        h = _load_history_locked()
-        h["entries"] = [e for e in h.get("entries", []) if e.get("id") != vid]
-        save_history(h)
+    """删除指定 id 的 history 记录。"""
+    with connect_db(WORKSPACE_DB_FILE, WORKSPACE_SCHEMA) as conn:
+        conn.execute("DELETE FROM history WHERE id = ?", (vid,))
+
+
+def remove_history_by_keys(keys: Iterable[Tuple[str, str]]) -> None:
+    """按 (id, original_path) 批量删除 history 记录。"""
+    items = list(keys)
+    if not items:
+        return
+    with connect_db(WORKSPACE_DB_FILE, WORKSPACE_SCHEMA) as conn:
+        conn.executemany(
+            "DELETE FROM history WHERE id = ? AND original_path = ?", items
+        )

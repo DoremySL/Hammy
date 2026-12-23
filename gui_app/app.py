@@ -108,7 +108,7 @@ except ImportError:
 
 from gui_app.api import Api
 from gui_app.env import check_all_startup_deps
-from gui_app.workspace_paths import PROBE_KF_CACHE_FILE
+from gui_app.workspace_paths import CACHE_DB_FILE
 from gui_app.workspace_store import clear_sources, ensure_workspace
 from gui_app import ui_loader
 from batch_rename.video import init_probe_cache
@@ -234,7 +234,7 @@ def _init_workspace() -> str:
         sys.exit(1)
 
     ensure_workspace()
-    init_probe_cache(str(PROBE_KF_CACHE_FILE))
+    init_probe_cache(str(CACHE_DB_FILE))
     # 启动时清空源记录（缩略图/NFO 保留）
     try:
         clear_sources()
@@ -282,20 +282,12 @@ def _bind_window_events(window, api: "Api"):
             api.stop_similar_scan()
         except Exception:
             pass
-        # 等 runner 落盘 history（最长 30s，超时告警不静默）
         try:
-            import time as _time
             runner = getattr(api, "_runner", None)
             if runner and runner._thread and runner._thread.is_alive():
-                deadline = _time.monotonic() + 30
-                flushed = getattr(runner, "_history_flushed", None)
-                while runner._thread.is_alive() and _time.monotonic() < deadline:
-                    runner._thread.join(timeout=0.5)
-                    if flushed is not None and flushed.is_set():
-                        break
+                runner._thread.join(timeout=30)
                 if runner._thread.is_alive():
-                    msg = ("[cleanup] runner 未在 30s 内完成 history 落盘，"
-                           "最后一批处理记录可能丢失\n")
+                    msg = "[cleanup] runner 未在 30s 内退出\n"
                     _crash_log(msg)
                     sys.stderr.write(msg)
         except Exception:

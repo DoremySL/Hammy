@@ -23,6 +23,8 @@ use crate::services::installer::{ensure_module_venv, InstallSteps};
 use crate::services::py_compat::{
     as_dyn_log, display_basename, install_cancelled, tail_chars, truthy, value_to_str,
 };
+use crate::services::sqlite_util::{with_db, with_db_tx, TRANSCRIBE_SCHEMA};
+use crate::services::workspace_paths::transcribe_db_file;
 use crate::services::workspace_store::Mutate;
 
 // ═══ 路径常量 → 函数（Python :24-28 模块常量对位） ══════════════
@@ -1743,13 +1745,12 @@ fn assemble_transcribe_results(
     results
 }
 
-/// 保存 SRT 文件 + 轻量索引 JSON（索引存语言与生成模型）；Python `_save_transcribe_srt` 对位。
+/// 保存 SRT 文件 + 转录索引（transcribe.db）。
 fn save_transcribe_srt(results: &Map<String, Value>) -> std::io::Result<()> {
     let srt_dir = crate::services::workspace_paths::transcribe_srt_dir();
     std::fs::create_dir_all(&srt_dir)?;
-    let mut langs = Map::new();
+    let mut records: Vec<(String, String, String)> = Vec::new();
     for (vid, data) in results {
-        // Python: if data.get("error"): continue（falsy = 无错误，正常落盘）
         let has_err = match data.get("error") {
             None | Some(Value::Null) => false,
             Some(Value::String(s)) => !s.is_empty(),
@@ -1760,41 +1761,111 @@ fn save_transcribe_srt(results: &Map<String, Value>) -> std::io::Result<()> {
             continue;
         }
         let srt = data.get("srt").and_then(Value::as_str).unwrap_or("");
-        // Python 对位: 静音/空字幕不落盘不索引
         if srt.trim().is_empty() {
             continue;
         }
-        // Python 对位 text-mode write_text：\n → CRLF（Windows）
         let srt = srt.replace('\n', "\r\n");
         if std::fs::write(srt_dir.join(format!("{vid}.srt")), srt).is_err() {
             continue;
         }
-        langs.insert(
-            vid.clone(),
-            json!({
-                "language": data.get("language").cloned().unwrap_or(json!("")),
-                "model": data.get("model").cloned().unwrap_or(json!("")),
-            }),
-        );
+        let lang = data
+            .get("language")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let model = data
+            .get("model")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        records.push((vid.clone(), lang, model));
     }
-    crate::services::workspace_store::update_json(
-        &crate::services::workspace_paths::transcribe_transcripts_file(),
-        Some(|| json!({})),
-        |current| {
-            if let Some(obj) = current.as_object_mut() {
-                for (k, v) in &langs {
-                    obj.insert(k.clone(), v.clone());
-                }
-            } else {
-                *current = Value::Object(langs.clone());
-            }
-            Mutate::Modified
-        },
-    )
-    .map(|_| ())
+    if records.is_empty() {
+        return Ok(());
+    }
+    save_transcript_records(&records)
 }
 
-/// 获取指定视频的转录内容（读 SRT 文件；Python `get_transcribe_transcript`）。
+/// 写入或更新转录索引（transcribe.db）。
+pub fn save_transcript_records(records: &[(String, String, String)]) -> std::io::Result<()> {
+    if records.is_empty() {
+        return Ok(());
+    }
+    with_db_tx(&transcribe_db_file(), TRANSCRIBE_SCHEMA, false, |tx| {
+        let mut stmt = tx.prepare(
+            "INSERT OR REPLACE INTO transcripts (vid, language, model) VALUES (?1, ?2, ?3)",
+        )?;
+        for (vid, lang, model) in records {
+            stmt.execute(rusqlite::params![vid, lang, model])?;
+        }
+        Ok(())
+    })
+}
+
+/// 批量读取转录索引（vids=None 时全量）。
+pub fn load_transcript_map(vids: Option<&[String]>) -> std::collections::HashMap<String, (String, String)> {
+    let db = transcribe_db_file();
+    if !db.exists() {
+        return std::collections::HashMap::new();
+    }
+    if let Some(keys) = vids {
+        if keys.is_empty() {
+            return std::collections::HashMap::new();
+        }
+    }
+    with_db(&db, TRANSCRIBE_SCHEMA, false, |conn| {
+        let mut out = std::collections::HashMap::new();
+        match vids {
+            Some(keys) => {
+                let mut stmt =
+                    conn.prepare("SELECT language, model FROM transcripts WHERE vid = ?1")?;
+                for vid in keys {
+                    let mut rows = stmt.query([vid])?;
+                    if let Some(r) = rows.next()? {
+                        out.insert(vid.clone(), (r.get(0)?, r.get(1)?));
+                    }
+                }
+            }
+            None => {
+                let mut stmt = conn.prepare("SELECT vid, language, model FROM transcripts")?;
+                let mut rows = stmt.query([])?;
+                while let Some(r) = rows.next()? {
+                    out.insert(r.get(0)?, (r.get(1)?, r.get(2)?));
+                }
+            }
+        }
+        Ok(out)
+    })
+    .unwrap_or_default()
+}
+
+/// 重命名转录数据库中的视频 ID。
+pub fn rename_transcript_vid(old_vid: &str, new_vid: &str) {
+    let db = transcribe_db_file();
+    if !db.exists() {
+        return;
+    }
+    let _ = with_db_tx(&db, TRANSCRIBE_SCHEMA, false, |tx| {
+        let exists = tx
+            .query_row(
+                "SELECT 1 FROM transcripts WHERE vid = ?1",
+                [old_vid],
+                |r| r.get::<_, i64>(0),
+            )
+            .is_ok();
+        if !exists {
+            return Ok(());
+        }
+        tx.execute("DELETE FROM transcripts WHERE vid = ?1", [new_vid])?;
+        tx.execute(
+            "UPDATE transcripts SET vid = ?1 WHERE vid = ?2",
+            rusqlite::params![new_vid, old_vid],
+        )?;
+        Ok(())
+    });
+}
+
+/// 获取指定视频的转录内容（读 SRT 文件）。
 pub fn get_transcribe_transcript(video_id: &str) -> Value {
     let srt_file =
         crate::services::workspace_paths::transcribe_srt_dir().join(format!("{video_id}.srt"));
@@ -1802,28 +1873,36 @@ pub fn get_transcribe_transcript(video_id: &str) -> Value {
         let Ok(srt_text) = std::fs::read_to_string(&srt_file) else {
             return json!({"ok": false, "text": ""});
         };
-        // Python 对位 Path.read_text 的 universal newlines：CRLF/CR 归一为 LF
         let srt_text = srt_text.replace("\r\n", "\n").replace('\r', "\n");
-        let lang = crate::services::workspace_store::read_json(
-            &crate::services::workspace_paths::transcribe_transcripts_file(),
-            json!({}),
-        )
-        .get(video_id)
-        .and_then(|e| e.get("language"))
-        .cloned()
-        .unwrap_or(json!(""));
+        let db = transcribe_db_file();
+        let lang = if db.exists() {
+            with_db(&db, TRANSCRIBE_SCHEMA, false, |conn| {
+                conn.query_row(
+                    "SELECT language FROM transcripts WHERE vid = ?1",
+                    [video_id],
+                    |r| r.get::<_, String>(0),
+                )
+                .or(Ok(String::new()))
+            })
+            .unwrap_or_default()
+        } else {
+            String::new()
+        };
         return json!({"ok": true, "text": srt_text, "language": lang});
     }
     json!({"ok": false, "text": ""})
 }
 
-/// 清除所有转录数据（SRT 文件 + 索引；Python `clear_transcribe_transcripts`）。
+/// 清除所有转录数据（SRT 文件 + 索引）。
 pub fn clear_transcribe_transcripts() -> Value {
-    if let Err(e) = crate::services::workspace_store::write_json(
-        &crate::services::workspace_paths::transcribe_transcripts_file(),
-        &json!({}),
-    ) {
-        return json!({"ok": false, "error": format!("清除转写数据失败: {e}")});
+    let db = transcribe_db_file();
+    if db.exists() {
+        if let Err(e) = with_db_tx(&db, TRANSCRIBE_SCHEMA, false, |tx| {
+            tx.execute("DELETE FROM transcripts", [])?;
+            Ok(())
+        }) {
+            return json!({"ok": false, "error": format!("清除转写数据失败: {e}")});
+        }
     }
     let srt_dir = crate::services::workspace_paths::transcribe_srt_dir();
     if srt_dir.exists() {
@@ -1832,18 +1911,21 @@ pub fn clear_transcribe_transcripts() -> Value {
     json!({"ok": true, "message": "已清除所有语音转写数据"})
 }
 
-/// 已有转录的视频 ID 列表（供前端角标显示）；Python `get_transcribe_transcribed_ids`。
+/// 已有转录的视频 ID 列表。
 pub fn get_transcribe_transcribed_ids() -> Value {
-    let store = crate::services::workspace_store::read_json(
-        &crate::services::workspace_paths::transcribe_transcripts_file(),
-        json!({}),
-    );
-    Value::Array(
-        store
-            .as_object()
-            .map(|m| m.keys().map(|k| json!(k)).collect())
-            .unwrap_or_default(),
-    )
+    let db = transcribe_db_file();
+    if !db.exists() {
+        return json!([]);
+    }
+    let vids = with_db(&db, TRANSCRIBE_SCHEMA, false, |conn| {
+        let mut stmt = conn.prepare("SELECT vid FROM transcripts")?;
+        let res = stmt
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(res)
+    })
+    .unwrap_or_default();
+    json!(vids)
 }
 
 /// 导出 SRT 拦截原因（当前模型无逐句时间戳时给出）；Python `_srt_export_block_reason` 对位。
@@ -1860,25 +1942,21 @@ fn srt_export_block_reason() -> Option<String> {
     None
 }
 
-/// 原转录由无时间戳模型生成的视频 key 集合。Python `_stale_srt_keys` 对位。
+/// 原转录由无时间戳模型生成的视频 key 集合。
 fn stale_srt_keys(items: &[(String, String)]) -> std::collections::HashSet<String> {
     let no_ts: Vec<&str> = TRANSCRIBE_MODELS
         .iter()
         .filter(|m| !m.timestamps)
         .map(|m| m.key)
         .collect();
-    let store = crate::services::workspace_store::read_json(
-        &crate::services::workspace_paths::transcribe_transcripts_file(),
-        json!({}),
-    );
+    let vids: Vec<String> = items.iter().map(|(v, _)| v.clone()).collect();
+    let store = load_transcript_map(Some(&vids));
     items
         .iter()
         .filter(|(vid, _)| {
             store
                 .get(vid)
-                .and_then(|e| e.get("model"))
-                .and_then(Value::as_str)
-                .is_some_and(|m| no_ts.contains(&m))
+                .is_some_and(|(_, m)| no_ts.contains(&m.as_str()))
         })
         .map(|(vid, _)| vid.clone())
         .collect()

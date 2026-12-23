@@ -12,9 +12,7 @@ from ..config_store import (load_config, load_llama_config, load_llama_model_con
                             load_tagger_config, load_transcribe_config,
                             update_llama_config, update_tagger_config, update_transcribe_config)
 from ..js_push import js_pusher
-from ..workspace_paths import (LLAMA_CONFIG_FILE, TAGGER_TAGS_FILE,
-                               TRANSCRIBE_SRT_DIR, TRANSCRIBE_TRANSCRIPTS_FILE)
-from ..workspace_store import read_json, read_json_cached, update_json, write_json
+from ..workspace_paths import LLAMA_CONFIG_FILE, TRANSCRIBE_SRT_DIR
 from batch_rename.utils import safe_float, safe_int
 
 # GPU 密集任务互斥（转写/辅助分类标签/翻译同刻只允许一个）
@@ -64,11 +62,6 @@ def _llama_settle(stop_event: threading.Event) -> bool:
             return False
         time.sleep(0.5)
     return False
-
-
-def _load_tags() -> Dict[str, Any]:
-    """读取 tagger 标签存储（mtime 缓存；缺失/损坏按空 dict 处理）。"""
-    return read_json_cached(TAGGER_TAGS_FILE)
 
 
 def _record_last_model(path: str) -> None:
@@ -516,17 +509,16 @@ class ExperimentalMixin:
 
     def get_tagger_tags(self, video_id: str) -> Dict[str, Any]:
         """获取指定视频的可展示 tagger 标签（仅映射命中，附中文=库 keyword；general 取前 N 个）。"""
-        entry = _load_tags().get(video_id)
+        from ..tagger import _SEC_KEYS, load_tagger_entry, load_term_library_map
+        entry = load_tagger_entry(video_id)
         if not entry:
             return {"ok": False, "character_tags": [], "ip_tags": [], "general_tags": []}
-        from ..tagger import _SEC_KEYS, load_term_library_map
         lib = load_term_library_map()
         gen_n = self._general_count()
         data = {"ok": True, **entry}
         for _, key in _SEC_KEYS:
             tags = list(entry.get(key) or [])
             if lib is not None:
-                # 附词条中文与描述（嵌套对象与缓存共享，需拷贝）
                 tags = [{**t, "zh": lib[name]["zh"], "desc": lib[name]["desc"]}
                         for t in tags
                         if (name := str(t.get("name") or "")) in lib]
@@ -537,40 +529,30 @@ class ExperimentalMixin:
 
     def clear_tagger_tags(self) -> Dict[str, Any]:
         """清除所有已保存的 tagger 标签。"""
-        write_json(TAGGER_TAGS_FILE, {})
+        from ..tagger import clear_tagger_tags
+        clear_tagger_tags()
         return {"ok": True, "message": "已清除所有IP标签数据"}
 
     def delete_tagger_tag(self, video_id: str, group: str, name: str) -> Dict[str, Any]:
-        """删除指定视频的一条 tagger 标签（手动清除误报）。返回 char_ip=角色/IP 段是否仍非空。"""
+        """删除指定视频的一条 tagger 标签。返回 char_ip=角色/IP 段是否仍非空。"""
         if group not in ("character_tags", "ip_tags", "general_tags"):
             return {"ok": False, "error": f"无效的标签组: {group}"}
-
-        def _mutate(current):
-            if not isinstance(current, dict):
-                current = {}
-            entry = current.get(str(video_id))
-            if isinstance(entry, dict):
-                entry[group] = [t for t in entry.get(group) or []
-                                if str(t.get("name") or "") != name]
-            return current
-
-        update_json(TAGGER_TAGS_FILE, _mutate, default_factory=dict)
-        entry = _load_tags().get(str(video_id)) or {}
-        return {"ok": True,
-                "char_ip": bool(entry.get("character_tags") or entry.get("ip_tags"))}
+        from ..tagger import delete_tagger_tag
+        char_ip = delete_tagger_tag(video_id, group, name)
+        return {"ok": True, "char_ip": char_ip}
 
     def get_tagger_tagged_ids(self) -> List[str]:
         """返回有角色/IP 标签的视频 ID 列表（供前端 IP 角标显示，general 不计入）。"""
-        return [vid for vid, data in _load_tags().items()
-                if data.get("character_tags") or data.get("ip_tags")]
+        from ..tagger import get_tagged_vids
+        return get_tagged_vids()
 
     def get_tagger_all_tags(self) -> Dict[str, List[str]]:
-        """视频 ID → 可展示标签名列表（resolver 过滤未映射；英文名+中文名，供待处理搜索）。"""
-        from ..tagger import _SEC_KEYS, load_term_library_map
+        """视频 ID → 可展示标签名列表（英文名+中文名，供待处理搜索）。"""
+        from ..tagger import _SEC_KEYS, load_tagger_map, load_term_library_map
         lib = load_term_library_map()
         gen_n = self._general_count()
         out: Dict[str, List[str]] = {}
-        for vid, data in _load_tags().items():
+        for vid, data in load_tagger_map().items():
             names: List[str] = []
             for _, key in _SEC_KEYS:
                 tags = data.get(key) or []
@@ -592,11 +574,11 @@ class ExperimentalMixin:
 
     def get_tagger_category_ids(self) -> Dict[str, str]:
         """返回视频 ID → 分类（2d/3d/real/cos/unk，供前端角标显示）。"""
-        return {vid: str(data["category"]) for vid, data in _load_tags().items()
-                if data.get("category")}
+        from ..tagger import get_category_map
+        return get_category_map()
 
     def _save_tags(self, results: Dict[str, Any]) -> None:
-        """将辅助分类标签结果合并保存到 tagger/tags.json（手动/集成共用落盘格式）。"""
+        """将辅助分类标签结果合并保存到 tagger.db。"""
         from ..tagger import save_tag_results
         save_tag_results(results)
 
@@ -815,25 +797,27 @@ class ExperimentalMixin:
                 srt_text = srt_file.read_text(encoding="utf-8")
             except OSError:
                 return {"ok": False, "text": ""}
-            store = read_json(TRANSCRIBE_TRANSCRIPTS_FILE, {})
-            lang = store.get(video_id, {}).get("language", "")
+            from ..transcribe_cpp import get_transcript_language
+            lang = get_transcript_language(video_id)
             return {"ok": True, "text": srt_text, "language": lang}
         return {"ok": False, "text": ""}
 
     def clear_transcribe_transcripts(self) -> Dict[str, Any]:
         """清除所有转写数据（SRT 文件 + 索引）。"""
-        write_json(TRANSCRIBE_TRANSCRIPTS_FILE, {})
+        from ..transcribe_cpp import clear_transcript_records
+        clear_transcript_records()
         if TRANSCRIBE_SRT_DIR.exists():
             shutil.rmtree(TRANSCRIBE_SRT_DIR, ignore_errors=True)
         return {"ok": True, "message": "已清除所有语音转写数据"}
 
     def get_transcribe_transcribed_ids(self) -> List[str]:
-        """返回已有转写的视频 ID 列表（轻量，供前端角标显示）。"""
-        store = read_json(TRANSCRIBE_TRANSCRIPTS_FILE, {})
-        return list(store.keys())
+        """返回已有转写的视频 ID 列表（供前端角标显示）。"""
+        from ..transcribe_cpp import list_transcribed_vids
+        return list_transcribed_vids()
 
     def _save_transcribe_srt(self, results: Dict[str, Any]) -> None:
-        """保存 SRT 文件 + 轻量索引 JSON（索引存语言与生成模型）；静音/空字幕不落盘不索引。"""
+        """保存 SRT 文件与索引；静音/空字幕不落盘不索引。"""
+        from ..transcribe_cpp import save_transcript_records
         TRANSCRIBE_SRT_DIR.mkdir(parents=True, exist_ok=True)
         langs = {}
         for vid, data in results.items():
@@ -845,12 +829,7 @@ class ExperimentalMixin:
                 continue
             langs[vid] = {"language": data.get("language", ""),
                           "model": data.get("model", "")}
-
-        def _mutate(current):
-            current.update(langs)
-            return current
-
-        update_json(TRANSCRIBE_TRANSCRIPTS_FILE, _mutate, default_factory=dict)
+        save_transcript_records(langs)
 
     def _srt_export_block_reason(self) -> Optional[str]:
         """当前右键转写模型无逐句时间戳时给出导出拦截原因。"""
@@ -863,11 +842,11 @@ class ExperimentalMixin:
 
     def _stale_srt_keys(self, items: List) -> set:
         """原转写由无时间戳模型生成的视频 key 集合。"""
-        from ..transcribe_cpp import TRANSCRIBE_MODELS
+        from ..transcribe_cpp import TRANSCRIBE_MODELS, load_transcript_map
         no_ts = {k for k, m in TRANSCRIBE_MODELS.items() if not m.get("timestamps", True)}
-        store = read_json(TRANSCRIBE_TRANSCRIPTS_FILE, {})
-        return {str(vid) for vid, _ in items
-                if store.get(str(vid), {}).get("model") in no_ts}
+        vids = [str(vid) for vid, _ in items]
+        store = load_transcript_map(vids)
+        return {vid for vid in vids if store.get(vid, {}).get("model") in no_ts}
 
     def _retranscribe_stale(self, stale: List) -> None:
         """重新转写 SenseVoice 生成的旧转写（stale: [[vid, vpath], ...]）。需持有 _gpu_task_lock。"""

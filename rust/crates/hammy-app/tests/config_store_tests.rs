@@ -85,7 +85,6 @@ fn test_load_config_missing_file_writes_defaults_in_order() {
             "active_prompt_id",
             "prompt_language",
             "theme",
-            "nfo_auto_export",
             "animation_enabled",
             "experimental",
             "debug_log",
@@ -140,7 +139,6 @@ fn test_load_config_fills_missing_and_keeps_user_values() {
     assert_eq!(cfg["video"]["sampling_points"], json!(11));
     assert_eq!(cfg["active_prompt_id"], json!("default"));
     assert_eq!(cfg["prompt_language"], json!("zh"));
-    assert_eq!(cfg["nfo_auto_export"], json!(false));
     // experimental 段保持空对象（模块配置不合成进此段）
     assert_eq!(cfg["experimental"], json!({}));
     assert_eq!(cfg["debug_log"], json!(false));
@@ -155,7 +153,6 @@ fn test_load_config_fills_missing_and_keeps_user_values() {
             "naming",
             "active_prompt_id",
             "prompt_language",
-            "nfo_auto_export",
             "animation_enabled",
             "experimental",
             "debug_log",

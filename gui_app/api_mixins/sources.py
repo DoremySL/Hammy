@@ -1,6 +1,7 @@
 """多源管理、去重/相似版本检测、格式修复与扫描。"""
 from __future__ import annotations
 
+import json
 import os
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -11,17 +12,15 @@ from .. import discovery
 from .. import nfo_import
 from .. import workspace_service
 from ..constants import PROBE_POOL_WORKERS
-from ..workspace_paths import SIMILAR_CACHE_FILE, stable_id
+from ..sqlite_util import CACHE_SCHEMA, connect_db
+from ..workspace_paths import CACHE_DB_FILE, stable_id
 from ..workspace_store import (
-    NO_WRITE,
     add_adhoc_files,
     add_root,
     clear_sources,
     load_manifest,
-    read_json,
     remove_adhoc,
     remove_root,
-    update_json,
 )
 from batch_rename import dedup, format_fix
 from batch_rename.utils import fmt_size, norm_path
@@ -129,7 +128,27 @@ class SourcesMixin:
             if not pairs:
                 return {"groups": []}
 
-            fp_cache = read_json(SIMILAR_CACHE_FILE, {})
+            cand = sorted({p for pr in pairs for p in pr})
+            cand_keys = [norm_path(p) for p in cand]
+            fp_cache: Dict[str, Dict] = {}
+            if CACHE_DB_FILE.exists() and cand_keys:
+                with connect_db(CACHE_DB_FILE, CACHE_SCHEMA, cache=True) as conn:
+                    ph = ",".join("?" for _ in cand_keys)
+                    for row in conn.execute(
+                        f"SELECT path_key, mode, mtime, size, windows_json "
+                        f"FROM similar_cache WHERE path_key IN ({ph})",
+                        cand_keys,
+                    ):
+                        try:
+                            windows = json.loads(row["windows_json"])
+                        except ValueError:
+                            continue
+                        fp_cache[row["path_key"]] = {
+                            "mode": row["mode"],
+                            "mtime": row["mtime"],
+                            "size": row["size"],
+                            "windows": windows,
+                        }
             new_fps: Dict[str, Dict] = {}
             session: Dict[str, Dict[int, List]] = {}
 
@@ -154,14 +173,12 @@ class SourcesMixin:
                         p, metas[p]["duration"], miss, stop, mode=mode_cfg)
                     session.setdefault(key, {}).update(frames)
                     have.update(frames)
-                    # 全量合并，防补抽覆盖阶段 1 中间窗
                     base = {"mode": mode, "mtime": mtime, "size": size,
                             "windows": {str(i): [list(f) for f in fl]
                                         for i, fl in have.items()}}
                     new_fps[key] = base
                 return {i: have.get(i, []) for i in need}
 
-            cand = sorted({p for pr in pairs for p in pr})
             single = {p for p in cand
                       if metas[p]["duration"] <= mode_cfg.short_sec}
             fps1, accepted, surv = self._similar_phase1(
@@ -169,20 +186,22 @@ class SourcesMixin:
             fpsf, accepted2, full_edges = self._similar_phase2(
                 surv, pairs, get_fp, metas, mode_cfg)
             accepted += accepted2
-            # 裁剪已失效条目防缓存只增不删；无变化返回 NO_WRITE 不落盘
             cache_keys = {norm_path(p) for p in paths}
-
-            def _sync_cache(d: Dict) -> Any:
-                changed = bool(new_fps)
-                if cache_keys:
-                    for k in [k for k in d if k not in cache_keys]:
-                        del d[k]
-                        changed = True
-                if new_fps:
-                    d.update(new_fps)
-                return d if changed else NO_WRITE
-
-            update_json(SIMILAR_CACHE_FILE, _sync_cache, default_factory=dict)
+            if CACHE_DB_FILE.exists() or new_fps:
+                with connect_db(CACHE_DB_FILE, CACHE_SCHEMA, cache=True) as conn:
+                    if cache_keys:
+                        stale = [(r[0],) for r in conn.execute("SELECT path_key FROM similar_cache")
+                                 if r[0] not in cache_keys]
+                        if stale:
+                            conn.executemany("DELETE FROM similar_cache WHERE path_key = ?", stale)
+                    if new_fps:
+                        conn.executemany(
+                            "INSERT OR REPLACE INTO similar_cache "
+                            "(path_key, mode, mtime, size, windows_json) VALUES (?, ?, ?, ?, ?)",
+                            [(k, v["mode"], v["mtime"], v["size"],
+                              json.dumps(v["windows"], ensure_ascii=False))
+                             for k, v in new_fps.items()],
+                        )
             if not accepted:
                 return {"groups": []}
             return {"groups": self._similar_finalize(
@@ -348,7 +367,7 @@ class SourcesMixin:
         return groups
 
     def confirm_dedup(self, remove_paths: List[str]) -> Dict[str, Any]:
-        """移入 _duplicates/ 并同步清理已处理视频的 history/缩略图/缓存 NFO。"""
+        """移入 _duplicates/ 并同步清理已处理视频的 history 与缩略图。"""
         if not isinstance(remove_paths, (list, tuple)) or not remove_paths:
             return {"error": "没有需要移除的文件"}
         moved, errors = dedup.move_to_duplicates(list(remove_paths))

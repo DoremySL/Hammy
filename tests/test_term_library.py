@@ -8,8 +8,22 @@ from unittest import mock
 
 from gui_app import prompts
 from gui_app import tagger
-from gui_app.prompts import (normalize_term_library_items, load_term_library,
-                             save_term_library, normalize_disabled_groups)
+from gui_app.prompts import (
+    add_term,
+    delete_terms,
+    get_tagger_term,
+    load_term_library,
+    normalize_disabled_groups,
+    normalize_term_library_items,
+    save_term_library,
+    set_term_library_disabled_groups,
+    set_term_library_mode,
+    update_term,
+)
+
+
+def _strip_ids(items):
+    return [{k: v for k, v in it.items() if k != "id"} for it in items]
 
 
 class TestNormalizeTagLibraryItems(unittest.TestCase):
@@ -42,57 +56,39 @@ class TestNormalizeDisabledGroups(unittest.TestCase):
 
 
 class TestDisabledGroupsRoundtrip(unittest.TestCase):
-    """黑名单往返：空串代表默认分组；残留组名在保存时清理。"""
-
     def _save_and_load(self, items, disabled):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        lib_file = Path(tmp.name) / "term_library.json"
-        with mock.patch.object(prompts, "TERM_LIBRARY_FILE", lib_file):
+        db_file = Path(tmp.name) / "workspace.db"
+        with mock.patch.object(prompts, "WORKSPACE_DB_FILE", db_file):
             save_term_library(items, "enhanced", disabled)
-            disk = json.loads(lib_file.read_text(encoding="utf-8"))
-            loaded = load_term_library()
-        return disk, loaded
+            return load_term_library()
 
     def test_roundtrip_keeps_live_groups(self):
         items = [{"keyword": "a", "group": "画质"}, {"keyword": "b", "group": ""}]
-        disk, loaded = self._save_and_load(items, ["画质", ""])
-        self.assertEqual(disk["disabled_groups"], ["画质", ""])
+        loaded = self._save_and_load(items, ["画质", ""])
         self.assertEqual(loaded["disabled_groups"], ["画质", ""])
 
     def test_stale_groups_pruned_on_save(self):
         items = [{"keyword": "a", "group": "画质"}]
-        disk, loaded = self._save_and_load(items, ["画质", "已删组", ""])
-        self.assertEqual(disk["disabled_groups"], ["画质"])
+        loaded = self._save_and_load(items, ["画质", "已删组", ""])
         self.assertEqual(loaded["disabled_groups"], ["画质"])
 
     def test_default_param_empty(self):
-        disk, _ = self._save_and_load([{"keyword": "a", "group": ""}], "on")
-        self.assertEqual(disk["disabled_groups"], [])
-
-    def test_load_legacy_file_without_field(self):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        lib_file = Path(tmp.name) / "term_library.json"
-        lib_file.write_text(json.dumps({"mode": "on", "items": [{"keyword": "a"}]}),
-                            encoding="utf-8")
-        with mock.patch.object(prompts, "TERM_LIBRARY_FILE", lib_file):
-            loaded = load_term_library()
+        loaded = self._save_and_load([{"keyword": "a", "group": ""}], "on")
         self.assertEqual(loaded["disabled_groups"], [])
-        self.assertEqual(loaded["items"][0]["keyword"], "a")
 
 
 class TestLoadTermLibraryMap(unittest.TestCase):
-    """load_term_library_map：重复英文名经界面日志告警，条目取首见。"""
-
     def _load(self, items):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        f = Path(tmp.name) / "term_library.json"
-        f.write_text(json.dumps({"items": items}, ensure_ascii=False), encoding="utf-8")
-        tagger._lib_cache = {"mtime": None, "map": None}
-        self.addCleanup(setattr, tagger, "_lib_cache", {"mtime": None, "map": None})
-        with mock.patch("gui_app.workspace_paths.TERM_LIBRARY_FILE", f):
+        db_file = Path(tmp.name) / "workspace.db"
+        tagger._lib_cache = {"sig": None, "map": None}
+        self.addCleanup(setattr, tagger, "_lib_cache", {"sig": None, "map": None})
+        with mock.patch("gui_app.workspace_paths.WORKSPACE_DB_FILE", db_file), \
+             mock.patch.object(prompts, "WORKSPACE_DB_FILE", db_file):
+            save_term_library(items, "off", [])
             return tagger.load_term_library_map()
 
     def test_duplicate_warns_in_ui(self):
@@ -112,89 +108,99 @@ class TestLoadTermLibraryMap(unittest.TestCase):
 
 
 class TestSaveLoadRoundtrip(unittest.TestCase):
-    """save → 磁盘 → load 往返：mode 权威，非法值在写入前钳为 off。"""
-
     def _roundtrip(self, mode):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        lib_file = Path(tmp.name) / "term_library.json"
+        db_file = Path(tmp.name) / "workspace.db"
         items = [{"keyword": "海边", "description": "海边的场景"}]
-        with mock.patch.object(prompts, "TERM_LIBRARY_FILE", lib_file):
+        with mock.patch.object(prompts, "WORKSPACE_DB_FILE", db_file):
             save_term_library(items, mode)
-            disk = json.loads(lib_file.read_text(encoding="utf-8"))
             loaded = load_term_library()
-        return disk, loaded
+        return loaded
 
     def test_roundtrip_on(self):
-        disk, loaded = self._roundtrip("on")
-        self.assertEqual(disk["mode"], "on")
+        loaded = self._roundtrip("on")
         self.assertEqual(loaded["mode"], "on")
-        self.assertEqual(loaded["items"],
+        self.assertEqual(_strip_ids(loaded["items"]),
                          [{"keyword": "海边", "description": "海边的场景",
                            "related": "", "group": ""}])
 
     def test_roundtrip_new_fields(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        lib_file = Path(tmp.name) / "term_library.json"
+        db_file = Path(tmp.name) / "workspace.db"
         items = [{"keyword": "4K", "description": "高分辨率",
                   "related": "2160p UHD", "group": "画质"}]
-        with mock.patch.object(prompts, "TERM_LIBRARY_FILE", lib_file):
+        with mock.patch.object(prompts, "WORKSPACE_DB_FILE", db_file):
             save_term_library(items, "enhanced")
             loaded = load_term_library()
-        self.assertEqual(loaded["items"], items)
+        self.assertEqual(_strip_ids(loaded["items"]), items)
 
     def test_roundtrip_enhanced(self):
-        disk, loaded = self._roundtrip("enhanced")
-        self.assertEqual(disk["mode"], "enhanced")
-        self.assertEqual(loaded["mode"], "enhanced")
+        self.assertEqual(self._roundtrip("enhanced")["mode"], "enhanced")
 
     def test_roundtrip_off(self):
-        disk, loaded = self._roundtrip("off")
-        self.assertEqual(disk["mode"], "off")
-        self.assertEqual(loaded["mode"], "off")
+        self.assertEqual(self._roundtrip("off")["mode"], "off")
 
     def test_invalid_mode_saved_as_off(self):
-        disk, loaded = self._roundtrip("bogus")
-        self.assertEqual(disk["mode"], "off")
-        self.assertEqual(loaded["mode"], "off")
+        self.assertEqual(self._roundtrip("bogus")["mode"], "off")
 
-    def test_missing_file_defaults_off(self):
+    def test_missing_db_defaults_off(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        with mock.patch.object(prompts, "TERM_LIBRARY_FILE",
-                               Path(tmp.name) / "absent.json"):
+        with mock.patch.object(prompts, "WORKSPACE_DB_FILE", Path(tmp.name) / "absent.db"):
             self.assertEqual(load_term_library(),
                              {"mode": "off", "disabled_groups": [], "items": []})
 
-    def test_corrupt_file_defaults_off(self):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        lib_file = Path(tmp.name) / "term_library.json"
-        lib_file.write_text("not json", encoding="utf-8")
-        with mock.patch.object(prompts, "TERM_LIBRARY_FILE", lib_file):
-            self.assertEqual(load_term_library(),
-                             {"mode": "off", "disabled_groups": [], "items": []})
+
+class TestIncrementalTermCrud(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.db_file = Path(self._tmp.name) / "workspace.db"
+        self._patch = mock.patch.object(prompts, "WORKSPACE_DB_FILE", self.db_file)
+        self._patch.start()
+        self.addCleanup(self._patch.stop)
+
+    def test_add_update_delete_and_prefs(self):
+        r1 = add_term({"keyword": "灵梦", "description": "巫女", "related": "hakurei_reimu", "group": "Hammy-tagger"})
+        self.assertTrue(r1["ok"])
+        tid = r1["item"]["id"]
+        self.assertIsNotNone(get_tagger_term("hakurei_reimu"))
+        dup = add_term({"keyword": "灵梦", "group": "其他"})
+        self.assertFalse(dup["ok"])
+        dup_rel = add_term({"keyword": "博丽灵梦", "related": "HAKUREI_REIMU", "group": "Hammy-tagger-G"})
+        self.assertFalse(dup_rel["ok"])
+
+        self.assertEqual(set_term_library_mode("enhanced")["mode"], "enhanced")
+        self.assertEqual(set_term_library_disabled_groups(["Hammy-tagger", "不存在"])["disabled_groups"],
+                         ["Hammy-tagger"])
+
+        up = update_term(tid, {"keyword": "博丽灵梦", "description": "红白", "related": "hakurei_reimu", "group": "其他"})
+        self.assertTrue(up["ok"])
+        self.assertEqual(up["disabled_groups"], [])
+
+        d = delete_terms([tid])
+        self.assertEqual(d["deleted"], 1)
+        self.assertEqual(load_term_library()["items"], [])
 
 
 class TestImportPresetTags(unittest.TestCase):
-    """安装尾部的预设导入：按英文名幂等 / keyword 全局撞车跳过 / 不改动模式。"""
-
     def _run(self, preset, existing=None):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         repo = Path(tmp.name) / "repo"
         repo.mkdir()
-        lib_file = Path(tmp.name) / "term_library.json"
+        db_file = Path(tmp.name) / "workspace.db"
         (repo / "preset_terms.json").write_text(
             json.dumps(preset, ensure_ascii=False), encoding="utf-8")
-        if existing is not None:
-            lib_file.write_text(json.dumps(existing, ensure_ascii=False), encoding="utf-8")
         with mock.patch.object(tagger, "_repo_dir", lambda: repo), \
-             mock.patch.object(prompts, "TERM_LIBRARY_FILE", lib_file):
+             mock.patch.object(prompts, "WORKSPACE_DB_FILE", db_file):
+            if existing is not None:
+                save_term_library(existing["items"], existing["mode"], existing.get("disabled_groups", []))
             r = tagger.import_preset_terms()
-        disk = json.loads(lib_file.read_text(encoding="utf-8")) if lib_file.is_file() else None
-        return r, disk
+            loaded = load_term_library()
+        return r, loaded
 
     def test_off_mode_imports_keeps_off(self):
         preset = [{"keyword": "博丽灵梦", "description": "", "related": "hakurei_reimu",
@@ -202,7 +208,7 @@ class TestImportPresetTags(unittest.TestCase):
         r, disk = self._run(preset)
         self.assertEqual(r["imported"], 1)
         self.assertEqual(r["mode"], "off")
-        self.assertEqual(disk["mode"], "off")  # 导入不自动开启
+        self.assertEqual(disk["mode"], "off")
         self.assertEqual(disk["items"][0]["keyword"], "博丽灵梦")
         self.assertEqual(disk["items"][0]["group"], "Hammy-tagger")
 
@@ -216,7 +222,7 @@ class TestImportPresetTags(unittest.TestCase):
         self.assertEqual(r["imported"], 0)
         self.assertEqual(r["skipped"], 1)
         self.assertEqual(r["mode"], "on")
-        self.assertEqual(disk["items"][0]["description"], "旧")  # 已有条目不覆盖
+        self.assertEqual(disk["items"][0]["description"], "旧")
 
     def test_keyword_conflict_skipped(self):
         preset = [{"keyword": "水手服", "description": "", "related": "sailor_fuku",
@@ -227,8 +233,8 @@ class TestImportPresetTags(unittest.TestCase):
         r, disk = self._run(preset, existing)
         self.assertEqual(r["imported"], 0)
         self.assertEqual(r["skipped"], 1)
-        self.assertEqual(r["mode"], "enhanced")  # 非关闭档不动
-        self.assertEqual(len(disk["items"]), 1)  # 无新增
+        self.assertEqual(r["mode"], "enhanced")
+        self.assertEqual(len(disk["items"]), 1)
 
     def test_off_mode_duplicate_no_save(self):
         preset = [{"keyword": "博丽灵梦", "description": "", "related": "hakurei_reimu",
@@ -243,8 +249,6 @@ class TestImportPresetTags(unittest.TestCase):
 
 
 class TestTaggerInjection(unittest.TestCase):
-    """注入拆分：Hammy-tagger 组置顶（分数序），G 组走查询词；库外丢弃。"""
-
     LIB = {"hakurei_reimu": {"zh": "灵梦", "desc": "红白", "group": "Hammy-tagger"},
            "touhou": {"zh": "东方", "desc": "", "group": "Hammy-tagger"},
            "school_uniform": {"zh": "制服", "desc": "", "group": "Hammy-tagger-G"},
@@ -256,15 +260,13 @@ class TestTaggerInjection(unittest.TestCase):
 
     def test_injection_split(self):
         hits, q = tagger.tagger_injection(self.ENTRY, self.LIB, 15)
-        # A 组（角色/IP）置顶注入：分数降序
         self.assertEqual([h["keyword"] for h in hits], ["灵梦", "东方"])
-        # G 组走查询词：英文名+中文名；库外词条丢弃
         self.assertEqual(q, "school_uniform 制服")
 
     def test_injection_c_truncated_after_filter(self):
         hits, q = tagger.tagger_injection(self.ENTRY, self.LIB, 0)
         self.assertEqual(q, "")
-        self.assertEqual(len(hits), 2)  # gen_n 只截 C 段，不影响置顶条目
+        self.assertEqual(len(hits), 2)
 
     def test_injection_lib_none_degrades(self):
         hits, q = tagger.tagger_injection(self.ENTRY, None, 15)

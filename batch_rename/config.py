@@ -23,7 +23,6 @@ class Config:
     retry_times: int = 2
     ai_timeout: int = 60
     enforce_json_mode: bool = True
-    nfo_target_dir: Optional[str] = None
     # prompt / system_prompt 由 GUI 注入激活预设
     system_prompt: str = ""
     prompt: str = ""

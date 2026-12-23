@@ -16,7 +16,6 @@ use crate::dependencies::FFmpegTools;
 use crate::env::SEP_INDENT;
 use crate::failed::move_to_failed;
 use crate::naming::{build_new_stem, rename_video};
-use crate::nfo::write_nfo;
 #[cfg(test)]
 use crate::similarity::AtomicCancel;
 use crate::similarity::CancelFlag;
@@ -45,9 +44,6 @@ pub fn cache_limit(config: &Config) -> usize {
 pub type OnFileDone = Arc<
     dyn Fn(&str, &str, &str, &VideoMeta, &str, &str, &[String], Option<&[Frame]>) + Send + Sync,
 >;
-
-/// NFO 目标命名函数（缓存模式防同 stem 冲突）。
-pub type NfoNamer = Arc<dyn Fn(&str) -> String + Send + Sync>;
 
 /// 计数信号量（Python `threading.Semaphore` 的 try_acquire/release 子集；获取方 100ms 轮询）。
 pub struct CountingSemaphore {
@@ -560,8 +556,6 @@ pub struct AIWorker {
     task_tx: Sender<Task>,
     pub stop: Arc<dyn CancelFlag>,
     pub on_file_done: Option<OnFileDone>,
-    /// 可选 NFO 目标命名函数（缓存模式防同 stem 冲突）
-    pub nfo_namer: Option<NfoNamer>,
     /// llama 集成时 worker i → slot i，两轮同槽命中缓存
     pub slot_id: Option<i64>,
     /// on/enhanced/off 都下发给 analyze_frames（off 档也注入置顶条目）；
@@ -583,7 +577,6 @@ impl AIWorker {
         task_tx: Sender<Task>,
         stop: Arc<dyn CancelFlag>,
         on_file_done: Option<OnFileDone>,
-        nfo_namer: Option<NfoNamer>,
         slot_id: Option<i64>,
         term_recall: Option<Arc<TermRecall>>,
         llama_gate: Option<ReadyGate>,
@@ -598,7 +591,6 @@ impl AIWorker {
             task_tx,
             stop,
             on_file_done,
-            nfo_namer,
             slot_id,
             term_recall,
             two_round,
@@ -665,24 +657,8 @@ impl AIWorker {
         // Python 对位 build_new_stem(vp, info, ...)：ffprobe creation_time 参与日期提取
         let info_val = serde_json::to_value(&*info).unwrap_or_default();
         let final_stem = build_new_stem(vp, &info_val, title, &self.config);
-        // 同一 VideoMeta 只序列化一次（NFO 入参复用同一份 Value）
+        // 同一 VideoMeta 只序列化一次
         let (new_path, status) = rename_video(vp, &final_stem, None);
-
-        if status == "ok" || status == "skipped" {
-            // 缓存模式：唯一命名防同 stem 覆盖
-            let nfo_name = self.nfo_namer.as_ref().map(|f| f(vp));
-            write_nfo(
-                &new_path,
-                title,
-                plot,
-                tags,
-                &info_val,
-                &name,
-                self.config.nfo_target_dir.as_deref(),
-                nfo_name.as_deref(),
-                status,
-            );
-        }
 
         let key = match status {
             "ok" => StatKey::Ok,
@@ -977,7 +953,6 @@ pub struct BatchPipeline {
     pub client: Arc<dyn ChatTransport>,
     pub stop: Arc<dyn CancelFlag>,
     pub on_file_done: Option<OnFileDone>,
-    pub nfo_namer: Option<NfoNamer>,
     pub term_recall: Option<Arc<TermRecall>>,
     /// 辅助阶段（tagger/asr）
     pub aux_stages: HashSet<String>,
@@ -1009,7 +984,6 @@ impl BatchPipeline {
         client: Arc<dyn ChatTransport>,
         stop: Arc<dyn CancelFlag>,
         on_file_done: Option<OnFileDone>,
-        nfo_namer: Option<NfoNamer>,
         term_recall: Option<Arc<TermRecall>>,
         aux_stages: HashSet<String>,
         aux_workers: Vec<Arc<dyn AuxWorker>>,
@@ -1041,7 +1015,6 @@ impl BatchPipeline {
             client,
             stop,
             on_file_done,
-            nfo_namer,
             term_recall,
             aux_stages,
             aux_workers,
@@ -1297,7 +1270,6 @@ impl BatchPipeline {
             let tx = ready_tx.clone();
             let stop = self.stop.clone();
             let on_file_done = self.on_file_done.clone();
-            let nfo_namer = self.nfo_namer.clone();
             let slot_id = slot_ids.get(i).copied().flatten();
             let term_recall = self.term_recall.clone();
             let llama_gate = self.llama_gate.clone();
@@ -1313,7 +1285,6 @@ impl BatchPipeline {
                         tx,
                         stop,
                         on_file_done,
-                        nfo_namer,
                         slot_id,
                         term_recall,
                         llama_gate,
@@ -1518,7 +1489,6 @@ mod tests {
             tx,
             stop,
             Some(on_file_done),
-            None,
             None,
             None,
             None,
@@ -1812,89 +1782,6 @@ mod tests {
         assert_eq!(calls[0].2, "ok");
         assert_eq!(calls[0].3, "标题");
         assert_eq!(calls[0].4, vec!["tag1".to_string()]);
-        // NFO 已写入视频目录（<stem>.nfo 跟随新名）
-        let renamed = &calls[0].1;
-        let nfo_path = Path::new(renamed).with_extension("nfo");
-        assert!(nfo_path.is_file(), "nfo: {}", nfo_path.display());
-    }
-
-    #[test]
-    fn success_writes_nfo_with_namer() {
-        // NFO 恒生成：缓存模式（nfo_target_dir + nfo_namer）下 nfo_name 透传
-        let dir = tempfile::tempdir().unwrap();
-        let cache = tempfile::tempdir().unwrap();
-        let (tx, rx) = bounded::<Task>(4);
-        let stats = Arc::new(PipelineStats::new(1));
-        let worker = AIWorker::new(
-            StubTransport::new(&[]),
-            Config {
-                nfo_target_dir: Some(cache.path().to_string_lossy().to_string()),
-                ..Config::default()
-            },
-            stats,
-            rx,
-            tx,
-            new_stop_flag().1,
-            None,
-            Some(Arc::new(|_vp: &str| "stable-123.nfo".to_string())),
-            None,
-            None,
-            None,
-        );
-        let vp = dir.path().join("v.mp4");
-        std::fs::write(&vp, b"x").unwrap();
-        let mut info = VideoMeta::default();
-        // 真实 runner 的 namer 生成带 .nfo 的唯一名（write_nfo 对 nfo_name 原样使用）
-        worker.handle_success(
-            &vp.to_string_lossy(),
-            &mut info,
-            "标题",
-            "剧情",
-            &["t".to_string()],
-            0,
-            -1,
-            &[],
-            None,
-        );
-        assert!(cache.path().join("stable-123.nfo").is_file());
-
-        // 无 nfo_target_dir 时同样写 NFO（target_dir=None → 视频所在目录）
-        let (tx2, rx2) = bounded::<Task>(4);
-        let worker2 = AIWorker::new(
-            StubTransport::new(&[]),
-            Config::default(),
-            Arc::new(PipelineStats::new(1)),
-            rx2,
-            tx2,
-            new_stop_flag().1,
-            None,
-            None,
-            None,
-            None,
-            None,
-        );
-        let vp2 = dir.path().join("v2.mp4");
-        std::fs::write(&vp2, b"x").unwrap();
-        let mut info2 = VideoMeta::default();
-        worker2.handle_success(
-            &vp2.to_string_lossy(),
-            &mut info2,
-            "标题",
-            "剧情",
-            &["t".to_string()],
-            0,
-            -1,
-            &[],
-            None,
-        );
-        // worker 已占用同名 → worker2 避让为 _1；NFO 跟随避让后的新名（resolve_collision 语义顺带锁定）
-        let renamed2 = std::fs::read_dir(dir.path())
-            .unwrap()
-            .flatten()
-            .map(|e| e.file_name().to_string_lossy().to_string())
-            .find(|n| n.ends_with("_标题_1.mp4"))
-            .expect("避让后的重命名文件应存在");
-        assert!(dir.path().join(&renamed2).with_extension("nfo").is_file());
     }
 
     #[test]
@@ -1934,13 +1821,12 @@ mod tests {
         worker.process_task(ctx);
         assert_eq!(stats.to_summary(0.0).processed_count, 1);
         assert_eq!(stats.ok(), 1);
-        let renamed = std::fs::read_dir(dir.path())
-            .unwrap()
-            .flatten()
-            .map(|e| e.file_name().to_string_lossy().to_string())
-            .find(|n| n.ends_with("_标题.mp4"))
-            .expect("重命名后的文件应存在");
-        assert!(dir.path().join(&renamed).with_extension("nfo").is_file());
+        assert!(
+            std::fs::read_dir(dir.path())
+                .unwrap()
+                .flatten()
+                .any(|e| e.file_name().to_string_lossy().ends_with("_标题.mp4"))
+        );
     }
 
     #[test]
@@ -1990,7 +1876,6 @@ mod tests {
             },
             StubTransport::new(&[]),
             stop,
-            None,
             None,
             None,
             HashSet::new(),
@@ -2050,7 +1935,6 @@ mod tests {
             new_stop_flag().1,
             None,
             None,
-            None,
             stages,
             Vec::new(),
             prefill,
@@ -2090,7 +1974,6 @@ mod tests {
             rx.clone(),
             tx.clone(),
             stop,
-            None,
             None,
             None,
             None,

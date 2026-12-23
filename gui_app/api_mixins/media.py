@@ -10,20 +10,16 @@ from typing import Any, Dict, List, Optional, Tuple
 from .. import discovery, runner
 from batch_rename.dedup import DUPLICATES_DIR
 from ..workspace_paths import (
-    TAGGER_TAGS_FILE,
     THUMB_DIR,
     TRANSCRIBE_SRT_DIR,
-    TRANSCRIBE_TRANSCRIPTS_FILE,
-    nfo_path,
     stable_id,
 )
 from ..workspace_store import (
     append_history_entry,
     get_history_by_id,
-    read_json,
+    get_history_nfo,
     remove_adhoc,
     update_adhoc_path,
-    write_json,
 )
 from ..workspace_service import restore_video, restore_videos
 
@@ -74,7 +70,6 @@ class MediaMixin:
     def get_probe(self, path: str, vid: str) -> Dict[str, Any]:
         """同步探针（前端按需请求单个视频元数据）。"""
         info = discovery.probe_video(path)
-        discovery.flush_probe_cache()
         return {"id": vid, "path": path, "info": info}
 
     def get_thumb(self, path: str, vid: str) -> Optional[str]:
@@ -185,6 +180,7 @@ class MediaMixin:
     def export_to_folder(self, items: List[Dict[str, str]], dest: str,
                          with_nfo: bool = False) -> Dict[str, Any]:
         """将视频移动到目标文件夹。"""
+        from batch_rename.nfo import write_nfo_xml
         from batch_rename.utils import os_error_text, rename_file, to_long_path
         from batch_rename.naming import resolve_collision
 
@@ -235,13 +231,13 @@ class MediaMixin:
                             nfo_done = True
                         except Exception:
                             pass
-                    # 其次复制缓存 NFO
+                    # 其次从数据库导出 NFO
                     if not nfo_done and vid:
-                        cached = nfo_path(vid)
-                        if cached.exists():
+                        xml = get_history_nfo(vid)
+                        if xml:
                             nfo_target = target.with_suffix(".nfo")
                             try:
-                                shutil.copy2(str(cached), str(nfo_target))
+                                write_nfo_xml(str(nfo_target), xml)
                                 nfo_done = True
                             except Exception:
                                 pass
@@ -478,8 +474,7 @@ def _sync_after_manual_rename(vid: str, old_path: str, new_path: str) -> None:
             os.replace(srt, TRANSCRIBE_SRT_DIR / f"{new_vid}.srt")
         except OSError:
             pass
-    for fpath in (TRANSCRIBE_TRANSCRIPTS_FILE, TAGGER_TAGS_FILE):
-        data = read_json(fpath, {})
-        if isinstance(data, dict) and old_vid in data:
-            data[new_vid] = data.pop(old_vid)
-            write_json(fpath, data)
+    from ..tagger import rename_tagger_vid
+    from ..transcribe_cpp import rename_transcript_vid
+    rename_transcript_vid(old_vid, new_vid)
+    rename_tagger_vid(old_vid, new_vid)

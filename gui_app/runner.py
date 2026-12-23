@@ -14,20 +14,17 @@ from typing import Any, Callable, Dict, List, Optional
 from . import discovery, prompts
 from .constants import PROBE_POOL_WORKERS
 from .rename_aux import format_transcribe_block
-from .workspace_paths import NFO_DIR, stable_id
+from .workspace_paths import stable_id
 from .workspace_store import (
     append_history_entry,
-    begin_batch,
-    flush_batch,
-    get_history_by_id,
-    read_json,
+    get_history_export_info,
     update_adhoc_path,
 )
-from .workspace_service import find_cached_nfo
 from batch_rename.config import Config
 from batch_rename.utils import safe_get
 from batch_rename.dependencies import DependencyError, ensure_dependencies, bindings
 from batch_rename.env import SUBPROCESS_KWARGS, logger as engine_logger
+from batch_rename.nfo import build_nfo_xml, write_nfo_xml
 from batch_rename.pipeline import BatchPipeline, ready_gate
 from batch_rename.term_recall import TermRecall
 
@@ -88,7 +85,7 @@ class _UIHandler(logging.Handler):
     """把 batch_rename 日志行转发到 GUI 回调。"""
 
     # GUI 日志为精简视图：这些前缀不推界面（日志流中按级别可查）
-    _FILTER_PREFIXES = ("[改名]", "[NFO] 已生成",
+    _FILTER_PREFIXES = ("[改名]",
                         "[标签辅助] 集成完成", "[语音辅助] 已生成")
 
     def __init__(self, callback: Callable[[str, str], None], verbose: bool = False):
@@ -178,13 +175,6 @@ def build_engine_config(cfg_dict: Dict[str, Any],
     # debug 模式（config.json 顶层手动开关）
     cfg.debug_log = bool(cfg_dict.get("debug_log", False))
 
-    # NFO 输出：默认写缓存目录，开启自动导出后直接写视频目录
-    # 设置项已从界面移除（默认手动导出），自动导出功能暂留待改造
-    if not cfg_dict.get("nfo_auto_export", False):
-        cfg.nfo_target_dir = str(NFO_DIR)
-    else:
-        cfg.nfo_target_dir = None
-
     cfg.validate()
     return cfg
 
@@ -229,8 +219,6 @@ class PipelineRunner:
         self._handler: Optional[_UIHandler] = None
         self._client = None
         self._bindings = None  # batch_rename.dependencies.AIClientBindings
-        # history 落盘完成信号，供 app.py 退出清理轮询
-        self._history_flushed: threading.Event = threading.Event()
 
     @property
     def is_running(self) -> bool:
@@ -243,14 +231,10 @@ class PipelineRunner:
         """构建 tagger 注入上下文：vp → (A 组优先条目, C 段查询词)。"""
         if not tcfg.get("enabled", False):
             return {}
-        from .workspace_paths import TAGGER_TAGS_FILE
-        tags_store = read_json(TAGGER_TAGS_FILE, {})
-        if not isinstance(tags_store, dict):
-            sys.stderr.write("[runner] tagger 标签数据格式无效，本次跳过标签注入\n")
-            return {}
+        from .tagger import load_tagger_map, load_term_library_map, tagger_injection
+        tags_store = load_tagger_map([stable_id(vp) for vp in paths])
         if not tags_store:
             return {}
-        from .tagger import load_term_library_map, tagger_injection
         lib = load_term_library_map()
         gen_n = max(0, safe_get(tcfg, "general_count", 15))
 
@@ -269,15 +253,13 @@ class PipelineRunner:
         """构建语音转写上下文映射（已有 SRT；缺失视频由 ASR worker 逐视频交付）。"""
         if not wcfg.get("enabled", False):
             return {}
-        from .workspace_paths import TRANSCRIBE_SRT_DIR, TRANSCRIBE_TRANSCRIPTS_FILE
+        from .transcribe_cpp import load_transcript_map
+        from .workspace_paths import TRANSCRIBE_SRT_DIR
         if not TRANSCRIBE_SRT_DIR.exists():
             return {}
         max_chars = max(100, safe_get(wcfg, "max_chars", 2000))
         inject_ts = wcfg.get("inject_timestamps", False)
-        store = read_json(TRANSCRIBE_TRANSCRIPTS_FILE, {})
-        if not isinstance(store, dict):
-            sys.stderr.write("[runner] 转写数据格式无效，本次忽略语言标记\n")
-            store = {}
+        store = load_transcript_map([stable_id(vp) for vp in paths])
         result: Dict[str, str] = {}
         for vp in paths:
             vid = stable_id(vp)
@@ -348,8 +330,11 @@ class PipelineRunner:
             thumb_time = (info or {}).get("thumb_time") or ""
             if thumb_time:
                 entry["thumb_time"] = thumb_time
-            # 写 history（status=ok/skipped 才算"done"）
+            # 写 history（status=ok/skipped 才算"done"，NFO 随记录存入数据库）
             if status in ("ok", "skipped"):
+                entry["nfo_xml"] = build_nfo_xml(
+                    title, plot, tags, info, Path(orig).name, status
+                )
                 try:
                     append_history_entry(entry)
                 except Exception as e:
@@ -373,12 +358,6 @@ class PipelineRunner:
                         except Exception:
                             pass
                     entry["thumb_refresh"] = True
-            # stop 后逐文件落盘，防 daemon 线程退出丢记录
-            if self._stop.is_set():
-                try:
-                    flush_batch(keep_mode=True)
-                except Exception as e:
-                    sys.stderr.write(f"[runner] stop 检查点 history 落盘失败: {e}\n")
             # 重命名成功同步 manifest 的 adhoc 路径
             if status == "ok" and new_path and new_path != orig:
                 try:
@@ -434,14 +413,12 @@ class PipelineRunner:
                                   "ok_count": 0, "error_count": 0, "skipped_count": 0})
                     return
 
-                begin_batch()  # history 变更累积到内存，结束时一次性落盘
-                # 扩展功能上下文
                 from .config_store import load_tagger_config, load_transcribe_config
                 tcfg = load_tagger_config()
                 wcfg = load_transcribe_config()
                 _log_cb = on_log or (lambda lv, msg: None)
 
-                from .workspace_paths import TRANSCRIBE_SRT_DIR, TAGGER_TAGS_FILE
+                from .workspace_paths import TRANSCRIBE_SRT_DIR
                 from .api_mixins.experimental import _gpu_task_lock
                 from .rename_aux import AsrInjectWorker, TaggerInjectWorker
                 from . import tagger as tagger_mod, transcribe_cpp
@@ -495,9 +472,7 @@ class PipelineRunner:
                         paths, wcfg, engine_cfg.prompt_language).items():
                     prefill.setdefault(vp, {})["extra_meta"] = block
                 if tagger_active:
-                    tags_store = read_json(TAGGER_TAGS_FILE, {})
-                    if not isinstance(tags_store, dict):
-                        tags_store = {}
+                    tags_store = tagger_mod.load_tagger_map([stable_id(vp) for vp in paths])
                     tagged_skip = {vp for vp in paths if tags_store.get(stable_id(vp))}
                 else:
                     tagged_skip = set()
@@ -575,8 +550,6 @@ class PipelineRunner:
                     pipeline = BatchPipeline(
                         paths, engine_cfg, self._client, self._stop,
                         on_file_done=_emit_file_done,
-                        # NFO 缓存模式以 stable_id 命名，防同 stem 覆盖
-                        nfo_namer=lambda vp: f"{stable_id(vp)}.nfo",
                         term_recall=term_recall,
                         aux_stages=aux_stages,
                         aux_workers=aux_workers,
@@ -597,9 +570,6 @@ class PipelineRunner:
                 finally:
                     if hold_gpu_lock:
                         _gpu_task_lock.release()
-
-                # 先落盘 history 再通知前端（on_done 会重读）
-                flush_batch()
 
                 stats = getattr(pipeline, "stats", None)
                 if on_done:
@@ -632,13 +602,6 @@ class PipelineRunner:
                     on_done({"ok": False, "error": str(e),
                               "ok_count": 0, "error_count": 0, "skipped_count": 0})
             finally:
-                # 异常/停止路径同样落盘
-                try:
-                    flush_batch()
-                    # 落盘完成信号，app.py 退出清理据此放行
-                    self._history_flushed.set()
-                except Exception:
-                    pass
                 if self._handler is not None:
                     engine_logger.removeHandler(self._handler)
                     self._handler = None
@@ -654,7 +617,6 @@ class PipelineRunner:
             if self.is_running:
                 return {"ok": False, "error": "已有自动重命名任务在运行"}
             self._stop.clear()
-            self._history_flushed.clear()
             self._thread = threading.Thread(target=_runner, name="pipeline-runner", daemon=True)
             self._thread.start()
         return {"ok": True}
@@ -670,30 +632,29 @@ def _format_resolution(info: Dict[str, Any]) -> str:
     return ""
 
 
-# ── NFO 导出：缓存 → 视频目录 ──
+# ── NFO 导出：数据库 → 视频目录 ──
 
 
 def export_nfo(vid: str) -> Dict[str, Any]:
-    """缓存 NFO 复制到视频目录 <新名>.nfo，返回 {ok, message, target_path}。"""
-    import shutil
-    from batch_rename.utils import os_error_text, path_exists, to_long_path
-    entry = get_history_by_id(vid)
-    if not entry:
+    """将数据库中的 NFO 导出到视频目录 <新名>.nfo，返回 {ok, message, target_path}。"""
+    from batch_rename.utils import os_error_text, path_exists
+    row = get_history_export_info(vid)
+    if not row:
         return {"ok": False, "message": "未找到已处理记录"}
 
-    new_path = entry.get("new_path") or entry.get("original_path") or ""
-    if not new_path or not path_exists(new_path):
-        return {"ok": False, "message": f"视频文件不存在: {new_path}"}
+    orig_path, new_path, xml = row
+    target_video = new_path or orig_path
+    if not target_video or not path_exists(target_video):
+        return {"ok": False, "message": f"视频文件不存在: {target_video}"}
 
-    cache = find_cached_nfo(vid)
-    if cache is None:
-        return {"ok": False, "message": "缓存中无 NFO（可能未开启 NFO 模式或处理时未生成）"}
+    if not xml:
+        return {"ok": False, "message": "数据库中无 NFO 数据"}
 
-    target = Path(new_path).with_suffix(".nfo")
+    target = Path(target_video).with_suffix(".nfo")
     try:
-        shutil.copy2(to_long_path(str(cache)), to_long_path(str(target)))
+        write_nfo_xml(str(target), xml)
     except OSError as e:
-        return {"ok": False, "message": f"复制失败: {os_error_text(e)}"}
+        return {"ok": False, "message": f"写入失败: {os_error_text(e)}"}
     return {"ok": True, "message": f"已导出到: {target.name}", "target_path": str(target)}
 
 

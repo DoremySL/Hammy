@@ -1,6 +1,5 @@
 """workspace_service.remove_history_for_path 单测：去重移动后按 new_path 清理 history 条目。
 """
-import json
 import sys
 import tempfile
 import unittest
@@ -19,8 +18,8 @@ class _ServiceTestBase(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory()
         self.root = Path(self._tmp.name)
         for target, name in [
-            ("gui_app.workspace_service.NFO_DIR", "nfo"),
-            ("gui_app.workspace_store.HISTORY_FILE", "history.json"),
+            ("gui_app.workspace_service.WORKSPACE_DB_FILE", "workspace.db"),
+            ("gui_app.workspace_store.WORKSPACE_DB_FILE", "workspace.db"),
         ]:
             p = mock.patch(target, self.root / name)
             p.start()
@@ -28,26 +27,19 @@ class _ServiceTestBase(unittest.TestCase):
         self._invalidate = mock.patch.object(discovery, "invalidate_thumbnail")
         self._invalidate.start()
         self.addCleanup(self._invalidate.stop)
-        ws._hist_cache = None
-        ws._hist_mtime = None
         self.addCleanup(self._tmp.cleanup)
 
     def _seed(self, **entry):
-        data = {"entries": [entry]}
-        (self.root / "history.json").write_text(json.dumps(data), encoding="utf-8")
+        ws.append_history_entry(entry)
 
 
 class TestRemoveHistoryForPath(_ServiceTestBase):
     def test_removes_entry_by_new_path(self):
         self._seed(id="vid1", original_path=r"E:\lib\orig.mp4",
                    new_path=r"E:\lib\new.mp4", status="ok")
-        nfo = self.root / "nfo" / "vid1.nfo"
-        nfo.parent.mkdir()
-        nfo.write_text("<movie/>", encoding="utf-8")
         self.assertTrue(remove_history_for_path(r"E:\lib\new.mp4"))
         self.assertEqual(ws.load_history()["entries"], [])
         discovery.invalidate_thumbnail.assert_called_once_with("vid1")
-        self.assertFalse(nfo.exists())
 
     def test_original_path_copy_does_not_delete_entry(self):
         # 去重移除的是 original_path 上的待处理副本

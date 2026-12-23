@@ -403,15 +403,22 @@ async function renderWorkspaceTabWrapper() {
   const seq = _settingsSeq;
   body.innerHTML = `
     <div class="cw-page">
-      <div class="cw-grid">
-        ${'<div class="cw-skel sk-card"></div>'.repeat(6)}
-      </div>
       <div class="cw-hero">
-        <div class="cw-bars">
-          <div class="cw-skel sk-bar"></div><div class="cw-skel sk-bar"></div>
-          <div class="cw-skel sk-bar"></div><div class="cw-skel sk-bar"></div>
+        <div class="cw-hero-top">
+          <div class="cw-skel sk-title"></div>
           <div class="cw-skel sk-btn"></div>
         </div>
+        <div class="cw-bars">
+          <div class="cw-skel sk-bar"></div><div class="cw-skel sk-bar"></div><div class="cw-skel sk-bar"></div>
+        </div>
+      </div>
+      <div class="group">
+        <h3>重命名记录</h3>
+        <div class="cw-grid cw-grid-2">${'<div class="cw-skel sk-card"></div>'.repeat(2)}</div>
+      </div>
+      <div class="group">
+        <h3>本地缓存</h3>
+        <div class="cw-grid cw-grid-3">${'<div class="cw-skel sk-card"></div>'.repeat(3)}</div>
       </div>
     </div>`;
   try {

@@ -16,7 +16,7 @@ use hammy_engine::config::Config;
 use hammy_engine::dedup::find_duplicates;
 use hammy_engine::dependencies::{FFmpegTools, find_tool};
 use hammy_engine::naming::{build_new_stem, rename_video};
-use hammy_engine::nfo::write_nfo;
+use hammy_engine::nfo::{build_nfo_xml, write_nfo_xml};
 use hammy_engine::similarity::AtomicCancel;
 use hammy_engine::subprocess::RealSubprocessRunner;
 use hammy_engine::utils::to_long_path;
@@ -225,20 +225,19 @@ fn golden_videos() {
 
         // ── NFO XML（字节级）──
         let cache = tempfile::tempdir().unwrap();
-        let out = write_nfo(
-            &vp_str,
+        let xml = build_nfo_xml(
             "测试标题",
             "测试剧情",
             &["tag1".to_string(), "tag2".to_string()],
             &serde_json::to_value(&meta).unwrap(),
             hammy_engine::naming::path_stem(Path::new(name)).as_str(),
-            Some(cache.path().to_string_lossy().as_ref()),
-            Some("golden.nfo"),
             "ok",
         );
-        assert!(!out.is_empty(), "[{name}] NFO 生成失败");
-        let xml = std::fs::read_to_string(&out).unwrap();
-        let norm = normalize_processed_at(&xml);
+        assert!(!xml.is_empty(), "[{name}] NFO 生成失败");
+        let out = cache.path().join("golden.nfo");
+        write_nfo_xml(out.to_string_lossy().as_ref(), &xml).unwrap();
+        let disk_xml = std::fs::read_to_string(&out).unwrap();
+        let norm = normalize_processed_at(&disk_xml);
         assert_eq!(
             norm,
             entry["nfo_xml"].as_str().unwrap(),

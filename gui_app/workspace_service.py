@@ -1,34 +1,25 @@
-"""业务逻辑：缓存路径解析、还原、对账、清理与统计。"""
+"""业务逻辑：还原、对账、清理与统计。"""
 from __future__ import annotations
 
-import json
 import os
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from . import discovery
-from .workspace_paths import (NFO_DIR, PROBE_CACHE_FILE, PROBE_KF_CACHE_FILE,
-                              SIMILAR_CACHE_FILE, THUMB_DIR)
+from .sqlite_util import CACHE_SCHEMA, WORKSPACE_SCHEMA, connect_db, remove_db_files
+from .workspace_paths import CACHE_DB_FILE, THUMB_DIR, WORKSPACE_DB_FILE
 from .workspace_store import (
     _lock,
-    load_history,
+    get_history_by_id,
+    load_history_paths,
     remove_history_by_id,
+    remove_history_by_keys,
     save_history,
     save_manifest,
-    get_history_by_id,
     update_adhoc_path,
 )
 from batch_rename.utils import norm_path, os_error_text, path_exists, to_long_path
 from batch_rename.video import clear_probe_cache as clear_kf_probe_cache
-
-
-# ── 缓存路径解析 ──
-
-
-def find_cached_nfo(vid: str) -> Optional[Path]:
-    """查找缓存的 NFO 文件（<stable_id>.nfo，处理时由管线直接以此名写入）。"""
-    p = NFO_DIR / f"{vid}.nfo"
-    return p if p.exists() else None
 
 
 # ── 还原功能 ──
@@ -49,7 +40,6 @@ def restore_video(vid: str) -> Dict[str, Any]:
             return {"ok": False, "message": f"该视频状态为 {status}，无法还原"}
 
         if not original_path or not new_path or original_path == new_path:
-            # 文件名未变只删 history，使其回到待处理
             remove_history_by_id(vid)
             return {"ok": True, "message": "文件名未变化，已从已处理中移除"}
 
@@ -74,7 +64,6 @@ def restore_video(vid: str) -> Dict[str, Any]:
                 }
             return {"ok": False, "message": f"重命名失败: {os_error_text(e)}"}
 
-        # 字幕等附件跟随还原（.srt/.zh.srt 改回原名；NFO 由下方删除逻辑处理）
         try:
             from batch_rename.naming import _rename_companion_files
             _rename_companion_files(
@@ -84,7 +73,6 @@ def restore_video(vid: str) -> Dict[str, Any]:
         except Exception:
             pass
 
-        # 删除视频目录里已导出的 NFO（若有）
         exported_nfo = Path(new_path).with_suffix(".nfo")
         if path_exists(exported_nfo):
             try:
@@ -92,7 +80,6 @@ def restore_video(vid: str) -> Dict[str, Any]:
             except OSError:
                 pass
 
-        # 删除已生成的媒体海报（若有）
         exported_poster = Path(new_path).with_name(f"{Path(new_path).stem}-poster.jpg")
         if path_exists(exported_poster):
             try:
@@ -101,7 +88,6 @@ def restore_video(vid: str) -> Dict[str, Any]:
                 pass
 
         update_adhoc_path(new_path, original_path)
-
         remove_history_by_id(vid)
 
         return {
@@ -129,24 +115,19 @@ def restore_videos(vids: List[str]) -> Dict[str, Any]:
 
 
 def remove_history_for_path(path: str) -> bool:
-    """按现路径（new_path）删 history 条目并清理缩略图与缓存 NFO；未匹配返回 False。"""
+    """按现路径（new_path）删 history 条目并清理缩略图。"""
     target = norm_path(path)
     vid = ""
     with _lock:
-        for e in load_history().get("entries", []):
-            p = e.get("new_path")
-            if p and norm_path(p) == target:
-                vid = e.get("id") or ""
+        for row_vid, _, _, new_p in load_history_paths():
+            if new_p and norm_path(new_p) == target:
+                vid = row_vid or ""
                 break
         if vid:
             remove_history_by_id(vid)
     if not vid:
         return False
     discovery.invalidate_thumbnail(vid)
-    try:
-        (NFO_DIR / f"{vid}.nfo").unlink(missing_ok=True)
-    except OSError:
-        pass
     return True
 
 
@@ -154,62 +135,54 @@ def remove_history_for_path(path: str) -> bool:
 
 
 def reconcile_history() -> Dict[str, int]:
-    """统计 history 中文件在磁盘上的实际状态。返回 {total, alive, missing}。"""
-    h = load_history()
-    entries = h.get("entries", [])
-    total = len(entries)
+    """统计 history 中文件在磁盘上的实际状态。"""
+    if not WORKSPACE_DB_FILE.exists():
+        return {"total": 0, "alive": 0, "missing": 0}
+    with connect_db(WORKSPACE_DB_FILE, WORKSPACE_SCHEMA) as conn:
+        rows = conn.execute("SELECT new_path, original_path FROM history").fetchall()
+    total = len(rows)
     alive = 0
-    for e in entries:
-        np = e.get("new_path") or e.get("original_path") or ""
+    for r in rows:
+        np = r["new_path"] or r["original_path"] or ""
         if np and os.path.exists(np):
             alive += 1
     return {"total": total, "alive": alive, "missing": total - alive}
 
 
 def prune_missing_history() -> Dict[str, int]:
-    """清理 history 中磁盘上已不存在的记录 + 孤立缓存。返回 {removed, thumbs, nfos}。"""
+    """清理 history 中磁盘上已不存在的记录 + 孤立缩略图。"""
     with _lock:
-        h = load_history()
-        entries = h.get("entries", [])
-        keep: List[Dict[str, Any]] = []
-        removed_entries: List[Dict[str, Any]] = []
-        for e in entries:
-            np = e.get("new_path") or e.get("original_path") or ""
-            if np and os.path.exists(np):
-                keep.append(e)
-            else:
-                removed_entries.append(e)
-        h["entries"] = keep
-        save_history(h)
+        if not WORKSPACE_DB_FILE.exists():
+            return {"removed": 0, "thumbs": 0}
+        with connect_db(WORKSPACE_DB_FILE, WORKSPACE_SCHEMA) as conn:
+            rows = conn.execute("SELECT id, original_path, new_path FROM history").fetchall()
+        missing: List[Tuple[str, str]] = []
+        removed_vids: List[str] = []
+        for r in rows:
+            np = r["new_path"] or r["original_path"] or ""
+            if not (np and os.path.exists(np)):
+                missing.append((r["id"], r["original_path"]))
+                if r["id"]:
+                    removed_vids.append(r["id"])
+        if missing:
+            remove_history_by_keys(missing)
 
         removed_thumbs = 0
-        removed_nfos = 0
-        for e in removed_entries:
-            vid = e.get("id") or ""
-            if vid:
-                tp = THUMB_DIR / f"{vid}.jpg"
-                if tp.exists():
-                    try:
-                        tp.unlink()
-                        removed_thumbs += 1
-                    except OSError:
-                        pass
-            if vid:
-                nf = NFO_DIR / f"{vid}.nfo"
-                if nf.exists():
-                    try:
-                        nf.unlink()
-                        removed_nfos += 1
-                    except OSError:
-                        pass
-        return {"removed": len(removed_entries), "thumbs": removed_thumbs, "nfos": removed_nfos}
+        for vid in removed_vids:
+            tp = THUMB_DIR / f"{vid}.jpg"
+            if tp.exists():
+                try:
+                    tp.unlink()
+                    removed_thumbs += 1
+                except OSError:
+                    pass
+        return {"removed": len(missing), "thumbs": removed_thumbs}
 
 
 # ── 清除全部缓存 ──
 
 
 def _clear_dir(d: Path) -> int:
-    """删除目录下所有文件，返回成功删除的数量。"""
     if not d.exists():
         return 0
     count = 0
@@ -223,14 +196,30 @@ def _clear_dir(d: Path) -> int:
     return count
 
 
+def _compact_cache_db() -> None:
+    if not CACHE_DB_FILE.exists():
+        return
+    empty = False
+    with connect_db(CACHE_DB_FILE, CACHE_SCHEMA, cache=True) as conn:
+        total = (
+            conn.execute("SELECT COUNT(*) FROM probe_cache").fetchone()[0]
+            + conn.execute("SELECT COUNT(*) FROM probe_kf_cache").fetchone()[0]
+            + conn.execute("SELECT COUNT(*) FROM similar_cache").fetchone()[0]
+        )
+        empty = total == 0
+        if not empty:
+            conn.execute("VACUUM")
+    if empty:
+        remove_db_files(CACHE_DB_FILE)
+
+
 def clear_workspace_cache(clear_history: bool = True,
-                           clear_thumbs: bool = True,
-                           clear_nfo: bool = True,
-                           clear_manifest: bool = False,
-                           clear_probe: bool = False,
-                           clear_similar: bool = False) -> Dict[str, Any]:
+                          clear_thumbs: bool = True,
+                          clear_manifest: bool = False,
+                          clear_probe: bool = False,
+                          clear_similar: bool = False) -> Dict[str, Any]:
     """清除工作区缓存。视频本体不受影响。"""
-    cleared = {"history": 0, "thumbs": 0, "nfo": 0, "manifest": False,
+    cleared = {"history": 0, "thumbs": 0, "manifest": False,
                "probe": False, "similar": False}
     with _lock:
         if clear_history:
@@ -238,8 +227,6 @@ def clear_workspace_cache(clear_history: bool = True,
             cleared["history"] = 1
         if clear_thumbs:
             cleared["thumbs"] = _clear_dir(THUMB_DIR)
-        if clear_nfo:
-            cleared["nfo"] = _clear_dir(NFO_DIR)
         if clear_manifest:
             save_manifest({"roots": [], "adhoc_files": []})
             cleared["manifest"] = True
@@ -248,19 +235,19 @@ def clear_workspace_cache(clear_history: bool = True,
             clear_kf_probe_cache()
             cleared["probe"] = True
         if clear_similar:
-            try:
-                SIMILAR_CACHE_FILE.unlink(missing_ok=True)
-            except OSError:
-                pass
+            if CACHE_DB_FILE.exists():
+                with connect_db(CACHE_DB_FILE, CACHE_SCHEMA, cache=True) as conn:
+                    conn.execute("DELETE FROM similar_cache")
             cleared["similar"] = True
+        if clear_probe or clear_similar:
+            _compact_cache_db()
     return {"ok": True, "cleared": cleared}
 
 
-# ── 缓存统计（仅在打开缓存清理页时调用）──
+# ── 缓存统计 ──
 
 
 def _dir_stats(d: Path) -> Dict[str, int]:
-    """单次遍历目录，返回 {count, size}。"""
     count = 0
     size = 0
     try:
@@ -276,87 +263,37 @@ def _dir_stats(d: Path) -> Dict[str, int]:
     return {"count": count, "size": size}
 
 
-_json_count_memo: Dict[Tuple[str, float, int], int] = {}
-_JSON_COUNT_LIMIT = 64 * 1024 * 1024
-
-
-def _count_top_level_keys(text: str) -> int:
-    """增量统计 JSON 顶层对象的键数，值解析后即丢弃。"""
-    dec = json.JSONDecoder()
-    n = len(text)
-
-    def skip_ws(i: int) -> int:
-        while i < n and text[i] in " \t\r\n":
-            i += 1
-        return i
-
-    i = skip_ws(0)
-    if i >= n or text[i] != "{":
-        return 0
-    i = skip_ws(i + 1)
-    count = 0
-    while i < n:
-        c = text[i]
-        if c == "}":
-            return count
-        if c == ",":
-            i = skip_ws(i + 1)
-            continue
-        if c != '"':
-            return 0
-        try:
-            _, i = dec.raw_decode(text, i)
-            i = skip_ws(i)
-            if i >= n or text[i] != ":":
-                return 0
-            _, i = dec.raw_decode(text, skip_ws(i + 1))
-        except ValueError:
-            return 0
-        count += 1
-        i = skip_ws(i)
-    return 0
-
-
-def _json_stats(p: Path) -> Dict[str, int]:
-    """单 JSON 缓存统计；count 为 -1 表示文件过大未解析条数。"""
-    try:
-        st = p.stat()
-    except OSError:
-        return {"count": 0, "size": 0}
-    size = st.st_size
-    if size == 0:
-        return {"count": 0, "size": 0}
-    if size > _JSON_COUNT_LIMIT:
-        return {"count": -1, "size": size}
-    key = (str(p), st.st_mtime, size)
-    cached = _json_count_memo.get(key)
-    if cached is None:
-        try:
-            cached = _count_top_level_keys(p.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            cached = 0
-        if len(_json_count_memo) > 32:
-            _json_count_memo.clear()
-        _json_count_memo[key] = cached
-    return {"count": cached, "size": size}
-
-
-def _sum_stats(a: Dict[str, int], b: Dict[str, int]) -> Dict[str, int]:
-    """合并两个缓存统计；count=-1（过大未解析）保持 -1。"""
-    count = -1 if a["count"] < 0 or b["count"] < 0 else a["count"] + b["count"]
-    return {"count": count, "size": a["size"] + b["size"]}
+def _cache_stats() -> Tuple[Dict[str, int], Dict[str, int]]:
+    zero = {"count": 0, "size": 0}
+    if not CACHE_DB_FILE.exists():
+        return dict(zero), dict(zero)
+    with connect_db(CACHE_DB_FILE, CACHE_SCHEMA, cache=True) as conn:
+        p1 = conn.execute(
+            "SELECT COUNT(*), COALESCE(SUM(octet_length(path_key) + octet_length(resolution) "
+            "+ octet_length(codec) + octet_length(audio_codec) + 24), 0) FROM probe_cache"
+        ).fetchone()
+        p2 = conn.execute(
+            "SELECT COUNT(*), COALESCE(SUM(octet_length(cache_key) + octet_length(fp) "
+            "+ octet_length(meta_json) + octet_length(key_ts_json)), 0) FROM probe_kf_cache"
+        ).fetchone()
+        sim = conn.execute(
+            "SELECT COUNT(*), COALESCE(SUM(octet_length(path_key) + octet_length(mode) "
+            "+ octet_length(windows_json) + 16), 0) FROM similar_cache"
+        ).fetchone()
+    probe = {"count": p1[0] + p2[0], "size": p1[1] + p2[1]}
+    similar = {"count": sim[0], "size": sim[1]}
+    return probe, similar
 
 
 def workspace_stats() -> Dict[str, Any]:
-    """缓存清理页统计：已处理/失效记录 + 四类缓存的条数与体积。"""
+    """缓存清理页统计：已处理/失效记录 + 缓存条数与体积。"""
     rec = reconcile_history()
+    probe, similar = _cache_stats()
     return {
         "ok": True,
         "history_count": rec["total"],
         "missing_count": rec["missing"],
         "thumb": _dir_stats(THUMB_DIR),
-        "nfo": _dir_stats(NFO_DIR),
-        "probe": _sum_stats(_json_stats(PROBE_CACHE_FILE),
-                            _json_stats(PROBE_KF_CACHE_FILE)),
-        "similar": _json_stats(SIMILAR_CACHE_FILE),
+        "probe": probe,
+        "similar": similar,
     }

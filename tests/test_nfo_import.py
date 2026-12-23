@@ -7,7 +7,7 @@ import unittest
 from unittest.mock import patch
 from xml.etree import ElementTree as ET
 
-from batch_rename.nfo import _build_nfo_xml
+from batch_rename.nfo import build_nfo_xml
 from gui_app.nfo_import import import_from_sources, stable_id
 
 
@@ -17,7 +17,7 @@ def _make_nfo_xml(status: str = "ok", thumb_time: str = "",
             "video": {"codec": "h264", "width": 1280, "height": 720, "duration": 120.0}}
     if thumb_time:
         info["thumb_time"] = thumb_time
-    return _build_nfo_xml("标题", "剧情", ["t1", "t2"], info, original_name, status)
+    return build_nfo_xml("标题", "剧情", ["t1", "t2"], info, original_name, status)
 
 
 def _write_nfo(tmp: Path, name: str, status: str = "ok",
@@ -51,18 +51,12 @@ class TestNfoImport(unittest.TestCase):
         self.src.mkdir()
         self.ws_dir = Path(self._tmp.name) / "ws"
         self.ws_dir.mkdir()
-        self.nfo_dir = self.ws_dir / "nfo"
-        self.hist_file = self.ws_dir / "history.json"
-        self.hist_file.write_text(json.dumps({"entries": []}), encoding="utf-8")
         self._patches = [
-            patch("gui_app.workspace_store.HISTORY_FILE", self.hist_file),
-            patch("gui_app.nfo_import.NFO_DIR", self.nfo_dir),
+            patch("gui_app.workspace_store.WORKSPACE_DB_FILE", self.ws_dir / "workspace.db"),
         ]
         for p in self._patches:
             p.start()
         import gui_app.workspace_store as ws
-        ws._hist_cache = None
-        ws._hist_mtime = None
         self.ws = ws
 
     def tearDown(self):
@@ -92,7 +86,7 @@ class TestNfoImport(unittest.TestCase):
         self.assertEqual(entry["info"]["resolution"], "1280x720")
         self.assertEqual(entry["info"]["codec"], "h264")
         self.assertEqual(entry["thumb_time"], "00:01:30")
-        self.assertTrue((self.nfo_dir / f"{entry['id']}.nfo").exists())
+        self.assertIn("<hammy", self.ws.get_history_nfo(entry["id"]))
 
     def test_reimport_idempotent(self):
         self._make_video("video")
@@ -165,18 +159,12 @@ class TestNfoImportEncoding(unittest.TestCase):
         self.src.mkdir()
         self.ws_dir = Path(self._tmp.name) / "ws"
         self.ws_dir.mkdir()
-        self.nfo_dir = self.ws_dir / "nfo"
-        self.hist_file = self.ws_dir / "history.json"
-        self.hist_file.write_text(json.dumps({"entries": []}), encoding="utf-8")
         self._patches = [
-            patch("gui_app.workspace_store.HISTORY_FILE", self.hist_file),
-            patch("gui_app.nfo_import.NFO_DIR", self.nfo_dir),
+            patch("gui_app.workspace_store.WORKSPACE_DB_FILE", self.ws_dir / "workspace.db"),
         ]
         for p in self._patches:
             p.start()
         import gui_app.workspace_store as ws
-        ws._hist_cache = None
-        ws._hist_mtime = None
         self.ws = ws
 
     def tearDown(self):
@@ -200,7 +188,7 @@ class TestNfoImportEncoding(unittest.TestCase):
         entry = self.ws.load_history()["entries"][0]
         self.assertEqual(entry["title"], "中文测试")
         self.assertEqual(entry["original_name"], "原始.mp4")
-        self.assertTrue((self.nfo_dir / f"{entry['id']}.nfo").exists())
+        self.assertIn("中文测试", self.ws.get_history_nfo(entry["id"]))
 
     def test_big5_declared_import(self):
         self._make_video("b5video")

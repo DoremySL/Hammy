@@ -153,13 +153,40 @@ fn dispatch(
             set_prompt_thumb_optimize(args.first().and_then(Value::as_bool).unwrap_or(false))
         }
         "get_term_library" => Ok(services::prompts::load_term_library()),
-        "save_term_library" => {
-            // Python: save_priority_tags(items, mode, disabled_groups=None)
-            let items = args.first().cloned().ok_or("缺少 items 参数")?;
-            let mode = args.get(1).cloned().unwrap_or(Value::Null);
-            let disabled = args.get(2).cloned();
-            services::prompts::save_term_library(&items, &mode, disabled.as_ref())
+        "set_term_mode" => {
+            let mode = args.first().cloned().unwrap_or(Value::Null);
+            services::prompts::set_term_library_mode(&mode)
                 .map_err(|e| format!("保存词条检索失败: {e}"))
+        }
+        "set_term_disabled_groups" => {
+            let disabled = args.first().cloned().unwrap_or(json!([]));
+            services::prompts::set_term_library_disabled_groups(&disabled)
+                .map_err(|e| format!("保存词条检索失败: {e}"))
+        }
+        "add_term" => {
+            let item = args.first().cloned().ok_or("缺少 item 参数")?;
+            services::prompts::add_term(&item).map_err(|e| format!("添加词条失败: {e}"))
+        }
+        "update_term" => {
+            let term_id = args.first().cloned().ok_or("缺少 term_id 参数")?;
+            let item = args.get(1).cloned().ok_or("缺少 item 参数")?;
+            services::prompts::update_term(&term_id, &item)
+                .map_err(|e| format!("更新词条失败: {e}"))
+        }
+        "delete_terms" => {
+            let term_ids = args.first().cloned().unwrap_or(json!([]));
+            services::prompts::delete_terms(&term_ids).map_err(|e| format!("删除词条失败: {e}"))
+        }
+        "import_terms_batch" => {
+            let items = args.first().cloned().unwrap_or(json!([]));
+            services::prompts::import_terms(&items).map_err(|e| format!("导入词条失败: {e}"))
+        }
+        "get_tagger_term" => {
+            let en_name = arg_str(args, 0, "en_name")?;
+            Ok(json!({
+                "ok": true,
+                "item": services::prompts::get_tagger_term(&en_name),
+            }))
         }
         // ── workspace 维护（SystemMixin 对位） ──
         "get_workspace_stats" => Ok(services::workspace_service::workspace_stats()),
@@ -169,15 +196,13 @@ fn dispatch(
             Ok(merge_ok(r))
         }
         "clear_workspace" => {
-            // Python: clear_workspace(clear_history/thumbs/nfo=True, 其余 False)
             let flag = |i: usize, d: bool| args.get(i).and_then(Value::as_bool).unwrap_or(d);
             let r = services::workspace_service::clear_workspace_cache(
                 flag(0, true),
                 flag(1, true),
-                flag(2, true),
+                flag(2, false),
                 flag(3, false),
                 flag(4, false),
-                flag(5, false),
             )
             .map_err(|e| format!("清理失败: {e}"))?;
             Ok(merge_ok(r))
@@ -692,8 +717,6 @@ fn dispatch(
             let path = arg_str(args, 0, "path")?;
             let vid = arg_str(args, 1, "vid")?;
             let info = services::discovery::probe_video(&path);
-            // Python: flush_probe_cache 无 try，失败上抛 → reject
-            services::discovery::flush_probe_cache(false).map_err(|e| e.to_string())?;
             Ok(json!({"id": vid, "path": path, "info": info}))
         }
         "get_thumb" => {

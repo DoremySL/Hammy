@@ -1,37 +1,23 @@
-//! workspace_service — 业务逻辑：缓存路径解析、还原、对账、清理、统计（Python `gui_app/workspace_service.py` 对位）。
+//! workspace_service — 业务逻辑：还原、对账、清理、统计（Python `gui_app/workspace_service.py` 对位）。
 
-use std::collections::HashMap;
 use std::fs;
 use std::io;
-use std::path::{Path, PathBuf};
-use std::sync::{LazyLock, Mutex};
-use std::time::SystemTime;
+use std::path::Path;
 
 use serde_json::{json, Value};
 
 use hammy_engine::naming::path_stem;
-use hammy_engine::utils::{normcase_normpath, path_exists, path_stat, to_long_path};
+use hammy_engine::utils::{normcase_normpath, path_exists, to_long_path};
 
 use crate::services::discovery::{clear_probe_cache, invalidate_thumbnail};
-use crate::services::workspace_paths::{
-    nfo_dir, probe_cache_file, probe_kf_cache_file, similar_cache_file, thumb_dir,
+use crate::services::sqlite_util::{
+    remove_db_files, with_db, with_db_tx, CACHE_SCHEMA, WORKSPACE_SCHEMA,
 };
+use crate::services::workspace_paths::{cache_db_file, thumb_dir, workspace_db_file};
 use crate::services::workspace_store::{
-    get_history_by_id, load_history, remove_history_by_id_inner, save_history_inner,
+    get_history_by_id, remove_history_by_id, remove_history_by_keys, save_history,
     save_manifest_inner, update_adhoc_path_inner,
 };
-
-// ═══ 缓存路径解析 ══════════════════════════════════════════════
-
-/// 查找缓存的 NFO 文件（<stable_id>.nfo，处理时由管线直接以此名写入）。
-pub fn find_cached_nfo(vid: &str) -> Option<PathBuf> {
-    let p = nfo_dir().join(format!("{vid}.nfo"));
-    if p.exists() {
-        Some(p)
-    } else {
-        None
-    }
-}
 
 // ═══ 还原功能 ══════════════════════════════════════════════════
 
@@ -63,17 +49,6 @@ fn py_status_display(v: Option<&Value>) -> String {
         Some(Value::Number(n)) => n.to_string(),
         Some(other) => serde_json::to_string(other).unwrap_or_default(),
     }
-}
-
-/// Python 对位 `e.get("new_path") or e.get("original_path") or ""`：返回首个 Python 真值。
-fn or_chain_str<'a>(e: &'a Value, keys: &[&str]) -> Option<&'a str> {
-    for k in keys {
-        match e.get(k) {
-            Some(Value::String(s)) if !s.is_empty() => return Some(s),
-            _ => {}
-        }
-    }
-    None
 }
 
 /// Python 对位 `os.path.splitdrive`（ntpath.splitroot 语义；python 3.14 探针锁定，
@@ -213,7 +188,7 @@ fn restore_video_inner(vid: &str) -> io::Result<Value> {
     // Python: if not original_path or not new_path or original_path == new_path（原值比较）
     if !py_field_truthy(original_raw) || !py_field_truthy(new_raw) || original_raw == new_raw {
         // 文件名未变化，无需重命名，但删除 history 使其回到待处理
-        remove_history_by_id_inner(vid)?;
+        remove_history_by_id(vid)?;
         return Ok(json!({"ok": true, "message": "文件名未变化，已从已处理中移除"}));
     }
 
@@ -271,7 +246,7 @@ fn restore_video_inner(vid: &str) -> io::Result<Value> {
 
     update_adhoc_path_inner(&new_path, &original_path)?;
 
-    remove_history_by_id_inner(vid)?;
+    remove_history_by_id(vid)?;
 
     Ok(json!({
         "ok": true,
@@ -309,46 +284,44 @@ pub fn restore_videos(vids: &[String]) -> io::Result<Value> {
     }))
 }
 
-/// 按现路径（new_path）删除匹配的 history 条目（去重移动已处理视频后调用），同时清理缩略图与缓存 NFO。
+/// 按现路径（new_path）删除匹配的 history 条目，同时清理缩略图。
 pub fn remove_history_for_path(path: &str) -> io::Result<bool> {
     let _g = crate::services::workspace_store::store_lock();
-    let target = normcase_normpath(path);
-    let mut vid = String::new();
-    {
-        let h = load_history();
-        for e in h
-            .get("entries")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-        {
-            // Python: p = e.get("new_path")；if p and normcase(normpath(p)) == target
-            let Some(Value::String(p)) = e.get("new_path") else {
-                continue;
-            };
-            if p.is_empty() {
-                continue;
-            }
-            if normcase_normpath(p) == target {
-                // Python: vid = e.get("id") or ""
-                vid = e
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                break;
-            }
-        }
-        if !vid.is_empty() {
-            remove_history_by_id_inner(&vid)?;
-        }
-    }
-    if vid.is_empty() {
+    let db = workspace_db_file();
+    if !db.exists() {
         return Ok(false);
     }
-    invalidate_thumbnail(&vid);
-    // Python: (NFO_DIR / f"{vid}.nfo").unlink(missing_ok=True) except OSError: pass
-    let _ = fs::remove_file(nfo_dir().join(format!("{vid}.nfo")));
+    let target = normcase_normpath(path);
+    let rows = with_db(&db, WORKSPACE_SCHEMA, false, |conn| {
+        let mut stmt =
+            conn.prepare("SELECT id, original_path, new_path FROM history WHERE new_path != ''")?;
+        let res = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(res)
+    })?;
+
+    let matched: Vec<(String, String)> = rows
+        .into_iter()
+        .filter(|(_, _, np)| normcase_normpath(np) == target)
+        .map(|(vid, orig, _)| (vid, orig))
+        .collect();
+    if matched.is_empty() {
+        return Ok(false);
+    }
+    let vids: Vec<String> = matched.iter().map(|(vid, _)| vid.clone()).collect();
+    remove_history_by_keys(&matched)?;
+    for vid in &vids {
+        if !vid.is_empty() {
+            invalidate_thumbnail(vid);
+        }
+    }
     Ok(true)
 }
 
@@ -356,75 +329,75 @@ pub fn remove_history_for_path(path: &str) -> io::Result<bool> {
 
 /// 统计 history 中文件在磁盘上的实际状态。返回 {total, alive, missing}。
 pub fn reconcile_history() -> Value {
-    let h = load_history();
-    let entries = h.get("entries").and_then(Value::as_array);
-    let total = entries.map(|a| a.len()).unwrap_or(0);
+    let db = workspace_db_file();
+    if !db.exists() {
+        return json!({"total": 0, "alive": 0, "missing": 0});
+    }
+    let rows = with_db(&db, WORKSPACE_SCHEMA, false, |conn| {
+        let mut stmt = conn.prepare("SELECT new_path, original_path FROM history")?;
+        let res = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(res)
+    })
+    .unwrap_or_default();
+    let total = rows.len();
     let mut alive = 0usize;
-    for e in entries.into_iter().flatten() {
-        // Python: np = e.get("new_path") or e.get("original_path") or ""
-        if let Some(np) = or_chain_str(e, &["new_path", "original_path"]) {
-            // Python: os.path.exists(np)（无长路径前缀）
-            if Path::new(np).exists() {
-                alive += 1;
-            }
+    for (new_p, orig_p) in &rows {
+        let np = if !new_p.is_empty() { new_p } else { orig_p };
+        if !np.is_empty() && Path::new(np).exists() {
+            alive += 1;
         }
     }
     json!({"total": total, "alive": alive, "missing": total - alive})
 }
 
-/// 清理 history 中磁盘上已不存在的记录 + 孤立缓存。返回 {removed, thumbs, nfos}。
+/// 清理 history 中磁盘上已不存在的记录 + 孤立缩略图。返回 {removed, thumbs}。
 pub fn prune_missing_history() -> io::Result<Value> {
     let _g = crate::services::workspace_store::store_lock();
-    let h = load_history();
-    let entries = h
-        .get("entries")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let mut keep: Vec<Value> = Vec::new();
-    let mut removed_entries: Vec<Value> = Vec::new();
-    for e in entries {
-        // Python: np = e.get("new_path") or e.get("original_path") or ""
-        match or_chain_str(&e, &["new_path", "original_path"]) {
-            Some(np) if Path::new(np).exists() => keep.push(e),
-            _ => removed_entries.push(e),
+    let db = workspace_db_file();
+    if !db.exists() {
+        return Ok(json!({"removed": 0, "thumbs": 0}));
+    }
+    let rows = with_db(&db, WORKSPACE_SCHEMA, false, |conn| {
+        let mut stmt = conn.prepare("SELECT id, original_path, new_path FROM history")?;
+        let res = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(res)
+    })?;
+    let mut missing: Vec<(String, String)> = Vec::new();
+    let mut removed_vids: Vec<String> = Vec::new();
+    for (id, orig_p, new_p) in rows {
+        let np = if !new_p.is_empty() { &new_p } else { &orig_p };
+        if np.is_empty() || !Path::new(np).exists() {
+            if !id.is_empty() {
+                removed_vids.push(id.clone());
+            }
+            missing.push((id, orig_p));
         }
     }
-    // Python: h["entries"] = keep; save_history(h)（保留 h 其余顶层键）
-    let mut h = h;
-    if let Some(obj) = h.as_object_mut() {
-        obj.insert("entries".to_string(), Value::Array(keep));
+    if !missing.is_empty() {
+        remove_history_by_keys(&missing)?;
     }
-    save_history_inner(&h)?;
 
     let mut removed_thumbs = 0usize;
-    let mut removed_nfos = 0usize;
     let thumbs = thumb_dir();
-    let nfos = nfo_dir();
-    for e in &removed_entries {
-        // Python: vid = e.get("id") or ""；if vid: ...
-        let Some(Value::String(vid)) = e.get("id") else {
-            continue;
-        };
-        if vid.is_empty() {
-            continue;
-        }
+    for vid in &removed_vids {
         let tp = thumbs.join(format!("{vid}.jpg"));
-        if tp.exists() {
-            // Python: tp.unlink() except OSError: pass
-            if fs::remove_file(&tp).is_ok() {
-                removed_thumbs += 1;
-            }
-        }
-        let nf = nfos.join(format!("{vid}.nfo"));
-        if nf.exists() && fs::remove_file(&nf).is_ok() {
-            removed_nfos += 1;
+        if tp.exists() && fs::remove_file(&tp).is_ok() {
+            removed_thumbs += 1;
         }
     }
     Ok(json!({
-        "removed": removed_entries.len(),
+        "removed": missing.len(),
         "thumbs": removed_thumbs,
-        "nfos": removed_nfos,
     }))
 }
 
@@ -438,11 +411,9 @@ fn _clear_dir(d: &Path) -> io::Result<usize> {
     let mut count = 0usize;
     for entry in fs::read_dir(d)? {
         let entry = entry?;
-        // Python: if f.is_file()（跟随符号链接；目录不删）
         if !entry.path().is_file() {
             continue;
         }
-        // Python: f.unlink() except OSError: pass
         if fs::remove_file(entry.path()).is_ok() {
             count += 1;
         }
@@ -450,34 +421,51 @@ fn _clear_dir(d: &Path) -> io::Result<usize> {
     Ok(count)
 }
 
-/// 清除工作区缓存（视频本体不受影响；六个开关由调用方显式传全）。
+fn _compact_cache_db() -> io::Result<()> {
+    let db = cache_db_file();
+    if !db.exists() {
+        return Ok(());
+    }
+    let empty = with_db(&db, CACHE_SCHEMA, true, |conn| {
+        let c1: i64 = conn.query_row("SELECT COUNT(*) FROM probe_cache", [], |r| r.get(0))?;
+        let c2: i64 =
+            conn.query_row("SELECT COUNT(*) FROM probe_kf_cache", [], |r| r.get(0))?;
+        let c3: i64 =
+            conn.query_row("SELECT COUNT(*) FROM similar_cache", [], |r| r.get(0))?;
+        let total = c1 + c2 + c3;
+        if total > 0 {
+            conn.execute("VACUUM", [])?;
+        }
+        Ok(total == 0)
+    })?;
+    if empty {
+        remove_db_files(&db);
+    }
+    Ok(())
+}
+
+/// 清除工作区缓存（视频本体不受影响）。
 pub fn clear_workspace_cache(
     clear_history: bool,
     clear_thumbs: bool,
-    clear_nfo: bool,
     clear_manifest: bool,
     clear_probe: bool,
     clear_similar: bool,
 ) -> io::Result<Value> {
     let _g = crate::services::workspace_store::store_lock();
-    // 键序契约：history → thumbs → nfo → manifest → probe → similar
     let mut cleared = json!({
         "history": 0,
         "thumbs": 0,
-        "nfo": 0,
         "manifest": false,
         "probe": false,
         "similar": false,
     });
     if clear_history {
-        save_history_inner(&json!({"entries": []}))?;
+        save_history(&json!({"entries": []}))?;
         cleared["history"] = json!(1);
     }
     if clear_thumbs {
         cleared["thumbs"] = json!(_clear_dir(&thumb_dir())?);
-    }
-    if clear_nfo {
-        cleared["nfo"] = json!(_clear_dir(&nfo_dir())?);
     }
     if clear_manifest {
         save_manifest_inner(&json!({
@@ -487,15 +475,22 @@ pub fn clear_workspace_cache(
         cleared["manifest"] = json!(true);
     }
     if clear_probe {
-        // 探针缓存：磁盘文件 + 进程内热缓存一并清（discovery/关键帧探针各自负责）
         clear_probe_cache();
         hammy_engine::video::clear_probe_cache();
         cleared["probe"] = json!(true);
     }
     if clear_similar {
-        // Python: SIMILAR_CACHE_FILE.unlink(missing_ok=True) except OSError: pass
-        let _ = fs::remove_file(similar_cache_file());
+        let db = cache_db_file();
+        if db.exists() {
+            let _ = with_db_tx(&db, CACHE_SCHEMA, true, |tx| {
+                tx.execute("DELETE FROM similar_cache", [])?;
+                Ok(())
+            });
+        }
         cleared["similar"] = json!(true);
+    }
+    if clear_probe || clear_similar {
+        let _ = _compact_cache_db();
     }
     Ok(json!({"ok": true, "cleared": cleared}))
 }
@@ -508,7 +503,6 @@ fn _dir_stats(d: &Path) -> Value {
     let mut size = 0u64;
     if let Ok(read) = fs::read_dir(d) {
         for entry in read.flatten() {
-            // Python: f.is_file() 跟随符号链接 → fs::metadata
             let Ok(md) = fs::metadata(entry.path()) else {
                 continue;
             };
@@ -521,134 +515,50 @@ fn _dir_stats(d: &Path) -> Value {
     json!({"count": count, "size": size})
 }
 
-/// JSON 顶层键数缓存的内存上限（Python `_JSON_COUNT_LIMIT = 64 * 1024 * 1024`）。
-const _JSON_COUNT_LIMIT: u64 = 64 * 1024 * 1024;
-/// 计数备忘录条目上限（Python：超过 32 全清）。
-const _JSON_COUNT_MEMO_MAX: usize = 32;
-
-/// Python 模块级 `_json_count_memo: Dict[(str, mtime, size), int]` 对位。
-type _JsonCountMemo = HashMap<(String, Option<SystemTime>, u64), i64>;
-
-static _JSON_COUNT_MEMO: LazyLock<Mutex<_JsonCountMemo>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
-
-fn memo_lock() -> std::sync::MutexGuard<'static, _JsonCountMemo> {
-    _JSON_COUNT_MEMO.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-/// 在 text[start..] 处解析一个 JSON 值，返回 (值, 消耗字节数)；Python 对位 `dec.raw_decode(text, i)`。
-fn json_raw_decode(text: &str, start: usize) -> Option<(Value, usize)> {
-    let de = serde_json::Deserializer::from_str(&text[start..]);
-    let mut stream = de.into_iter::<Value>();
-    let v = stream.next()?.ok()?;
-    Some((v, stream.byte_offset()))
-}
-
-/// 增量统计 JSON 顶层对象的键数（手写状态机，结构非法 → 0）。
-fn _count_top_level_keys(text: &str) -> i64 {
-    let b = text.as_bytes();
-    let n = b.len();
-    let skip_ws = |mut i: usize| -> usize {
-        while i < n && matches!(b[i], b' ' | b'\t' | b'\r' | b'\n') {
-            i += 1;
-        }
-        i
-    };
-    let mut i = skip_ws(0);
-    if i >= n || b[i] != b'{' {
-        return 0;
+fn _cache_stats() -> (Value, Value) {
+    let zero = || json!({"count": 0, "size": 0});
+    let db = cache_db_file();
+    if !db.exists() {
+        return (zero(), zero());
     }
-    i = skip_ws(i + 1);
-    let mut count: i64 = 0;
-    while i < n {
-        match b[i] {
-            b'}' => return count,
-            b',' => {
-                i = skip_ws(i + 1);
-            }
-            b'"' => {
-                let (_, consumed) = match json_raw_decode(text, i) {
-                    Some(x) => x,
-                    None => return 0,
-                };
-                i = skip_ws(i + consumed);
-                if i >= n || b[i] != b':' {
-                    return 0;
-                }
-                // 值（raw_decode 起点 = 冒号后的首个非空白处，consumed 相对该起点）
-                let vstart = skip_ws(i + 1);
-                let (_, consumed) = match json_raw_decode(text, vstart) {
-                    Some(x) => x,
-                    None => return 0,
-                };
-                count += 1;
-                i = skip_ws(vstart + consumed);
-            }
-            _ => return 0,
-        }
-    }
-    0
-}
-
-/// 单 JSON 缓存统计；count 为 -1 表示文件过大未解析条数。
-fn _json_stats(p: &Path) -> Value {
-    let st = match path_stat(p) {
-        Ok(st) => st,
-        Err(_) => return json!({"count": 0, "size": 0}),
-    };
-    let size = st.len();
-    if size == 0 {
-        return json!({"count": 0, "size": 0});
-    }
-    if size > _JSON_COUNT_LIMIT {
-        return json!({"count": -1, "size": size});
-    }
-    let key = (p.to_string_lossy().into_owned(), st.modified().ok(), size);
-    let cached = {
-        let memo = memo_lock();
-        memo.get(&key).copied()
-    };
-    let cached = match cached {
-        Some(c) => c,
-        None => {
-            // Python: p.read_text(encoding="utf-8") 失败（OSError/ValueError）→ 0
-            let cached = fs::read_to_string(to_long_path(p))
-                .map(|t| _count_top_level_keys(&t))
-                .unwrap_or(0);
-            let mut memo = memo_lock();
-            if memo.len() > _JSON_COUNT_MEMO_MAX {
-                memo.clear();
-            }
-            memo.insert(key, cached);
-            cached
-        }
-    };
-    json!({"count": cached, "size": size})
-}
-
-/// 合并两个缓存统计；count=-1（过大未解析）保持 -1。
-fn _sum_stats(a: Value, b: Value) -> Value {
-    let ac = a["count"].as_i64().unwrap_or(0);
-    let bc = b["count"].as_i64().unwrap_or(0);
-    let count = if ac < 0 || bc < 0 { -1 } else { ac + bc };
-    json!({
-        "count": count,
-        "size": a["size"].as_i64().unwrap_or(0) + b["size"].as_i64().unwrap_or(0),
+    with_db(&db, CACHE_SCHEMA, true, |conn| {
+        let (c1, s1): (i64, i64) = conn.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(octet_length(path_key) + octet_length(resolution)
+             + octet_length(codec) + octet_length(audio_codec) + 24), 0) FROM probe_cache",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let (c2, s2): (i64, i64) = conn.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(octet_length(cache_key) + octet_length(fp)
+             + octet_length(meta_json) + octet_length(key_ts_json)), 0) FROM probe_kf_cache",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let (sc, ss): (i64, i64) = conn.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(octet_length(path_key) + octet_length(mode)
+             + octet_length(windows_json) + 16), 0) FROM similar_cache",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        Ok((
+            json!({"count": c1 + c2, "size": s1 + s2}),
+            json!({"count": sc, "size": ss}),
+        ))
     })
+    .unwrap_or_else(|_| (zero(), zero()))
 }
 
-/// 缓存清理页统计：已处理/失效记录 + 四类缓存的条数与体积。
+/// 缓存清理页统计：已处理/失效记录 + 缓存条数与体积。
 pub fn workspace_stats() -> Value {
     let rec = reconcile_history();
+    let (probe, similar) = _cache_stats();
     json!({
         "ok": true,
         "history_count": rec["total"].clone(),
         "missing_count": rec["missing"].clone(),
         "thumb": _dir_stats(&thumb_dir()),
-        "nfo": _dir_stats(&nfo_dir()),
-        "probe": _sum_stats(_json_stats(&probe_cache_file()),
-                            _json_stats(&probe_kf_cache_file())),
-        "similar": _json_stats(&similar_cache_file()),
+        "probe": probe,
+        "similar": similar,
     })
 }
 
@@ -658,58 +568,6 @@ pub fn workspace_stats() -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn temp_file_for(tag: &str) -> PathBuf {
-        let uniq = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        std::env::temp_dir().join(format!(
-            "hammy_svc_unit_{tag}_{}_{}",
-            std::process::id(),
-            uniq
-        ))
-    }
-
-    /// _count_top_level_keys：嵌套/转义/尾逗号/非法输入。
-    #[test]
-    fn count_top_level_keys_cases() {
-        assert_eq!(_count_top_level_keys(""), 0);
-        assert_eq!(_count_top_level_keys("[]"), 0);
-        assert_eq!(_count_top_level_keys("{}"), 0);
-        assert_eq!(_count_top_level_keys(" {\"a\": 1} "), 1);
-        assert_eq!(
-            _count_top_level_keys(r#"{"a": 1, "b\\": {"c": 2}, "d": [1, {"e": 3}]}"#),
-            3
-        );
-        // 尾逗号：Python 状态机在 ',' 后遇 '}' 返回已计数
-        assert_eq!(_count_top_level_keys("{\"a\": 1,}"), 1);
-        assert_eq!(_count_top_level_keys("{\"a\": 1"), 0);
-        assert_eq!(_count_top_level_keys("{\"a\" 1}"), 0);
-        assert_eq!(_count_top_level_keys("not json"), 0);
-        assert_eq!(_count_top_level_keys("{\"a\": oops}"), 0);
-    }
-
-    /// _json_stats 计数备忘录：同文件同签名复用缓存；文件变化后重算。
-    #[test]
-    fn json_stats_memo() {
-        let p = temp_file_for("json_memo");
-        fs::write(&p, r#"{"a": 1, "b": 2}"#).unwrap();
-        assert_eq!(_json_stats(&p), json!({"count": 2, "size": 16}));
-        assert_eq!(_json_stats(&p), json!({"count": 2, "size": 16}));
-        // 内容变化（size 变化 → 键变化）→ 重算
-        fs::write(&p, r#"{"a": 1}"#).unwrap();
-        assert_eq!(_json_stats(&p), json!({"count": 1, "size": 8}));
-        // 空文件 / 缺失
-        fs::write(&p, "").unwrap();
-        assert_eq!(_json_stats(&p), json!({"count": 0, "size": 0}));
-        let absent = temp_file_for("json_memo_absent");
-        assert_eq!(_json_stats(&absent), json!({"count": 0, "size": 0}));
-        // 损坏文件：解析失败 → count 0（10 字节避开 (path, mtime, size) 备忘录在粗粒度 mtime 下的同键碰撞）
-        fs::write(&p, "not a json").unwrap();
-        assert_eq!(_json_stats(&p)["count"], json!(0));
-        let _ = fs::remove_file(&p);
-    }
 
     /// os.path.splitdrive（python 3.14 探针参考值）。
     #[test]

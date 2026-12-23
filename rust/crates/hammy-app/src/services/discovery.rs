@@ -8,7 +8,7 @@ use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, RwLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::UNIX_EPOCH;
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
@@ -28,9 +28,10 @@ use crate::services::constants::{
     PROBE_POOL_WORKERS, PROBE_TIMEOUT, THUMB_LRU_MAX, THUMB_MAX_SIDE, THUMB_TIMEOUT,
 };
 use crate::services::env::{ffmpeg_exe, ffprobe_exe};
-use crate::services::workspace_paths::{probe_cache_file, stable_id, thumb_path};
+use crate::services::sqlite_util::{with_db, with_db_tx, CACHE_SCHEMA};
+use crate::services::workspace_paths::{cache_db_file, stable_id, thumb_path};
 use crate::services::workspace_store::{
-    get_history_by_id, load_history, load_manifest, read_json, write_json,
+    get_history_by_id, load_history, load_history_paths, load_manifest,
 };
 
 // ═══ 通用小工具 ════════════════════════════════════════════════
@@ -57,14 +58,6 @@ fn stat_mtime_size(p: &Path) -> (i64, u64) {
     path_stat(p).map(|md| md_mtime_size(&md)).unwrap_or((0, 0))
 }
 
-/// Python `time.time()` 对位（epoch 起秒，f64）。
-fn epoch_secs_f64() -> f64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs_f64())
-        .unwrap_or(0.0)
-}
-
 /// Python 真值判断对位（`bool(value)`）：None/false/0/空串/空容器为假。
 fn py_truthy(v: Option<&Value>) -> bool {
     match v {
@@ -88,11 +81,6 @@ fn py_display(v: &Value) -> String {
         Value::Null => "None".to_string(),
         _ => String::new(),
     }
-}
-
-/// Python `ent.get(k) == 数值` 对位：None/字符串/bool 不等，int/float 数值相等。
-fn num_eq(v: Option<&Value>, target: f64) -> bool {
-    v.and_then(Value::as_f64).is_some_and(|f| f == target)
 }
 
 // ═══ 视频发现 ══════════════════════════════════════════════════
@@ -371,7 +359,17 @@ fn _build_history_path_index() -> (HashSet<String>, HashSet<String>, HashMap<Str
 
 /// Python 对位 `processed_paths`：已处理视频路径集合（normcase）。
 pub fn processed_paths() -> HashSet<String> {
-    let (done, _, _) = _build_history_path_index();
+    let mut done = HashSet::new();
+    for (_, status, orig_p, new_p) in load_history_paths() {
+        if status == "ok" || status == "skipped" {
+            if !new_p.is_empty() {
+                done.insert(_norm(&new_p));
+            }
+            if status == "skipped" && !orig_p.is_empty() {
+                done.insert(_norm(&orig_p));
+            }
+        }
+    }
     done
 }
 
@@ -516,162 +514,117 @@ fn run_capture(cmd: &[String], timeout: f64) -> Result<(Option<i32>, Option<Vec<
     Ok((code, stdout))
 }
 
-// ═══ 探针缓存 ══════════════════════════════════════════════════
+// ═══ 探针缓存（SQLite cache.db probe_cache 表） ═════════════════
 
-/// 探针内存缓存态（Python `_probe_mem/_probe_loaded/_probe_dirty/_probe_last_flush`
-/// 四个模块级变量对位，同受一把锁保护）。
-#[derive(Default)]
-struct ProbeState {
-    mem: HashMap<String, Value>, // normcase 路径 → 条目
-    loaded: bool,
-    dirty: bool,
-    last_flush: f64,
-    epoch: u64, // 清空代次
-}
-
-static PROBE: LazyLock<Mutex<ProbeState>> = LazyLock::new(|| Mutex::new(ProbeState::default()));
-static PROBE_LOAD_LOCK: Mutex<()> = Mutex::new(()); // 首次加载串行
-
-fn probe_lock() -> MutexGuard<'static, ProbeState> {
-    PROBE.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-/// 探针缓存攒批落盘防抖（Python `flush_probe_cache` 默认参 debounce=1.5 对位）。
-const PROBE_FLUSH_DEBOUNCE: f64 = 1.5;
-
-/// Python 对位 `probe_video`：探针元数据子集——先读缓存（mtime+size 校验），
-/// 未命中真探针并写回。
+/// 探针元数据子集：先读缓存（mtime+size 校验），未命中真探针并写回。
 pub fn probe_video(path: &str) -> Value {
     let key = _norm(path);
-    // stat 失败（OSError）→ (0, 0)，继续走缓存比对（Python 同款）
     let (mtime, size) = stat_mtime_size(Path::new(path));
-    if !probe_lock().loaded {
-        let _load_guard = PROBE_LOAD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let epoch = {
-            let st = probe_lock();
-            (!st.loaded).then_some(st.epoch)
-        };
-        if let Some(epoch) = epoch {
-            // read_json(PROBE_CACHE_FILE, {}) 后 merge 进内存（Python dict.update 对位）；
-            // 非 object 的损坏形态 Python 会抛 TypeError，此处宽松为空
-            let disk = read_json(&probe_cache_file(), json!({}));
-            let mut st = probe_lock();
-            if !st.loaded {
-                if st.epoch == epoch {
-                    if let Value::Object(m) = disk {
-                        st.mem.extend(m);
-                    }
-                }
-                st.loaded = true;
+    let db = cache_db_file();
+    if db.exists() {
+        let hit = with_db(&db, CACHE_SCHEMA, true, |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT mtime, size, duration, resolution, codec, audio_codec, has_audio
+                 FROM probe_cache WHERE path_key = ?1",
+            )?;
+            let mut rows = stmt.query([&key])?;
+            let Some(r) = rows.next()? else {
+                return Ok(None);
+            };
+            let rm: i64 = r.get(0)?;
+            let rs: u64 = r.get::<_, i64>(1)?.max(0) as u64;
+            let dur: i64 = r.get(2)?;
+            if rm == mtime && rs == size && dur != 0 {
+                let mut out = Map::new();
+                out.insert("duration".to_string(), json!(dur));
+                out.insert("size".to_string(), json!(rs));
+                out.insert("resolution".to_string(), json!(r.get::<_, String>(3)?));
+                out.insert("codec".to_string(), json!(r.get::<_, String>(4)?));
+                out.insert("audio_codec".to_string(), json!(r.get::<_, String>(5)?));
+                out.insert("has_audio".to_string(), json!(r.get::<_, i64>(6)? != 0));
+                return Ok(Some(Value::Object(out)));
             }
-        }
-    }
-    {
-        let st = probe_lock();
-        // 命中条件：mtime+size 相等 且 duration 真值
-        let hit = st.mem.get(&key).is_some_and(|ent| {
-            num_eq(ent.get("mtime"), mtime as f64)
-                && num_eq(ent.get("size"), size as f64)
-                && py_truthy(ent.get("duration"))
+            Ok(None)
         });
-        if hit {
-            let ent = st.mem.get(&key).unwrap();
-            // Python `{k: ent.get(k) for k in (...)}` 对位：键序一致、缺失键 → null
-            let mut out = Map::new();
-            for k in [
-                "duration",
-                "size",
-                "resolution",
-                "codec",
-                "audio_codec",
-                "has_audio",
-            ] {
-                out.insert(k.to_string(), ent.get(k).cloned().unwrap_or(Value::Null));
-            }
-            return Value::Object(out);
+        if let Ok(Some(v)) = hit {
+            return v;
         }
     }
+
     let info = _ffprobe_video(path);
     if matches!(&info, Value::Object(o) if !o.is_empty()) {
-        // `entry = {"mtime": mtime, "size": size, **info}` 对位：内层 "size"
-        // （ffprobe format.size）覆盖外层占位值，键位置保留在插入序 2
-        let mut entry = Map::new();
-        entry.insert("mtime".to_string(), json!(mtime));
-        entry.insert("size".to_string(), json!(size));
-        if let Value::Object(im) = &info {
-            for (k, v) in im {
-                entry.insert(k.clone(), v.clone());
-            }
-        }
-        let mut st = probe_lock();
-        st.mem.insert(key, Value::Object(entry));
-        st.dirty = true;
+        let dur = safe_int(info.get("duration").unwrap_or(&Value::Null), 0);
+        let res = info
+            .get("resolution")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let codec = info
+            .get("codec")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let acodec = info
+            .get("audio_codec")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let has_audio = i64::from(
+            info.get("has_audio")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+        );
+        let _ = with_db_tx(&db, CACHE_SCHEMA, true, |tx| {
+            tx.execute(
+                "INSERT OR REPLACE INTO probe_cache (
+                    path_key, mtime, size, duration, resolution, codec, audio_codec, has_audio
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                rusqlite::params![key, mtime, size as i64, dur, res, codec, acodec, has_audio],
+            )?;
+            Ok(())
+        });
     }
     info
 }
 
-/// Python 对位 `flush_probe_cache(force=False, debounce=1.5)`（默认防抖 1.5s）。
-pub fn flush_probe_cache(force: bool) -> io::Result<()> {
-    flush_probe_cache_debounced(force, PROBE_FLUSH_DEBOUNCE)
-}
-
-/// `flush_probe_cache` 全参对位：快照锁内拷贝、锁外写盘（Python `dict(_probe_mem)`
-/// 语义——json.dump 期间不持锁遍历原 dict）。不 dirty 时直接返回（不写盘）。
-pub fn flush_probe_cache_debounced(force: bool, debounce: f64) -> io::Result<()> {
-    let now = epoch_secs_f64();
-    let snapshot = {
-        let mut st = probe_lock();
-        if !st.dirty {
-            return Ok(());
-        }
-        if !force && now - st.last_flush < debounce {
-            return Ok(());
-        }
-        let snapshot: Map<String, Value> =
-            st.mem.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-        st.dirty = false;
-        st.last_flush = now;
-        snapshot
-    };
-    write_json(&probe_cache_file(), &Value::Object(snapshot))
-}
-
-/// Python 对位 `prune_probe_cache(paths)`：剔除不在 keep 集合中的内存条目并强制
-/// 落盘。未加载（本进程未碰过探针）时不动（Python `if not _probe_loaded: return`
-/// 对位）。
+/// 剔除不在 keep 集合中的 probe_cache 条目。
 pub fn prune_probe_cache(paths: &[String]) -> io::Result<()> {
-    if !probe_lock().loaded {
+    let db = cache_db_file();
+    if !db.exists() {
         return Ok(());
     }
     let keep: HashSet<String> = paths.iter().map(|p| _norm(p)).collect();
-    {
-        let mut st = probe_lock();
-        let stale: Vec<String> = st
-            .mem
-            .keys()
-            .filter(|k| !keep.contains(*k))
-            .cloned()
-            .collect();
-        for k in &stale {
-            st.mem.remove(k);
-        }
+    with_db_tx(&db, CACHE_SCHEMA, true, |tx| {
+        let stale: Vec<String> = {
+            let mut stmt = tx.prepare("SELECT path_key FROM probe_cache")?;
+            let res = stmt
+                .query_map([], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+                .into_iter()
+                .filter(|k| !keep.contains(k))
+                .collect();
+            res
+        };
         if !stale.is_empty() {
-            st.dirty = true;
+            let mut del = tx.prepare("DELETE FROM probe_cache WHERE path_key = ?1")?;
+            for k in &stale {
+                del.execute([k])?;
+            }
         }
-    }
-    flush_probe_cache_debounced(true, PROBE_FLUSH_DEBOUNCE)
+        Ok(())
+    })
 }
 
-/// Python 对位 `clear_probe_cache`：清空内存条目，磁盘文件一并删除
-/// （`PROBE_CACHE_FILE.unlink(missing_ok=True)` 对位）。
+/// 清空探针缓存表。
 pub fn clear_probe_cache() {
-    {
-        let mut st = probe_lock();
-        st.mem.clear();
-        st.dirty = false;
-        st.epoch = st.epoch.wrapping_add(1);
+    let db = cache_db_file();
+    if !db.exists() {
+        return;
     }
-    let _ = fs::remove_file(to_long_path(probe_cache_file()));
+    let _ = with_db_tx(&db, CACHE_SCHEMA, true, |tx| {
+        tx.execute("DELETE FROM probe_cache", [])?;
+        Ok(())
+    });
 }
 
 /// Python 对位 `_ffprobe_video`：ffprobe 获取视频元数据子集。
@@ -1229,13 +1182,10 @@ pub fn scan_all() -> Value {
 
 // ═══ 测试辅助 ══════════════════════════════════════════════════
 
-/// 【测试辅助】清空进程内缓存态（探针缓存/缩略图 LRU/runner 注入）。
+/// 【测试辅助】清空进程内缓存态（缩略图 LRU/runner 注入/DB 初始化追踪）。
 #[doc(hidden)]
 pub fn reset_state_for_tests() {
-    {
-        let mut st = probe_lock();
-        *st = ProbeState::default();
-    }
+    crate::services::sqlite_util::reset_db_tracking_for_tests();
     {
         let mut lru = thumb_lru_lock();
         lru.map.clear();
@@ -1820,169 +1770,57 @@ mod tests {
     }
 
     #[test]
-    fn probe_cache_flush_reload_and_entry_shape() {
+    fn probe_cache_persist_reload_and_prune() {
         let e = setup("probe_flush");
-        let v = e.tree.join("v.mp4");
-        let vstr = touch(&v, b"hello");
-        set_mtime(&v, 1_700_000_000);
-
-        let m = install_probe_mock(vec![Ok(Some(probe_json("12.5", "0.500000", "5")))]);
-        pin_root(&e);
-        let _ = probe_video(&vstr);
-        assert_eq!(m.call_count(), 1);
-
-        // flush 落盘：条目键序 = Python {"mtime","size",**info}（size 被内层覆盖）
-        pin_root(&e);
-        flush_probe_cache(true).unwrap();
-        pin_root(&e);
-        let cache_file = probe_cache_file();
-        assert!(cache_file.exists());
-        let key = _norm(&vstr);
-        let disk = read_json(&cache_file, json!({}));
-        let ent = &disk[&key];
-        assert_eq!(
-            keys(ent),
-            vec![
-                "mtime",
-                "size",
-                "duration",
-                "resolution",
-                "codec",
-                "audio_codec",
-                "has_audio",
-            ]
-        );
-        assert_eq!(ent["mtime"], json!(1_700_000_000i64));
-        assert_eq!(ent["size"], json!(5));
-        assert_eq!(ent["duration"], json!(12));
-        assert_eq!(ent["has_audio"], json!(true));
-
-        // 模拟新进程：内存清空 → 从磁盘加载 → 命中且不再探针
-        reset_state_for_tests();
-        let m2 = install_probe_mock(vec![]); // 若误探针会吃到空输出（解析失败 → {}）
-        pin_root(&e);
-        let info = probe_video(&vstr);
-        assert_eq!(m2.call_count(), 0, "应命中磁盘缓存而非真探针");
-        assert_eq!(info["duration"], json!(12));
-
-        // 磁盘加载后 mtime 失效仍然生效
-        set_mtime(&v, 1_701_000_000);
-        pin_root(&e);
-        let info = probe_video(&vstr);
-        assert_eq!(m2.call_count(), 1);
-        assert_eq!(info, json!({}), "空输出解析失败 → 空结果");
-    }
-
-    /// probe 条目的 size 覆盖语义：`{"mtime", "size", **info}` 中内层
-    /// ffprobe format.size 覆盖外层 stat 占位值（同名键、值域不同）。
-    #[test]
-    fn probe_entry_size_overwritten_by_ffprobe_size() {
-        let e = setup("probe_size");
-        let v = e.tree.join("b.mp4");
-        let vstr = touch(&v, b"012345678"); // stat 9 字节
-        set_mtime(&v, 1_700_123_456);
-
-        let _m = install_probe_mock(vec![Ok(Some(probe_json("9.9", "0", "1000")))]);
-        pin_root(&e);
-        let _ = probe_video(&vstr);
-        pin_root(&e);
-        flush_probe_cache(true).unwrap();
-        pin_root(&e);
-        let key = _norm(&vstr);
-        let disk = read_json(&probe_cache_file(), json!({}));
-        let ent = &disk[&key];
-        assert_eq!(ent["size"], json!(1000), "ffprobe size 覆盖 stat size（9）");
-        assert_eq!(ent["mtime"], json!(1_700_123_456i64));
-        assert_eq!(ent["duration"], json!(9)); // int(float("9.9"))
-    }
-
-    #[test]
-    fn probe_cache_flush_debounce() {
-        let e = setup("probe_debounce");
-        let v1 = touch(&e.tree.join("a.mp4"), b"aaa");
-        let v2 = touch(&e.tree.join("b.mp4"), b"bbb");
+        let v1 = touch(&e.tree.join("v.mp4"), b"hello");
+        let v2 = touch(&e.tree.join("b.mp4"), b"world");
         set_mtime(Path::new(&v1), 1_700_000_000);
         set_mtime(Path::new(&v2), 1_700_000_001);
-        let _m = install_probe_mock(vec![
-            Ok(Some(probe_json("1.5", "0", "3"))),
-            Ok(Some(probe_json("2.5", "0", "3"))),
-        ]);
-        // 首次 flush：last_flush=0 → 通过防抖 → 落盘
-        pin_root(&e);
-        let _ = probe_video(&v1);
-        pin_root(&e);
-        flush_probe_cache(false).unwrap();
-        pin_root(&e);
-        let cache_file = probe_cache_file(); // 路径捕获一次（本测试自己的 ws）
-        let snap1 = read_json(&cache_file, json!({}));
-        assert!(snap1.as_object().unwrap().contains_key(&_norm(&v1)));
 
-        // 再探 b.mp4（dirty）→ 把 last_flush 拨到当前 → 非强制 flush 被防抖跳过
-        pin_root(&e);
-        let _ = probe_video(&v2);
-        probe_lock().last_flush = epoch_secs_f64();
-        pin_root(&e);
-        flush_probe_cache(false).unwrap();
-        let snap2 = read_json(&cache_file, json!({}));
-        assert_eq!(snap1, snap2, "防抖窗口内不应落盘");
-        assert!(!snap2.as_object().unwrap().contains_key(&_norm(&v2)));
-
-        // 强制 flush → 立即落盘
-        pin_root(&e);
-        flush_probe_cache(true).unwrap();
-        let snap3 = read_json(&cache_file, json!({}));
-        assert!(snap3.as_object().unwrap().contains_key(&_norm(&v2)));
-    }
-
-    #[test]
-    fn probe_cache_prune_and_clear() {
-        let e = setup("probe_prune");
-        let v1 = touch(&e.tree.join("a.mp4"), b"aaa");
-        let v2 = touch(&e.tree.join("b.mp4"), b"bbb");
-        set_mtime(Path::new(&v1), 1_700_000_000);
-        set_mtime(Path::new(&v2), 1_700_000_001);
         let m = install_probe_mock(vec![
-            Ok(Some(probe_json("1.5", "0", "3"))),
-            Ok(Some(probe_json("2.5", "0", "3"))),
+            Ok(Some(probe_json("12.5", "0.500000", "5"))),
+            Ok(Some(probe_json("9.9", "0", "1000"))),
         ]);
         pin_root(&e);
-        let cache_file = probe_cache_file(); // 路径捕获一次（本测试自己的 ws）
-        pin_root(&e);
-        let _ = probe_video(&v1);
-        pin_root(&e);
-        let _ = probe_video(&v2);
-        pin_root(&e);
-        flush_probe_cache(true).unwrap();
+        let i1 = probe_video(&v1);
+        let i2 = probe_video(&v2);
         assert_eq!(m.call_count(), 2);
+        assert_eq!(i2["size"], json!(1000));
+        assert_eq!(i2["duration"], json!(9));
+        let db = cache_db_file();
+        assert!(db.exists());
 
-        // prune 保留 v2 → v1 被剔除并强制落盘
+        // 模拟新进程：重置 DB 初始化追踪 → 命中缓存且不再探针
+        reset_state_for_tests();
+        let m2 = install_probe_mock(vec![]);
+        pin_root(&e);
+        let info = probe_video(&v1);
+        assert_eq!(m2.call_count(), 0, "应命中 SQLite 缓存而非真探针");
+        assert_eq!(info, i1);
+
+        // mtime 失效
+        set_mtime(Path::new(&v1), 1_701_000_000);
+        pin_root(&e);
+        let info = probe_video(&v1);
+        assert_eq!(m2.call_count(), 1);
+        assert_eq!(info, json!({}));
+
+        // prune 保留 v2 → v1 剔除
         pin_root(&e);
         prune_probe_cache(std::slice::from_ref(&v2)).unwrap();
-        let disk = read_json(&cache_file, json!({}));
-        assert!(!disk.as_object().unwrap().contains_key(&_norm(&v1)));
-        assert!(disk.as_object().unwrap().contains_key(&_norm(&v2)));
+        let count: i64 = with_db(&db, CACHE_SCHEMA, true, |conn| {
+            conn.query_row("SELECT COUNT(*) FROM probe_cache", [], |r| r.get(0))
+        })
+        .unwrap();
+        assert_eq!(count, 1);
 
-        // 未加载（新进程态）→ prune 空转：不读不写
-        reset_state_for_tests();
-        let text_before = fs::read_to_string(&cache_file).unwrap();
-        pin_root(&e);
-        prune_probe_cache(&[]).unwrap();
-        assert_eq!(
-            fs::read_to_string(&cache_file).unwrap(),
-            text_before,
-            "未加载时 prune 不落盘"
-        );
-
-        // clear：内存与磁盘一并清空（先重装 mock 重新探针）
-        let _m2 = install_probe_mock(vec![Ok(Some(probe_json("1.5", "0", "3")))]);
-        pin_root(&e);
-        let _ = probe_video(&v1);
-        pin_root(&e);
+        // clear 清空表
         clear_probe_cache();
-        assert!(!cache_file.exists(), "clear 后磁盘文件应删除");
-        let st = probe_lock();
-        assert!(st.mem.is_empty());
-        assert!(!st.dirty);
+        let count_after: i64 = with_db(&db, CACHE_SCHEMA, true, |conn| {
+            conn.query_row("SELECT COUNT(*) FROM probe_cache", [], |r| r.get(0))
+        })
+        .unwrap();
+        assert_eq!(count_after, 0);
     }
 
     #[test]
@@ -1993,23 +1831,18 @@ mod tests {
         pin_root(&e);
         let info = probe_video(&vstr);
         assert_eq!(info, json!({}));
-        // 失败结果不入缓存：dirty 恒 false → flush 不写盘
-        pin_root(&e);
-        flush_probe_cache(true).unwrap();
-        assert!(!probe_cache_file().exists());
+        assert!(!cache_db_file().exists());
     }
 
     #[test]
     fn probe_video_timeout_not_cached() {
         let e = setup("probe_timeout");
         let vstr = touch(&e.tree.join("v.mp4"), b"x");
-        let _m = install_probe_mock(vec![Ok(None)]); // Python TimeoutExpired 对位
+        let _m = install_probe_mock(vec![Ok(None)]);
         pin_root(&e);
         let info = probe_video(&vstr);
         assert_eq!(info, json!({}));
-        pin_root(&e);
-        flush_probe_cache(true).unwrap();
-        assert!(!probe_cache_file().exists());
+        assert!(!cache_db_file().exists());
     }
 
     #[test]
@@ -2021,9 +1854,7 @@ mod tests {
         let info = probe_video(&vstr);
         set_probe_runner_for_tests(None);
         assert_eq!(info, json!({}));
-        pin_root(&e);
-        flush_probe_cache(true).unwrap();
-        assert!(!probe_cache_file().exists());
+        assert!(!cache_db_file().exists());
     }
 
     #[test]
@@ -2034,9 +1865,7 @@ mod tests {
         pin_root(&e);
         let info = probe_video(&vstr);
         assert_eq!(info, json!({}));
-        pin_root(&e);
-        flush_probe_cache(true).unwrap();
-        assert!(!probe_cache_file().exists());
+        assert!(!cache_db_file().exists());
     }
 
     /// 无音频流：audio_codec ""、has_audio false。

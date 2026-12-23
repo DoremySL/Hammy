@@ -11,7 +11,6 @@ from .env import SEP_INDENT, logger
 from .utils import retry_hint, print_summary
 from .naming import rename_video, build_new_stem
 from .video import probe_and_extract_keyframes
-from .nfo import write_nfo
 from .ai import analyze_frames, is_context_error
 from .stats import PipelineStats, _AI_FAILURE_THRESHOLD, _CIRCUIT_WINDOW_SEC
 from .collector import VideoCollector
@@ -300,7 +299,6 @@ class AIWorker:
                  task_queue: "queue.Queue[Optional[TaskContext]]",
                  stop_event: threading.Event,
                  on_file_done: Optional[OnFileDone] = None,
-                 nfo_namer: Optional[Callable[[str], str]] = None,
                  slot_id: Optional[int] = None,
                  term_recall=None,
                  llama_gate: Optional[Callable[[], bool]] = None):
@@ -312,8 +310,6 @@ class AIWorker:
         self._on_file_done = on_file_done
         # AI 前置就绪门：首个任务前阻塞等待，失败停止整批
         self.llama_gate = llama_gate
-        # 可选 NFO 目标命名函数（缓存模式防同 stem 冲突）
-        self._nfo_namer = nfo_namer
         self.slot_id = slot_id   # llama 集成时 worker i → slot i，两轮同槽命中缓存
         # off 档也下发：仅注入 tagger 置顶条目
         self.term_recall = term_recall
@@ -342,14 +338,6 @@ class AIWorker:
         name = Path(vp).name
         final_stem = build_new_stem(vp, info, title, self.config)
         new_path, status = rename_video(vp, final_stem, self.config)
-
-        if status in ("ok", "skipped"):
-            # 缓存模式：唯一命名防同 stem 覆盖
-            nfo_name = self._nfo_namer(vp) if self._nfo_namer else None
-            write_nfo(video_path=new_path, title=title, plot=plot,
-                       tags=tags, info=info, original_name=name,
-                       target_dir=self.config.nfo_target_dir,
-                       nfo_name=nfo_name, status=status)
 
         self.stats.inc(status)
         if status == "error":
@@ -504,7 +492,6 @@ class BatchPipeline:
     def __init__(self, paths: List[str], config: Config, client: OpenAIClient,
                  stop_event: threading.Event,
                  on_file_done: Optional[OnFileDone] = None,
-                 nfo_namer: Optional[Callable[[str], str]] = None,
                  term_recall=None,
                  aux_stages: Optional[Set[str]] = None,
                  aux_workers: Optional[List[Any]] = None,
@@ -515,7 +502,6 @@ class BatchPipeline:
         self.client = client
         self.stop_event = stop_event
         self.on_file_done = on_file_done
-        self.nfo_namer = nfo_namer
         self.term_recall = term_recall
         self.llama_gate = llama_gate
         self.aux_stages = set(aux_stages or ())
@@ -669,7 +655,7 @@ class BatchPipeline:
             logger.warning(f"[RAG] 槽位数({slots})少于 AI 并发({self.config.ai_workers})，"
                            f"同槽视频将交替覆盖缓存，两轮同槽收益下降")
         workers = [AIWorker(self.client, self.config, stats, ready_queue, self.stop_event,
-                            on_file_done=self.on_file_done, nfo_namer=self.nfo_namer,
+                            on_file_done=self.on_file_done,
                             slot_id=slot_ids[i], term_recall=self.term_recall,
                             llama_gate=self.llama_gate)
                    for i in range(self.config.ai_workers)]

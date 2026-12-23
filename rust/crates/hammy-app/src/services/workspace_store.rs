@@ -1,5 +1,4 @@
-//! workspace_store — JSON 原子读写 + History 缓存/批量落盘 + Manifest CRUD
-//!（Python `gui_app/workspace_store.py` 对位；全局 [`JSON_LOCK`] 串行化，NO_WRITE 哨兵跳过写盘）。
+//! workspace_store — JSON 原子读写 + Manifest CRUD + History SQLite 存储。
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
@@ -13,47 +12,27 @@ use serde_json::{json, Map, Value};
 
 use hammy_engine::utils::{normcase_normpath, path_exists, path_stat, to_long_path};
 
+use crate::services::sqlite_util::{
+    connect_db, reset_db_tracking_for_tests, with_db, with_db_tx, WORKSPACE_SCHEMA,
+};
 use crate::services::workspace_paths::{
-    history_file, manifest_file, nfo_dir, probe_kf_cache_file, thumb_dir, workspace_root,
+    cache_db_file, manifest_file, thumb_dir, workspace_db_file, workspace_root,
 };
 
 // ═══ 全局状态 ══════════════════════════════════════════════════
 
-/// 全局互斥锁：串行化所有 JSON 读写（Python `_lock = threading.RLock()` 对位）。
 static JSON_LOCK: Mutex<()> = Mutex::new(());
-/// 复合操作锁：跨多个读-改-写步骤持有（Python service 层 `with _lock` 对位）。
-/// 锁序固定 STORE_LOCK → JSON_LOCK；可重入语义经 `*_inner` 变体实现。
 static STORE_LOCK: Mutex<()> = Mutex::new(());
 
-/// read_json_cached 的进程内缓存：{路径: ((mtime, size), 解析结果)}。
 type ReadCache = HashMap<String, (Option<(SystemTime, u64)>, Value)>;
 static READ_CACHE: LazyLock<Mutex<ReadCache>> = LazyLock::new(|| Mutex::new(HashMap::new()));
-
-/// History 进程内缓存（按 mtime 失效）+ 批量落盘状态；Python `_hist_cache/_hist_mtime/_batch_mode/_batch_dirty` 对位。
-struct HistState {
-    cache: Option<Value>,
-    mtime: Option<SystemTime>,
-    batch_mode: bool,
-    batch_dirty: bool,
-}
-static HIST: Mutex<HistState> = Mutex::new(HistState {
-    cache: None,
-    mtime: None,
-    batch_mode: false,
-    batch_dirty: false,
-});
 
 fn json_lock() -> MutexGuard<'static, ()> {
     JSON_LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// 复合操作锁（workspace_service 多步骤序列化用；勿在持 JSON_LOCK 时获取）。
 pub fn store_lock() -> MutexGuard<'static, ()> {
     STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-fn hist_lock() -> MutexGuard<'static, HistState> {
-    HIST.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 fn read_cache_lock() -> MutexGuard<'static, ReadCache> {
@@ -67,14 +46,6 @@ pub enum Mutate {
     Modified,
     /// 跳过写盘，`update_json` 直接返回读到的当前值。
     NoWrite,
-}
-
-/// Python 对位 `dict.get(k)`：缺失与 JSON null 都视为 None。
-fn py_get<'a>(v: &'a Value, k: &str) -> Option<&'a Value> {
-    match v.get(k) {
-        None | Some(Value::Null) => None,
-        x => x,
-    }
 }
 
 /// 把 `v` 就地 coerce 成 object（非 object 时替换为 default）；是否写盘由 mutator 返回值决定。
@@ -119,19 +90,15 @@ fn _backup_corrupt_json(path: &Path) {
 
 // ═══ 初始化 ════════════════════════════════════════════════════
 
-/// 首次运行时创建 _workspace 目录结构。
+/// 首次运行时创建 _workspace 目录结构与数据库表。
 pub fn ensure_workspace() -> io::Result<()> {
     fs::create_dir_all(to_long_path(workspace_root()))?;
     fs::create_dir_all(to_long_path(thumb_dir()))?;
-    fs::create_dir_all(to_long_path(nfo_dir()))?;
     if !path_exists(manifest_file()) {
         write_json(&manifest_file(), &_default_manifest())?;
     }
-    if !path_exists(history_file()) {
-        write_json(&history_file(), &json!({"entries": []}))?;
-    }
-    // 关键帧探针缓存：加载到引擎进程内（失败/首次运行均为空）
-    hammy_engine::video::init_probe_cache(&probe_kf_cache_file().to_string_lossy());
+    let _ = connect_db(&workspace_db_file(), WORKSPACE_SCHEMA, false)?;
+    hammy_engine::video::init_probe_cache(&cache_db_file().to_string_lossy());
     Ok(())
 }
 
@@ -449,193 +416,336 @@ pub fn clear_sources() -> io::Result<Value> {
     Ok(load_manifest())
 }
 
-// ═══ History：每个视频的改名记录 + 标签 ════════════════════════
+// ═══ History：每个视频的改名记录 + 标签（SQLite） ═════════════
 
-fn _current_history_mtime() -> Option<SystemTime> {
-    path_stat(history_file())
-        .ok()
-        .and_then(|md| md.modified().ok())
+fn _val_str(v: Option<&Value>) -> String {
+    match v {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(s)) => s.clone(),
+        Some(other) => other.to_string(),
+    }
 }
 
-/// 读取 history 到进程内缓存；磁盘 mtime 未变则直接复用缓存（Python 返回活对象，Rust 返回快照）。须持 [`JSON_LOCK`]。
-fn _load_history_locked() -> Value {
-    _ensure_history_loaded_locked();
-    hist_lock()
-        .cache
-        .clone()
-        .unwrap_or_else(|| json!({"entries": []}))
+fn _val_f64(v: Option<&Value>) -> f64 {
+    match v {
+        Some(Value::Number(n)) => n.as_f64().unwrap_or(0.0),
+        Some(Value::Bool(b)) => f64::from(i32::from(*b)),
+        Some(Value::String(s)) => s.parse::<f64>().unwrap_or(0.0),
+        _ => 0.0,
+    }
 }
 
-/// 须持 [`JSON_LOCK`]；确保 history 缓存新鲜（缓存命中时零克隆）。
-fn _ensure_history_loaded_locked() {
-    let mtime = _current_history_mtime();
-    {
-        let h = hist_lock();
-        if h.cache.is_some() && h.mtime == mtime {
-            return;
+fn _val_i64(v: Option<&Value>) -> i64 {
+    match v {
+        Some(Value::Number(n)) => n
+            .as_i64()
+            .unwrap_or_else(|| n.as_f64().unwrap_or(0.0) as i64),
+        Some(Value::Bool(b)) => i64::from(*b),
+        Some(Value::String(s)) => s.parse::<i64>().unwrap_or(0),
+        _ => 0,
+    }
+}
+
+fn _num_json(v: f64) -> Value {
+    if v.is_finite() && v.fract() == 0.0 && v >= (i64::MIN as f64) && v < (i64::MAX as f64) {
+        json!(v as i64)
+    } else {
+        json!(v)
+    }
+}
+
+fn _row_to_entry(
+    id: String,
+    original_path: String,
+    new_path: String,
+    original_name: String,
+    new_name: String,
+    status: String,
+    title: String,
+    plot: String,
+    thumb_time: String,
+    duration: f64,
+    size: i64,
+    resolution: String,
+    codec: String,
+    processed_at: f64,
+    tags: Vec<String>,
+) -> Value {
+    let mut entry = json!({
+        "id": id,
+        "original_path": original_path,
+        "new_path": new_path,
+        "original_name": original_name,
+        "new_name": new_name,
+        "status": status,
+        "title": title,
+        "plot": plot,
+        "tags": tags,
+        "info": {
+            "duration": _num_json(duration),
+            "size": size,
+            "resolution": resolution,
+            "codec": codec,
+        },
+        "processed_at": _num_json(processed_at),
+    });
+    if !thumb_time.is_empty() {
+        entry["thumb_time"] = json!(thumb_time);
+    }
+    entry
+}
+
+fn _upsert_entry_tx(tx: &rusqlite::Transaction<'_>, entry: &Value) -> rusqlite::Result<()> {
+    let vid = _val_str(entry.get("id"));
+    let orig = _val_str(entry.get("original_path"));
+    let info = entry.get("info").and_then(Value::as_object);
+    let nfo_xml = if let Some(v) = entry.get("nfo_xml") {
+        _val_str(Some(v))
+    } else {
+        tx.query_row(
+            "SELECT nfo_xml FROM history WHERE id = ?1 AND original_path = ?2",
+            rusqlite::params![vid, orig],
+            |r| r.get::<_, String>(0),
+        )
+        .unwrap_or_default()
+    };
+
+    tx.execute(
+        "INSERT OR REPLACE INTO history (
+            id, original_path, new_path, original_name, new_name,
+            status, title, plot, thumb_time, duration, size,
+            resolution, codec, processed_at, nfo_xml
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+        rusqlite::params![
+            vid,
+            orig,
+            _val_str(entry.get("new_path")),
+            _val_str(entry.get("original_name")),
+            _val_str(entry.get("new_name")),
+            _val_str(entry.get("status")),
+            _val_str(entry.get("title")),
+            _val_str(entry.get("plot")),
+            _val_str(entry.get("thumb_time")),
+            _val_f64(info.and_then(|m| m.get("duration"))),
+            _val_i64(info.and_then(|m| m.get("size"))),
+            _val_str(info.and_then(|m| m.get("resolution"))),
+            _val_str(info.and_then(|m| m.get("codec"))),
+            _val_f64(entry.get("processed_at")),
+            nfo_xml,
+        ],
+    )?;
+
+    if let Some(tags) = entry.get("tags").and_then(Value::as_array) {
+        if !tags.is_empty() {
+            let mut stmt = tx.prepare(
+                "INSERT INTO history_tags (id, original_path, pos, tag) VALUES (?1, ?2, ?3, ?4)",
+            )?;
+            for (i, t) in tags.iter().enumerate() {
+                let tag_s = _val_str(Some(t));
+                stmt.execute(rusqlite::params![vid, orig, i as i64, tag_s])?;
+            }
         }
     }
-    let mut data = read_json(&history_file(), json!({"entries": []}));
-    if !(data.is_object() && data.get("entries").is_some_and(Value::is_array)) {
-        data = json!({"entries": []});
-    }
-    let mut h = hist_lock();
-    h.cache = Some(data.clone());
-    h.mtime = mtime;
+    Ok(())
 }
 
 pub fn load_history() -> Value {
-    let _g = json_lock();
-    _load_history_locked()
+    let db = workspace_db_file();
+    let entries = with_db(&db, WORKSPACE_SCHEMA, false, |conn| {
+        let mut tag_map: HashMap<(String, String), Vec<String>> = HashMap::new();
+        {
+            let mut tstmt =
+                conn.prepare("SELECT id, original_path, tag FROM history_tags ORDER BY pos ASC")?;
+            let mut trows = tstmt.query([])?;
+            while let Some(r) = trows.next()? {
+                let k = (r.get::<_, String>(0)?, r.get::<_, String>(1)?);
+                tag_map.entry(k).or_default().push(r.get::<_, String>(2)?);
+            }
+        }
+        let mut stmt = conn.prepare(
+            "SELECT id, original_path, new_path, original_name, new_name, status,
+                    title, plot, thumb_time, duration, size, resolution, codec, processed_at
+             FROM history ORDER BY rowid ASC",
+        )?;
+        let mut rows = stmt.query([])?;
+        let mut out = Vec::new();
+        while let Some(r) = rows.next()? {
+            let id: String = r.get(0)?;
+            let orig: String = r.get(1)?;
+            let tags = tag_map
+                .remove(&(id.clone(), orig.clone()))
+                .unwrap_or_default();
+            out.push(_row_to_entry(
+                id,
+                orig,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+                r.get(6)?,
+                r.get(7)?,
+                r.get(8)?,
+                r.get(9)?,
+                r.get(10)?,
+                r.get(11)?,
+                r.get(12)?,
+                r.get(13)?,
+                tags,
+            ));
+        }
+        Ok(out)
+    })
+    .unwrap_or_default();
+    json!({"entries": entries})
 }
 
-/// 须持 [`JSON_LOCK`]。
-fn _save_history_locked(data: &Value) -> io::Result<()> {
-    write_json_locked(&history_file(), data)?;
-    let mut h = hist_lock();
-    h.cache = Some(data.clone());
-    h.mtime = _current_history_mtime();
-    Ok(())
+/// 仅读取 (id, status, original_path, new_path)，供路径索引/去重判重。
+pub fn load_history_paths() -> Vec<(String, String, String, String)> {
+    let db = workspace_db_file();
+    if !db.exists() {
+        return Vec::new();
+    }
+    with_db(&db, WORKSPACE_SCHEMA, false, |conn| {
+        let mut stmt =
+            conn.prepare("SELECT id, status, original_path, new_path FROM history")?;
+        let rows = stmt.query_map([], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })?;
+        rows.collect()
+    })
+    .unwrap_or_default()
 }
 
 pub fn save_history(data: &Value) -> io::Result<()> {
-    let _g = store_lock();
-    save_history_inner(data)
-}
-
-pub(crate) fn save_history_inner(data: &Value) -> io::Result<()> {
-    let _g = json_lock();
-    _save_history_locked(data)
-}
-
-/// 进入批量处理模式：append_history_entry 只更新内存缓存，延迟到 flush_batch 落盘。
-pub fn begin_batch() {
-    let _g = store_lock();
-    begin_batch_inner();
-}
-
-fn begin_batch_inner() {
-    let _g = json_lock();
-    _load_history_locked(); // 预热缓存
-    let mut h = hist_lock();
-    h.batch_mode = true;
-    h.batch_dirty = false;
-}
-
-/// 结束批量模式并把累积的 history 变更一次性原子落盘（`keep_mode=true` 落盘后仍保持批量模式）。
-pub fn flush_batch(keep_mode: bool) -> io::Result<()> {
-    let _g = store_lock();
-    flush_batch_inner(keep_mode)
-}
-
-fn flush_batch_inner(keep_mode: bool) -> io::Result<()> {
-    let _g = json_lock();
-    let (dirty, cached) = {
-        let mut h = hist_lock();
-        let dirty = h.batch_dirty;
-        if !keep_mode {
-            h.batch_mode = false;
-        }
-        h.batch_dirty = false;
-        (dirty, h.cache.clone())
-    };
-    if dirty {
-        if let Some(cached) = cached {
-            _save_history_locked(&cached)?;
-        }
-    }
-    Ok(())
-}
-
-/// 追加一条处理记录（去重：同 id+original_path 覆盖；缓存上原地 retain+push）。
-pub fn append_history_entry(entry: &Value) -> io::Result<()> {
-    let _g = store_lock();
-    append_history_entry_inner(entry)
-}
-
-fn append_history_entry_inner(entry: &Value) -> io::Result<()> {
-    let _g = json_lock();
-    _ensure_history_loaded_locked(); // 确保缓存已载（免克隆）
-    let key = (py_get(entry, "id"), py_get(entry, "original_path"));
-    let batch_mode;
-    {
-        let mut h = hist_lock();
-        batch_mode = h.batch_mode;
-        let Some(cache) = h.cache.as_mut() else {
-            return Ok(()); // 不可达：_load_history_locked 必置 Some
-        };
-        if let Some(obj) = cache.as_object_mut() {
-            match obj.get_mut("entries").and_then(Value::as_array_mut) {
-                Some(arr) => {
-                    arr.retain(|e| (py_get(e, "id"), py_get(e, "original_path")) != key);
-                    arr.push(entry.clone());
-                }
-                // entries 缺失/非数组：整键替换为新单条数组
-                None => {
-                    obj.insert("entries".to_string(), Value::Array(vec![entry.clone()]));
-                }
-            }
-        }
-        if batch_mode {
-            h.batch_dirty = true;
-        }
-    }
-    if !batch_mode {
-        let data = hist_lock().cache.clone().unwrap_or_default();
-        _save_history_locked(&data)?;
-    }
-    Ok(())
-}
-
-/// 按 id 查找 history 记录（首个命中；锁内直查缓存，仅克隆命中单条）。
-pub fn get_history_by_id(vid: &str) -> Option<Value> {
-    let _g = json_lock();
-    _ensure_history_loaded_locked();
-    let h = hist_lock();
-    h.cache
-        .as_ref()?
+    let entries = data
         .get("entries")
         .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .find(|e| matches!(py_get(e, "id"), Some(Value::String(s)) if s == vid))
         .cloned()
+        .unwrap_or_default();
+    with_db_tx(&workspace_db_file(), WORKSPACE_SCHEMA, false, |tx| {
+        tx.execute("DELETE FROM history", [])?;
+        for entry in &entries {
+            _upsert_entry_tx(tx, entry)?;
+        }
+        Ok(())
+    })
 }
 
-/// 删除指定 id 的 history 记录（还原后调用）。
-pub fn remove_history_by_id(vid: &str) -> io::Result<()> {
-    let _g = store_lock();
-    remove_history_by_id_inner(vid)
+/// 写入或覆盖一条处理记录（主键 id + original_path）。
+pub fn append_history_entry(entry: &Value) -> io::Result<()> {
+    with_db_tx(&workspace_db_file(), WORKSPACE_SCHEMA, false, |tx| {
+        _upsert_entry_tx(tx, entry)
+    })
 }
 
-pub(crate) fn remove_history_by_id_inner(vid: &str) -> io::Result<()> {
-    let _g = json_lock();
-    let mut h = _load_history_locked();
-    if let Some(obj) = h.as_object_mut() {
-        let kept: Vec<Value> = obj
-            .get("entries")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter(|e| !matches!(py_get(e, "id"), Some(Value::String(s)) if s == vid))
-            .cloned()
-            .collect();
-        obj.insert("entries".to_string(), Value::Array(kept));
+/// 按 id 查找 history 记录（首个命中）。
+pub fn get_history_by_id(vid: &str) -> Option<Value> {
+    let db = workspace_db_file();
+    with_db(&db, WORKSPACE_SCHEMA, false, |conn| {
+        let mut stmt = conn.prepare(
+            "SELECT id, original_path, new_path, original_name, new_name, status,
+                    title, plot, thumb_time, duration, size, resolution, codec, processed_at
+             FROM history WHERE id = ?1 LIMIT 1",
+        )?;
+        let mut rows = stmt.query([vid])?;
+        let Some(r) = rows.next()? else {
+            return Ok(None);
+        };
+        let id: String = r.get(0)?;
+        let orig: String = r.get(1)?;
+        let mut tstmt = conn.prepare(
+            "SELECT tag FROM history_tags WHERE id = ?1 AND original_path = ?2 ORDER BY pos ASC",
+        )?;
+        let tags: Vec<String> = tstmt
+            .query_map(rusqlite::params![id, orig], |tr| tr.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(Some(_row_to_entry(
+            id,
+            orig,
+            r.get(2)?,
+            r.get(3)?,
+            r.get(4)?,
+            r.get(5)?,
+            r.get(6)?,
+            r.get(7)?,
+            r.get(8)?,
+            r.get(9)?,
+            r.get(10)?,
+            r.get(11)?,
+            r.get(12)?,
+            r.get(13)?,
+            tags,
+        )))
+    })
+    .ok()
+    .flatten()
+}
+
+/// 读取导出 NFO 所需字段 (original_path, new_path, nfo_xml)。
+pub fn get_history_export_info(vid: &str) -> Option<(String, String, String)> {
+    let db = workspace_db_file();
+    if !db.exists() {
+        return None;
     }
-    _save_history_locked(&h)
+    with_db(&db, WORKSPACE_SCHEMA, false, |conn| {
+        let mut stmt = conn.prepare(
+            "SELECT original_path, new_path, nfo_xml FROM history WHERE id = ?1 LIMIT 1",
+        )?;
+        let mut rows = stmt.query([vid])?;
+        match rows.next()? {
+            Some(r) => Ok(Some((r.get(0)?, r.get(1)?, r.get(2)?))),
+            None => Ok(None),
+        }
+    })
+    .ok()
+    .flatten()
+}
+
+/// 读取指定视频的 NFO XML；不存在返回空串。
+pub fn get_history_nfo(vid: &str) -> String {
+    let db = workspace_db_file();
+    if !db.exists() {
+        return String::new();
+    }
+    with_db(&db, WORKSPACE_SCHEMA, false, |conn| {
+        let mut stmt = conn.prepare("SELECT nfo_xml FROM history WHERE id = ?1 LIMIT 1")?;
+        let mut rows = stmt.query([vid])?;
+        match rows.next()? {
+            Some(r) => r.get(0),
+            None => Ok(String::new()),
+        }
+    })
+    .unwrap_or_default()
+}
+
+/// 删除指定 id 的 history 记录。
+pub fn remove_history_by_id(vid: &str) -> io::Result<()> {
+    with_db_tx(&workspace_db_file(), WORKSPACE_SCHEMA, false, |tx| {
+        tx.execute("DELETE FROM history WHERE id = ?1", [vid])?;
+        Ok(())
+    })
+}
+
+/// 按 (id, original_path) 批量删除 history 记录。
+pub fn remove_history_by_keys(keys: &[(String, String)]) -> io::Result<()> {
+    if keys.is_empty() {
+        return Ok(());
+    }
+    with_db_tx(&workspace_db_file(), WORKSPACE_SCHEMA, false, |tx| {
+        let mut stmt =
+            tx.prepare("DELETE FROM history WHERE id = ?1 AND original_path = ?2")?;
+        for (id, orig) in keys {
+            stmt.execute(rusqlite::params![id, orig])?;
+        }
+        Ok(())
+    })
 }
 
 // ═══ 测试辅助 ══════════════════════════════════════════════════
 
-/// 【测试辅助】重置进程内缓存与批量状态。
+/// 【测试辅助】重置进程内缓存。
 #[doc(hidden)]
 pub fn reset_for_tests() {
-    {
-        let mut h = hist_lock();
-        h.cache = None;
-        h.mtime = None;
-        h.batch_mode = false;
-        h.batch_dirty = false;
-    }
     read_cache_lock().clear();
+    reset_db_tracking_for_tests();
 }
