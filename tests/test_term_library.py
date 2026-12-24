@@ -259,19 +259,29 @@ class TestTaggerInjection(unittest.TestCase):
                                {"name": "not_in_lib", "score": 0.6}]}
 
     def test_injection_split(self):
-        hits, q = tagger.tagger_injection(self.ENTRY, self.LIB, 15)
+        hits, gen_hits = tagger.tagger_injection(self.ENTRY, self.LIB, 15)
         self.assertEqual([h["keyword"] for h in hits], ["灵梦", "东方"])
-        self.assertEqual(q, "school_uniform 制服")
+        self.assertEqual([g["keyword"] for g in gen_hits], ["制服"])
 
     def test_injection_c_truncated_after_filter(self):
-        hits, q = tagger.tagger_injection(self.ENTRY, self.LIB, 0)
-        self.assertEqual(q, "")
+        hits, gen_hits = tagger.tagger_injection(self.ENTRY, self.LIB, 0)
+        self.assertEqual(gen_hits, [])
         self.assertEqual(len(hits), 2)
 
-    def test_injection_lib_none_degrades(self):
-        hits, q = tagger.tagger_injection(self.ENTRY, None, 15)
+    def test_injection_disabled_groups(self):
+        hits, gen_hits = tagger.tagger_injection(
+            self.ENTRY, self.LIB, 15, disabled_groups={"Hammy-tagger"})
         self.assertEqual(hits, [])
-        self.assertIn("hakurei_reimu", q)
+        self.assertEqual([g["keyword"] for g in gen_hits], ["制服"])
+        hits2, gen_hits2 = tagger.tagger_injection(
+            self.ENTRY, self.LIB, 15, disabled_groups={"Hammy-tagger-G"})
+        self.assertEqual([h["keyword"] for h in hits2], ["灵梦", "东方"])
+        self.assertEqual(gen_hits2, [])
+
+    def test_injection_lib_none_empty(self):
+        hits, gen_hits = tagger.tagger_injection(self.ENTRY, None, 15)
+        self.assertEqual(hits, [])
+        self.assertEqual(gen_hits, [])
 
 
 if __name__ == "__main__":

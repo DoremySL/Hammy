@@ -227,8 +227,9 @@ class PipelineRunner:
     # ── 扩展功能上下文注入 ──
 
     def _build_tagger_meta_map(self, paths: List[str],
-                               tcfg: Dict[str, Any]) -> Dict[str, tuple]:
-        """构建 tagger 注入上下文：vp → (A 组优先条目, C 段查询词)。"""
+                               tcfg: Dict[str, Any],
+                               disabled_groups=()) -> Dict[str, tuple]:
+        """构建 tagger 注入上下文：vp → (A 组置顶条目, C 组 General 条目)。"""
         if not tcfg.get("enabled", False):
             return {}
         from .tagger import load_tagger_map, load_term_library_map, tagger_injection
@@ -243,9 +244,9 @@ class PipelineRunner:
             entry = tags_store.get(stable_id(vp))
             if not entry:
                 continue
-            hits, q = tagger_injection(entry, lib, gen_n)
-            if hits or q:
-                result[vp] = (hits, q)
+            hits, gen_hits = tagger_injection(entry, lib, gen_n, disabled_groups)
+            if hits or gen_hits:
+                result[vp] = (hits, gen_hits)
         return result
 
     def _build_transcribe_meta_map(self, paths: List[str], wcfg: Dict[str, Any],
@@ -440,6 +441,9 @@ class PipelineRunner:
                                         f"本次跳过标签推理，重命名不受影响")
                         tagger_active = False
 
+                pt = prompts.load_term_library()
+                pt_disabled = set(pt["disabled_groups"])
+
                 aux_workers: List[Any] = []
                 aux_stages: set = set()
                 prefill: Dict[str, Dict[str, Any]] = {}
@@ -458,13 +462,15 @@ class PipelineRunner:
                     aux_workers.append(TaggerInjectWorker(
                         self._stop, _log_cb, threshold=threshold,
                         general_count=max(0, safe_get(tcfg, "general_count", 15)),
-                        save_fn=tagger_mod.save_tag_results))
+                        save_fn=tagger_mod.save_tag_results,
+                        disabled_groups=pt_disabled))
                     aux_stages.add("tagger")
 
                 # 已有结果的复用上下文（prefill），其余视频由 aux worker 交付
-                for vp, pair in self._build_tagger_meta_map(paths, tcfg).items():
+                for vp, pair in self._build_tagger_meta_map(
+                        paths, tcfg, disabled_groups=pt_disabled).items():
                     prefill.setdefault(vp, {})["tagger_hits"] = pair[0]
-                    prefill.setdefault(vp, {})["literal_meta"] = pair[1]
+                    prefill.setdefault(vp, {})["tagger_general_hits"] = pair[1]
                 for vp, block in self._build_transcribe_meta_map(
                         paths, wcfg, engine_cfg.prompt_language).items():
                     prefill.setdefault(vp, {})["extra_meta"] = block
@@ -492,9 +498,7 @@ class PipelineRunner:
                         return
                     _llama_vram_warning(_log_cb)
                 try:
-                    pt = prompts.load_term_library()
                     # 停用组过滤：黑名单命中组的条目不进入检索（"" 为默认分组）
-                    pt_disabled = set(pt["disabled_groups"])
                     pt_items = [it for it in pt["items"] if it["group"] not in pt_disabled]
                     pt_skipped = len(pt["items"]) - len(pt_items)
                     dense = None

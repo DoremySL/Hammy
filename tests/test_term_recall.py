@@ -214,12 +214,28 @@ class TestMergedInjection(unittest.TestCase):
         self.assertLess(section.index("- 视觉确认"), section.index("- 海边"))
 
     def test_tagger_hits_only_when_off(self):
-        # 检索关闭时 tagger 条目仍注入（不依赖检索开关）
+        # 检索关闭时 tagger 条目仍注入（不依赖检索开关），tail_hits 不注入
         tr = TermRecall(ITEMS, mode="off")
-        section, kws = tr.merged_injection({"filename": "制服"},
-                                           [{"keyword": "视觉确认", "description": ""}])
+        section, kws = tr.merged_injection(
+            {"filename": "制服"},
+            [{"keyword": "视觉确认", "description": ""}],
+            tail_hits=[{"keyword": "女仆头饰", "description": ""}],
+        )
         self.assertEqual(kws, ["视觉确认"])
         self.assertIn("视觉确认", section)
+
+    def test_tail_hits_priority_and_exact(self):
+        items = [{"keyword": "海边", "description": ""},
+                 {"keyword": "女仆", "description": ""}]
+        tr = _on(items=items, top_k=3)
+        _, kws = tr.merged_injection(
+            {"filename": "【海边】"},
+            [{"keyword": "灵梦", "description": ""}],
+            tail_hits=[{"keyword": "女仆头饰", "description": ""},
+                       {"keyword": "海边", "description": ""},
+                       {"keyword": "猫耳", "description": ""}],
+        )
+        self.assertEqual(kws, ["灵梦", "海边", "女仆头饰"])
 
 
 class TestSections(unittest.TestCase):

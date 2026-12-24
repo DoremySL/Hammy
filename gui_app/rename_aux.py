@@ -2,7 +2,7 @@
 import queue
 import threading
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, Iterable, List, Optional
 
 from batch_rename.env import logger
 from .workspace_paths import stable_id
@@ -90,17 +90,19 @@ class TaggerInjectWorker:
     """Tagger 集成辅助阶段：消费 tagger_queue，常驻引擎流式推理。"""
 
     stage_key = "tagger"
-    _PIPE_DEPTH = 2  # 已 send 未收结果上限（与手动分析一致）
+    _PIPE_DEPTH = 4  # 已 send 未收结果上限
 
     def __init__(self, stop_event: threading.Event,
                  on_log: Callable[[str, str], None],
                  threshold: float, general_count: int,
-                 save_fn: Callable[[Dict[str, Any]], None]):
+                 save_fn: Callable[[Dict[str, Any]], None],
+                 disabled_groups: Iterable[str] = ()):
         self.stop_event = stop_event
         self.on_log = on_log
         self.threshold = threshold
         self.general_count = max(0, int(general_count))
         self.save_fn = save_fn
+        self.disabled_groups = frozenset(disabled_groups)
 
     def run(self, pipeline) -> None:
         q = pipeline.tagger_queue
@@ -121,7 +123,7 @@ class TaggerInjectWorker:
                 start_failed = stream is None
             while not self.stop_event.is_set():
                 try:
-                    ctx = q.get(timeout=0.5)
+                    ctx = q.get(timeout=0.03 if sent else 0.5)
                 except queue.Empty:
                     # 队列空等时照常收已就绪结果，防与 aux 额度互等成环
                     if stream is not None:
@@ -196,7 +198,8 @@ class TaggerInjectWorker:
                     return
                 self._record(vr, sent, results, lib, tagger_mod)
             if not stream.send({"index": ctx.index, "name": name,
-                                "frames": [f.b64 for f in tagger_mod.per_point_frames(ctx.frames)]}):
+                                "frames": [f.b64 for f in tagger_mod.per_point_frames(ctx.frames)],
+                                "pretrimmed": True}):
                 return
             sent[ctx.index] = (ctx, vid, name)
         except Exception as e:
@@ -228,8 +231,8 @@ class TaggerInjectWorker:
         if vr.get("category"):
             entry["category"] = str(vr["category"])
         results[vid] = entry
-        ctx.tagger_hits, ctx.literal_meta = tagger_mod.tagger_injection(
-            entry, lib, self.general_count)
+        ctx.tagger_hits, ctx.tagger_general_hits = tagger_mod.tagger_injection(
+            entry, lib, self.general_count, self.disabled_groups)
         ctx.complete_stage(self.stage_key)
 
     def _mark(self, ctx, results, vid: Optional[str], error: str) -> None:

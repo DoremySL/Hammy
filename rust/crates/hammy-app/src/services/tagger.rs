@@ -1,13 +1,13 @@
 //! tagger — Hammy Tagger 辅助分类标签（Python `gui_app/tagger.py` 全量对位；
 //! 后段为 experimental.py tagger 命令编排对位；安装/GPU 锁与取消走 services::gates）。
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Read, Write};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc;
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, Condvar, LazyLock, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -59,6 +59,8 @@ pub const REPO_ID: &str = "DoremySL/Hammy-tagger-onnx";
 
 /// Python 对位 `TAG_THRESHOLD`。
 pub const TAG_THRESHOLD: f64 = 0.75;
+
+pub const TAGGER_MAX_SIDE: i64 = 672;
 
 /// Python 对位 `PRESET_TERMS_FILE`（模型仓库预设标签包，安装时导入词条检索）。
 pub const PRESET_TERMS_FILE: &str = "preset_terms.json";
@@ -290,11 +292,12 @@ pub fn load_term_library_map() -> Option<HashMap<String, TermLibEntry>> {
             if en.is_empty() || zh.is_empty() {
                 continue;
             }
-            if lib.contains_key(&en) {
+            let key = en.to_lowercase();
+            if lib.contains_key(&key) {
                 dup.push(en);
                 continue;
             }
-            lib.insert(en, TermLibEntry { zh, desc, group: grp });
+            lib.insert(key, TermLibEntry { zh, desc, group: grp });
         }
         if !lib.is_empty() {
             mapping = Some(lib);
@@ -844,8 +847,8 @@ pub fn remove_tagger() -> Value {
             return json!({"ok": false, "error": format!("删除失败: {e}")});
         }
     }
-    // Python: shutil.rmtree(TAGGER_CONFIG_FILE.parent, ignore_errors=True)
     if let Some(parent) = tagger_config_file().parent() {
+        crate::services::sqlite_util::remove_db_files(&parent.join("tagger.db"));
         let _ = force_rmtree(parent);
     }
     json!({
@@ -860,9 +863,8 @@ pub fn remove_tagger() -> Value {
 
 // ═══ 抽帧与推理（Python :337-357） ═════════════════════════════
 
-/// 基础采样配置（主设置页 video 段，LLM 与 Tagger 共用）；Python 对位 `video_sampling_config`。
+/// 手动 Tagger 抽帧配置：复用设置页点位数，长边固定 672。
 pub fn video_sampling_config() -> Config {
-    // Python: video = load_config().get("video") or {}——读取失败/损坏按空 dict
     let video = crate::services::config_store::load_config()
         .unwrap_or(Value::Null)
         .get("video")
@@ -873,8 +875,8 @@ pub fn video_sampling_config() -> Config {
     let get = |k: &str| obj.get(k).unwrap_or(&Value::Null);
     let mut cfg = Config {
         sampling_points: safe_int(get("sampling_points"), 11).max(1),
-        frames_per_point: safe_int(get("frames_per_point"), 2).max(1),
-        frame_max_side: safe_int(get("frame_max_side"), 672).max(64),
+        frames_per_point: 1,
+        frame_max_side: TAGGER_MAX_SIDE,
         ..Config::default()
     };
     cfg.validate();
@@ -929,23 +931,27 @@ pub type AnalyzeLogFn = Arc<dyn Fn(&str) + Send + Sync>;
 #[derive(Debug, Clone, PartialEq)]
 enum ServerLine {
     Ignore,
+    Ready,
     Log(String),
     Result(Value),
     Error(String),
 }
 
-/// Python 对位 `_read_stdout` 行解析：log/video_result/error 三分支 elif 链序（空串 log 为假，落 video_result）；其余 Ignore。
+/// stdout 行协议解析。
 fn parse_server_line(line: &str) -> ServerLine {
     let line = line.trim();
     if line.is_empty() {
         return ServerLine::Ignore;
     }
     let Ok(parsed) = serde_json::from_str::<Value>(line) else {
-        return ServerLine::Ignore; // Python json.JSONDecodeError → continue
+        return ServerLine::Ignore;
     };
     let Value::Object(m) = parsed else {
-        return ServerLine::Ignore; // Python 非 dict → continue
+        return ServerLine::Ignore;
     };
+    if truthy(m.get("ready")) {
+        return ServerLine::Ready;
+    }
     if truthy(m.get("log")) {
         return ServerLine::Log(m.get("log").map(value_to_str).unwrap_or_default());
     }
@@ -1045,6 +1051,7 @@ pub struct AnalyzeStream<'a> {
     /// Instant 单调钟等价）。
     deadline: Instant,
     result_rx: mpsc::Receiver<Option<Value>>,
+    ready: Arc<(Mutex<bool>, Condvar)>,
     err_tail: Arc<Mutex<VecDeque<String>>>,
     out_thread: Option<JoinHandle<()>>,
     err_thread: Option<JoinHandle<()>>,
@@ -1117,12 +1124,14 @@ impl<'a> AnalyzeStream<'a> {
         // Python: self._deadline = time.time() + _inference_timeout(video_count)
         let deadline = Instant::now() + Duration::from_secs_f64(inference_timeout(video_count));
         let (tx, rx) = mpsc::channel::<Option<Value>>();
+        let ready: Arc<(Mutex<bool>, Condvar)> = Arc::new((Mutex::new(false), Condvar::new()));
         let err_tail: Arc<Mutex<VecDeque<String>>> = Arc::new(Mutex::new(VecDeque::new()));
         let error: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
 
         // stdout 读线程：逐行解析协议；EOF 后投递 None 哨兵
         let out_thread = {
             let tx = tx;
+            let ready = Arc::clone(&ready);
             let error = Arc::clone(&error);
             std::thread::Builder::new()
                 .name("tagger-out-reader".to_string())
@@ -1130,23 +1139,30 @@ impl<'a> AnalyzeStream<'a> {
                     if let Some(r) = stdout {
                         pump_lines(r, |line| match parse_server_line(&line) {
                             ServerLine::Ignore => {}
+                            ServerLine::Ready => {
+                                let (lk, cv) = &*ready;
+                                *lk.lock().unwrap_or_else(|e| e.into_inner()) = true;
+                                cv.notify_all();
+                            }
                             ServerLine::Log(msg) => {
                                 if let Some(f) = &on_log {
-                                    // Python: try: self.on_log(...) except Exception: pass
                                     let _ = catch_unwind(AssertUnwindSafe(|| f(&msg)));
                                 }
                             }
                             ServerLine::Result(vr) => {
-                                if tx.send(Some(vr)).is_err() {
-                                    // 接收端已消失：停止投递（线程随 EOF 退出）
-                                }
+                                let _ = tx.send(Some(vr));
                             }
                             ServerLine::Error(msg) => {
                                 *error.lock().unwrap_or_else(|e| e.into_inner()) = msg;
                             }
                         });
                     }
-                    let _ = tx.send(None); // stdout EOF 哨兵
+                    {
+                        let (lk, cv) = &*ready;
+                        *lk.lock().unwrap_or_else(|e| e.into_inner()) = true;
+                        cv.notify_all();
+                    }
+                    let _ = tx.send(None);
                 })
                 .ok()
         };
@@ -1177,6 +1193,7 @@ impl<'a> AnalyzeStream<'a> {
             params_path,
             deadline,
             result_rx: rx,
+            ready,
             err_tail,
             out_thread,
             err_thread,
@@ -1258,19 +1275,56 @@ impl<'a> AnalyzeStream<'a> {
         }
     }
 
-    /// Python 对位 `try_next_result`：非阻塞版 next_result（无就绪结果返回 None 且不置位 broken）。
+    /// 等待分析子进程加载与预热就绪；停止/失败/超时返回 false。
+    pub fn wait_ready(&mut self, timeout_sec: f64) -> bool {
+        let end = self
+            .deadline
+            .min(Instant::now() + Duration::from_secs_f64(timeout_sec.max(0.0)));
+        let (lk, cv) = &*self.ready;
+        loop {
+            let guard = lk.lock().unwrap_or_else(|e| e.into_inner());
+            if *guard {
+                break;
+            }
+            let (guard, _) = cv
+                .wait_timeout(guard, Duration::from_millis(100))
+                .unwrap_or_else(|e| e.into_inner());
+            if *guard {
+                break;
+            }
+            drop(guard);
+            if self.stop.is_some_and(|s| s.is_cancelled()) {
+                self.broken = true;
+                return false;
+            }
+            if Instant::now() > end {
+                self.broken = true;
+                *self.error.lock().unwrap_or_else(|e| e.into_inner()) = "引擎启动超时".to_string();
+                terminate_child(&self.child, 3.0);
+                return false;
+            }
+        }
+        let has_err = !self.error.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+        if !child_alive(&self.child) || has_err {
+            self.broken = true;
+            return false;
+        }
+        true
+    }
+
+    /// 非阻塞版 next_result（无就绪结果返回 None 且不置位 broken）。
     pub fn try_next_result(&mut self) -> Option<Value> {
         if self.broken {
             return None;
         }
-        match self.result_rx.recv_timeout(Duration::from_millis(20)) {
+        match self.result_rx.try_recv() {
             Ok(Some(vr)) => Some(vr),
             Ok(None) => {
-                self.broken = true; // stdout EOF
+                self.broken = true;
                 None
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => None,
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
+            Err(mpsc::TryRecvError::Empty) => None,
+            Err(mpsc::TryRecvError::Disconnected) => {
                 self.broken = true;
                 None
             }
@@ -1396,6 +1450,7 @@ pub fn start_analyze_stream<'a>(
         "precision": precision,
         "char_threshold": tag_threshold,
         "ip_threshold": ip_threshold,
+        "general_threshold": tag_threshold,
     });
     match AnalyzeStream::new(&params, video_count, stop, on_log.clone()) {
         Ok(s) => Some(s),
@@ -1545,38 +1600,22 @@ pub fn load_tagger_map(vids: Option<&[String]>) -> Map<String, Value> {
     .unwrap_or_default()
 }
 
-/// 单个 tags entry → (置顶注入条目[分数序], C 段查询词)；Python 对位 `tagger_injection`
-///（A 组置顶、G 组查询词、库外丢弃；lib 缺失退化为原始英文名查询词）。
+/// 单个 tags entry → (A 组置顶条目, C 组 General 条目)，按分数降序并跳过停用分组。
 pub fn tagger_injection(
     entry: &Value,
-    lib: Option<&std::collections::HashMap<String, TermLibEntry>>,
+    lib: Option<&HashMap<String, TermLibEntry>>,
     gen_n: usize,
-) -> (Vec<hammy_engine::term_recall::TagItem>, String) {
+    disabled_groups: &HashSet<String>,
+) -> (
+    Vec<hammy_engine::term_recall::TagItem>,
+    Vec<hammy_engine::term_recall::TagItem>,
+) {
     use hammy_engine::term_recall::TagItem;
     let Some(lib) = lib else {
-        // Python: lib 为 None → 原始英文名查询词（G 组按 gen_n 截断）
-        let mut names: Vec<String> = Vec::new();
-        for key in SEC_KEYS.iter() {
-            let mut tags: Vec<Value> = entry
-                .get(*key)
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default();
-            if *key == "general_tags" {
-                tags.truncate(gen_n);
-            }
-            for t in &tags {
-                // Python: names += [str(t.get("name")) for t in tags if t.get("name")]
-                let name = py_or_str(t.get("name"));
-                if !name.is_empty() {
-                    names.push(name);
-                }
-            }
-        }
-        return (Vec::new(), names.join(" "));
+        return (Vec::new(), Vec::new());
     };
     let mut hits: Vec<(f64, TagItem)> = Vec::new();
-    let mut c_words: Vec<(f64, String, String)> = Vec::new();
+    let mut general_hits: Vec<(f64, TagItem)> = Vec::new();
     for key in SEC_KEYS.iter() {
         for t in entry
             .get(*key)
@@ -1585,47 +1624,37 @@ pub fn tagger_injection(
             .flatten()
         {
             let name = py_or_str(t.get("name"));
-            let Some(v) = lib.get(&name) else {
-                continue; // 白名单外丢弃
+            let Some(v) = lib.get(&name.to_lowercase()) else {
+                continue;
             };
-            // Python: score = -float(t.get("score") or 0)（缺失按 0 → 升序保序）
+            if disabled_groups.contains(&v.group) {
+                continue;
+            }
             let raw_score = match t.get("score") {
                 Some(Value::Number(n)) => n.as_f64().unwrap_or(0.0),
                 _ => 0.0,
             };
             let score = -raw_score;
+            let item = TagItem {
+                keyword: v.zh.clone(),
+                description: v.desc.clone(),
+                related: name,
+                group: v.group.clone(),
+            };
             if v.group == GROUP_CHAR_IP {
-                hits.push((
-                    score,
-                    TagItem {
-                        keyword: v.zh.clone(),
-                        description: v.desc.clone(),
-                        related: name,
-                        group: v.group.clone(),
-                    },
-                ));
+                hits.push((score, item));
             } else {
-                c_words.push((score, name, v.zh.clone()));
+                general_hits.push((score, item));
             }
         }
     }
-    // Python: hits.sort(key=lambda h: h[0])（稳定排序，同分保持 entry 顺序）
     hits.sort_by(|a, b| a.0.total_cmp(&b.0));
-    // Python: sorted(c_words)[:max(0, gen_n)] —— (score, en, zh) 元组序
-    c_words.sort_by(|a, b| {
-        a.0.total_cmp(&b.0)
-            .then_with(|| a.1.cmp(&b.1))
-            .then_with(|| a.2.cmp(&b.2))
-    });
-    c_words.truncate(gen_n);
-    // Python: " ".join(x for _, en, zh in ... for x in (en, zh) if x)
-    let query = c_words
-        .iter()
-        .flat_map(|(_, en, zh)| [en.as_str(), zh.as_str()])
-        .filter(|s| !s.is_empty())
-        .collect::<Vec<&str>>()
-        .join(" ");
-    (hits.into_iter().map(|(_, it)| it).collect(), query)
+    general_hits.sort_by(|a, b| a.0.total_cmp(&b.0));
+    general_hits.truncate(gen_n);
+    (
+        hits.into_iter().map(|(_, it)| it).collect(),
+        general_hits.into_iter().map(|(_, it)| it).collect(),
+    )
 }
 
 /// 将辅助分类标签结果合并保存到 tagger.db（失败条目不落盘）。
@@ -1805,13 +1834,26 @@ pub fn detect_ip_tags(items: &[(String, String)]) -> Value {
         Some(stop),
         Some(tagger_log()),
     ) else {
-        return tagger_engine_unavailable(items);
+        return tagger_engine_unavailable(items, "分析引擎启动失败");
     };
+    if !stream.wait_ready(120.0) {
+        let close_res = stream.close();
+        if stop.is_cancelled() {
+            push_log("  分析已停止", "warn");
+            return json!({"ok": false, "results": {}, "ok_count": 0, "total": total, "error": "已停止"});
+        }
+        let err_txt = close_res
+            .get("error")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("分析引擎启动失败");
+        return tagger_engine_unavailable(items, err_txt);
+    }
 
     // ── 抽帧流水线（线程池 + 有界背压 + send-ahead）──
     let frame_workers = total.clamp(1, 6);
     let max_pending = frame_workers * 4;
-    let pipe_depth = 2; // 已 send 未收结果上限
+    let pipe_depth = 4; // 已 send 未收结果上限
 
     let items: Arc<Vec<(String, String)>> = Arc::new(items.to_vec());
     let (job_tx, job_rx) = mpsc::channel::<usize>();
@@ -2175,7 +2217,7 @@ impl Pipeline<'_, '_> {
             }
         }
         // Python: stream.send({"index": i, "name": name, "frames": frames})
-        let item = json!({"index": idx as i64, "name": name, "frames": frames});
+        let item = json!({"index": idx as i64, "name": name, "frames": frames, "pretrimmed": true});
         if !self.stream.send(&item) {
             self.done += 1;
             self.results.insert(
@@ -2208,18 +2250,18 @@ fn sent_remove(sent: &mut HashMap<usize, (String, String)>, vi: i64) -> Option<(
     sent.remove(&(vi as usize))
 }
 
-/// 引擎启动失败；Python 对位 `_tagger_engine_unavailable`（不逐个抽帧，全部标记失败返回）。
-fn tagger_engine_unavailable(items: &[(String, String)]) -> Value {
+/// 引擎启动失败：不逐个抽帧。
+fn tagger_engine_unavailable(items: &[(String, String)], error: &str) -> Value {
     let total = items.len();
     let mut results = Map::new();
     for (vid, _) in items {
         results.insert(
             vid.clone(),
-            json!({"character_tags": [], "ip_tags": [], "error": "分析引擎启动失败"}),
+            json!({"character_tags": [], "ip_tags": [], "error": error}),
         );
     }
-    push_log("IP分析失败：分析引擎启动失败", "err");
-    json!({"ok": false, "results": results, "ok_count": 0, "total": total, "error": "分析引擎启动失败"})
+    push_log(&format!("IP分析失败：{}", trunc200(error)), "err");
+    json!({"ok": false, "results": results, "ok_count": 0, "total": total, "error": error})
 }
 
 /// General 标签展示/使用个数（存储为全量，截取在消费侧）；Python 对位 `_general_count`。
@@ -2257,12 +2299,11 @@ pub fn get_tagger_tags(video_id: &str) -> Value {
             None => arr,
             Some(lib) => arr
                 .into_iter()
-                .filter(|t| lib.contains_key(&py_or_str(t.get("name"))))
-                .map(|mut t| {
-                    let name = py_or_str(t.get("name"));
-                    t["zh"] = json!(lib[&name].zh);
-                    t["desc"] = json!(lib[&name].desc);
-                    t
+                .filter_map(|mut t| {
+                    let v = lib.get(&py_or_str(t.get("name")).to_lowercase())?;
+                    t["zh"] = json!(v.zh);
+                    t["desc"] = json!(v.desc);
+                    Some(t)
                 })
                 .collect(),
         };
@@ -2315,28 +2356,28 @@ pub fn get_tagger_all_tags() -> Value {
             let Some(arr) = data.get(group).and_then(Value::as_array) else {
                 continue;
             };
-            let arr_slice: &[Value] = if group == "general_tags" {
-                &arr[..gen_n.min(arr.len())]
-            } else {
-                arr
-            };
-            for t in arr_slice {
+            let mut taken = 0usize;
+            for t in arr {
                 let n = py_or_str(t.get("name"));
                 if n.is_empty() {
                     continue;
                 }
-                if let Some(lib) = &lib {
-                    if !lib.contains_key(&n) {
-                        continue;
+                let entry = lib.as_ref().and_then(|m| m.get(&n.to_lowercase()));
+                if lib.is_some() && entry.is_none() {
+                    continue;
+                }
+                if group == "general_tags" {
+                    if taken >= gen_n {
+                        break;
                     }
+                    taken += 1;
                 }
                 if !names.contains(&n) {
                     names.push(n.clone());
                 }
-                if let Some(lib) = &lib {
-                    let z = &lib[&n].zh;
-                    if !z.is_empty() && !names.contains(z) {
-                        names.push(z.clone());
+                if let Some(v) = entry {
+                    if !v.zh.is_empty() && !names.contains(&v.zh) {
+                        names.push(v.zh.clone());
                     }
                 }
             }
@@ -2687,20 +2728,30 @@ mod tests {
                 {"name": "not_in_lib", "score": 0.6},
             ],
         });
-        // A 组（角色/IP）置顶注入：分数降序
-        let (hits, q) = tagger_injection(&entry, Some(&lib), 15);
+        let empty_dg = HashSet::new();
+        let (hits, gen_hits) = tagger_injection(&entry, Some(&lib), 15, &empty_dg);
         let hit_kws: Vec<&str> = hits.iter().map(|h| h.keyword.as_str()).collect();
+        let gen_kws: Vec<&str> = gen_hits.iter().map(|h| h.keyword.as_str()).collect();
         assert_eq!(hit_kws, ["灵梦", "东方"]);
-        // G 组走查询词：英文名+中文名；库外词条丢弃
-        assert_eq!(q, "school_uniform 制服");
-        // gen_n 只截 C 段查询词，不影响置顶条目
-        let (hits, q) = tagger_injection(&entry, Some(&lib), 0);
-        assert_eq!(q, "");
+        assert_eq!(gen_kws, ["制服"]);
+
+        let (hits, gen_hits) = tagger_injection(&entry, Some(&lib), 0, &empty_dg);
+        assert!(gen_hits.is_empty());
         assert_eq!(hits.len(), 2);
-        // lib 缺失 → 原始英文名查询词（G 组按 gen_n 截断）、无置顶条目
-        let (hits, q) = tagger_injection(&entry, None, 15);
+
+        let dg_char = HashSet::from([GROUP_CHAR_IP.to_string()]);
+        let (hits, gen_hits) = tagger_injection(&entry, Some(&lib), 15, &dg_char);
         assert!(hits.is_empty());
-        assert!(q.contains("hakurei_reimu"));
+        assert_eq!(gen_hits.len(), 1);
+
+        let dg_gen = HashSet::from(["Hammy-tagger-G".to_string()]);
+        let (hits, gen_hits) = tagger_injection(&entry, Some(&lib), 15, &dg_gen);
+        assert_eq!(hits.len(), 2);
+        assert!(gen_hits.is_empty());
+
+        let (hits, gen_hits) = tagger_injection(&entry, None, 15, &empty_dg);
+        assert!(hits.is_empty());
+        assert!(gen_hits.is_empty());
     }
 
     /// load_term_library_map：读取 + 版本失效 + 组过滤 + 重复首见。
@@ -2866,17 +2917,12 @@ mod tests {
 
     // ── 抽帧参数构造 ──
 
-    /// video_sampling_config 直译：缺省 7/3/672 + 钳制。
     #[test]
     fn video_sampling_config_defaults() {
         let c = video_sampling_config();
         assert_eq!(c.sampling_points, 11);
-        assert_eq!(c.frames_per_point, 2);
-        assert_eq!(c.frame_max_side, 672);
-        // 显式配置读取 + 钳制（video_sampling_config 内 max(1,…)/max(64,…)）
-        let cfg_json = json!({"video": {"sampling_points": 0, "frames_per_point": 5,
-                                        "frame_max_side": 10}});
-        let _ = cfg_json; // 值域钳制已在 Config::validate 锁定，此处锁默认路径
+        assert_eq!(c.frames_per_point, 1);
+        assert_eq!(c.frame_max_side, TAGGER_MAX_SIDE);
     }
 
     /// per_point_frames：每点位取首个存活帧（-1 亦视为一个点位）。
@@ -3035,6 +3081,7 @@ mod tests {
             params_path: PathBuf::new(),
             deadline: Instant::now() + Duration::from_secs(3600),
             result_rx: rx,
+            ready: Arc::new((Mutex::new(true), Condvar::new())),
             err_tail: Arc::new(Mutex::new(VecDeque::new())),
             out_thread: None,
             err_thread: None,
@@ -3056,6 +3103,7 @@ mod tests {
         "    params = json.load(f)\n",
         "sys.stderr.write('启动日志 line1\\nline2\\n'); sys.stderr.flush()\n",
         "print(json.dumps({'log': 'server ready ' + params['precision']}), flush=True)\n",
+        "print(json.dumps({'ready': True}), flush=True)\n",
         "for line in sys.stdin:\n",
         "    line = line.strip()\n",
         "    if not line:\n",
@@ -3118,6 +3166,7 @@ mod tests {
         .expect("mock server spawn");
         let params_path = stream.params_path.clone();
         assert!(params_path.is_file());
+        assert!(stream.wait_ready(10.0));
 
         // send 两个请求
         assert!(stream.send(&json!({"index": 0, "name": "a.mp4", "frames": ["f0"]})));

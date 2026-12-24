@@ -93,7 +93,7 @@ fn bench_term_recall_recall() {
         let mut parts = std::collections::BTreeMap::new();
         parts.insert("filename".to_string(), q.clone());
         parts.insert("aux".to_string(), String::new());
-        hits += tr.merged_injection(&parts, &[]).1.len();
+        hits += tr.merged_injection(&parts, &[], &[]).1.len();
     }
     let ms = t.elapsed().as_secs_f64() * 1000.0;
     assert!(hits > 0);

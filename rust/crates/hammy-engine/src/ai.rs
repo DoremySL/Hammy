@@ -1328,7 +1328,7 @@ fn refine_round(
 
 // ═══ 主入口 ═════════════════════════════════════════════════════
 
-/// 调用 AI 分析关键帧；literal_meta 作字面召回查询词，tagger_hits 置顶注入；enhanced 追加第二轮向量召回修订。Python 对位 `analyze_frames`。
+/// 调用 AI 分析关键帧；注入 tagger 命中与字面召回，enhanced 追加第二轮向量修订。
 #[allow(clippy::too_many_arguments)]
 pub fn analyze_frames(
     client: Arc<dyn ChatTransport>,
@@ -1340,8 +1340,8 @@ pub fn analyze_frames(
     duration: f64,
     container_title: &str,
     extra_meta: &str,
-    literal_meta: Option<&str>,
     tagger_hits: &[TagItem],
+    tagger_general_hits: &[TagItem],
     slot_id: Option<i64>,
     term_recall: Option<&TermRecall>,
 ) -> AnalyzeResult {
@@ -1350,13 +1350,11 @@ pub fn analyze_frames(
         return AnalyzeResult::new("", "", Vec::new(), 0, "无有效帧", ErrorKind::Other);
     }
 
-    // Python 对位：term_recall 非 None 时先做 tagger 置顶注入 + 首轮字面召回
     let recall_section;
     let lit_keywords: Vec<String>;
     match term_recall {
         Some(tr) => {
             let mut parts = BTreeMap::new();
-            // Python 对位 " ".join(x for x in (Path(video_path).stem, container_title) if x)
             let stem = path_stem(Path::new(video_path));
             let mut segs: Vec<&str> = Vec::new();
             if !stem.is_empty() {
@@ -1366,9 +1364,7 @@ pub fn analyze_frames(
                 segs.push(container_title);
             }
             parts.insert("filename".to_string(), segs.join(" "));
-            // Python 对位 `"aux": literal_meta or ""`
-            parts.insert("aux".to_string(), literal_meta.unwrap_or("").to_string());
-            let (section, kws) = tr.merged_injection(&parts, tagger_hits);
+            let (section, kws) = tr.merged_injection(&parts, tagger_hits, tagger_general_hits);
             recall_section = section;
             lit_keywords = kws;
         }
@@ -1940,7 +1936,7 @@ mod tests {
             60.0,
             "",
             "",
-            None,
+            &[],
             &[],
             slot_id,
             term_recall,
@@ -1969,7 +1965,7 @@ mod tests {
             60.0,
             "",
             "",
-            None,
+            &[],
             &[],
             Some(2),
             Some(&tr),
@@ -2152,6 +2148,7 @@ mod tests {
                 m
             },
             &[],
+            &[],
         );
         assert_eq!(kws, vec!["海边"]);
         analyze_frames(
@@ -2164,7 +2161,7 @@ mod tests {
             60.0,
             "",
             "",
-            None,
+            &[],
             &[],
             None,
             Some(&tr),
@@ -2214,8 +2211,8 @@ mod tests {
             60.0,
             "",
             "",
-            None,
             &hits,
+            &[],
             None,
             Some(&tr),
         );
@@ -2262,7 +2259,7 @@ mod tests {
             60.0,
             "",
             "",
-            None,
+            &[],
             &[],
             None,
             Some(&tr),
@@ -2295,7 +2292,7 @@ mod tests {
             "",
             // extra_meta：不参与字面查询
             "[辅助参考信息]\n- 海边漫步的角色",
-            None,
+            &[],
             &[],
             None,
             Some(&on()),
@@ -2305,13 +2302,17 @@ mod tests {
         assert_eq!(result.recalled, -1); // 字面检索不追加召回日志
     }
 
-    /// Python 测试直译：TestOnModeSingleRound::test_literal_meta_participates
     #[test]
-    fn test_literal_meta_participates() {
-        // literal_meta（tagger 上下文）参与首轮字面查询
+    fn test_tagger_general_hits_participates() {
         let fc = Arc::new(FakeClient::new(vec![ok(r1_city())]));
         let client: Arc<dyn ChatTransport> = fc.clone();
         let stop = cancel();
+        let gen_hits = vec![TagItem {
+            keyword: "泳装".into(),
+            description: "游泳服装".into(),
+            related: "swimsuit".into(),
+            group: "Hammy-tagger-G".into(),
+        }];
         let result = analyze_frames(
             client,
             "m",
@@ -2322,14 +2323,14 @@ mod tests {
             60.0,
             "",
             "",
-            Some("- 角色标签: 泳装"),
             &[],
+            &gen_hits,
             None,
             Some(&on()),
         );
         let r1_text = fc.calls()[0]["messages"].to_string();
         assert!(r1_text.contains("- 泳装：游泳服装"), "r1_text: {r1_text}");
-        assert_eq!(result.recalled, -1); // 字面注入不计入召回日志
+        assert_eq!(result.recalled, -1);
     }
 
     // ── TestPipelineHelpers ──
@@ -2431,7 +2432,7 @@ mod tests {
                 60.0,
                 "",
                 "",
-                None,
+                &[],
                 &[],
                 None,
                 Some(&tr),
@@ -2457,7 +2458,7 @@ mod tests {
                 60.0,
                 "",
                 "",
-                None,
+                &[],
                 &[],
                 None,
                 Some(&tr),
@@ -2482,7 +2483,7 @@ mod tests {
                 60.0,
                 "",
                 "",
-                None,
+                &[],
                 &[],
                 None,
                 None,
@@ -2622,7 +2623,7 @@ mod tests {
                 10.0,
                 "",
                 "",
-                None,
+                &[],
                 &[],
                 None,
                 None,

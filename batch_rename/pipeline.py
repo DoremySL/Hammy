@@ -92,8 +92,9 @@ class TaskContext:
     """单视频任务上下文：frames 与辅助阶段全部终态时经 on_ready 交付一次。"""
 
     def __init__(self, vp: str, index: int, aux_stages: Optional[Set[str]] = None,
-                 extra_meta: str = "", literal_meta: Optional[str] = None,
-                 tagger_hits: Optional[List[Dict[str, str]]] = None):
+                 extra_meta: str = "",
+                 tagger_hits: Optional[List[Dict[str, str]]] = None,
+                 tagger_general_hits: Optional[List[Dict[str, str]]] = None):
         self.vp = vp
         self.index = index
         self.aux_stages = frozenset(aux_stages or ())
@@ -101,8 +102,8 @@ class TaskContext:
         self.frames: Optional[List[Frame]] = None   # None = 抽帧失败
         # LLM 组 prompt 用的辅助上下文（辅助 worker 完成时回填；prefill 直接携带）
         self.extra_meta = extra_meta
-        self.literal_meta = literal_meta
-        self.tagger_hits = tagger_hits  # A 组优先注入条目（分数序）
+        self.tagger_hits = tagger_hits
+        self.tagger_general_hits = tagger_general_hits
         # 缩略图缓存：取整秒 → Frame
         self.thumb_lookup: Optional[Dict[int, Frame]] = None
         # 帧缓存额度（FrameProducer 信号量）：提交抽帧前置位，release 时归位
@@ -419,8 +420,8 @@ class AIWorker:
                         self.stop_event, ctx.vp, (ctx.info or {}).get("duration", 0.0),
                         container_title=(ctx.info or {}).get("container_title", ""),
                         extra_meta=ctx.extra_meta,
-                        literal_meta=ctx.literal_meta,
                         tagger_hits=ctx.tagger_hits,
+                        tagger_general_hits=ctx.tagger_general_hits,
                         slot_id=self.slot_id,
                         term_recall=self.term_recall,
                     )
@@ -521,8 +522,8 @@ class BatchPipeline:
     def _build_contexts(self, videos: List[str]) -> List[TaskContext]:
         return [TaskContext(vp=vp, index=i, aux_stages=self.aux_stages,
                             extra_meta=(self._prefill.get(vp) or {}).get("extra_meta", ""),
-                            literal_meta=(self._prefill.get(vp) or {}).get("literal_meta"),
-                            tagger_hits=(self._prefill.get(vp) or {}).get("tagger_hits"))
+                            tagger_hits=(self._prefill.get(vp) or {}).get("tagger_hits"),
+                            tagger_general_hits=(self._prefill.get(vp) or {}).get("tagger_general_hits"))
                 for i, vp in enumerate(videos)]
 
     def run(self):

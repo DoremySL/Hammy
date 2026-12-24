@@ -644,7 +644,7 @@ function _renderTaggerSection(pStatus) {
       <div id="tagger-cfg-panel" class="exp-cfg-panel" style="display:${state.settingsOpen.has('tagger-cfg') ? 'block' : 'none'}">
         <div class="exp-input-row">
           <div class="field">
-            <label data-tip="越高标签输出越严格，调低能减少漏报但大概率增加误报">角色/IP阈值</label>
+            <label data-tip="越高标签输出越严格，调低能减少漏报但大概率增加误报">阈值旋钮</label>
             <input type="number" id="tagger-threshold" min="0.1" max="1" step="0.01" value="${tcfg.threshold || 0.75}"/>
           </div>
           <div class="field">

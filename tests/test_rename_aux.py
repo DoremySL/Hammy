@@ -205,7 +205,7 @@ class TestTaggerInjectWorker(unittest.TestCase):
             w.run(pipe)
         # A 组（角色/IP）命中走 tagger_hits 置顶注入，不进字面查询词
         self.assertEqual([h["keyword"] for h in ctx.tagger_hits], ["灵梦", "东方"])
-        self.assertEqual(ctx.literal_meta, "")
+        self.assertEqual(ctx.tagger_general_hits, [])
         self.assertTrue(ctx.delivered)
         self.assertEqual(results[stable_id("C:/a.mp4")]["category"], "2d")
 
@@ -220,7 +220,7 @@ class TestTaggerInjectWorker(unittest.TestCase):
              mock.patch("gui_app.tagger.start_analyze_stream", return_value=None):
             w.run(pipe)
         self.assertTrue(ctx.delivered)
-        self.assertIsNone(ctx.literal_meta)  # 引擎失败降级为无标签
+        self.assertIsNone(ctx.tagger_general_hits)  # 引擎失败降级为无标签
         self.assertEqual(saved[stable_id("C:/a.mp4")]["error"], "分析引擎启动失败")
 
     def test_stop_before_run_completes_all(self):

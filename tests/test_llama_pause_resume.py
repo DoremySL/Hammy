@@ -126,6 +126,20 @@ class TestTaskHooks(unittest.TestCase):
         self.assertEqual(r["results"]["vid1"]["error"], "抽帧异常: boom")
         pause_mock.assert_called_once()   # 开始前让出显存
 
+    def test_detect_ip_tags_skips_extract_when_not_ready(self):
+        api = self._api()
+        bad = _FakeStream(ready=False)
+        with mock.patch("gui_app.llama_cpp.pause_for_task"), \
+             ExitStack() as stack:
+            for p in self._tagger_patches({"return_value": []}):
+                stack.enter_context(p)
+            stack.enter_context(mock.patch("gui_app.tagger.start_analyze_stream", return_value=bad))
+            ext = stack.enter_context(mock.patch("gui_app.tagger.extract_frames_for_tagger"))
+            r = api.detect_ip_tags([["vid1", "C:/v.mp4"]])
+        self.assertFalse(r["ok"])
+        ext.assert_not_called()
+        self.assertTrue(bad.closed)
+
     def test_detect_speech_pauses(self):
         api = self._api()
         with mock.patch("gui_app.transcribe_cpp.get_status",
@@ -148,10 +162,14 @@ class _FakeStream:
     当前两个用例抽帧均无帧（无 send），走「全部抽帧失败」路径即可。
     """
 
-    def __init__(self):
+    def __init__(self, ready: bool = True):
         self.sent: list = []
         self.closed = False
         self.broken = False  # send-ahead 主循环会检查的引擎状态位
+        self._ready = ready
+
+    def wait_ready(self, timeout: float = 120.0) -> bool:
+        return self._ready
 
     def send(self, item: dict) -> bool:
         self.sent.append(item)

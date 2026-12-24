@@ -320,11 +320,20 @@ class ExperimentalMixin:
             )
             if stream is None:
                 return self._tagger_engine_unavailable(vid_list, results, total)
+            if not stream.wait_ready():
+                close_res = stream.close()
+                stream = None
+                if _gpu_stop_event.is_set():
+                    _push_log("  分析已停止", "warn")
+                    return {"ok": False, "results": results, "ok_count": 0,
+                            "total": total, "error": "已停止"}
+                err_txt = close_res.get("error") or "分析引擎启动失败"
+                return self._tagger_engine_unavailable(vid_list, results, total, err_txt)
 
             # 抽帧流水线（线程池 + 有界背压 + send-ahead）
             frame_workers = min(6, max(1, total))
             max_pending = frame_workers * 4
-            pipe_depth = 2  # 已 send 未收结果上限
+            pipe_depth = 4  # 已 send 未收结果上限
 
             done = 0
             sent: Dict[int, Tuple[str, str]] = {}
@@ -394,7 +403,8 @@ class ExperimentalMixin:
                     if vr is None:
                         return False
                     _record_result(vr)
-                if not stream.send({"index": i, "name": name, "frames": frames}):
+                if not stream.send({"index": i, "name": name, "frames": frames,
+                                    "pretrimmed": True}):
                     done += 1
                     results[vid] = {"character_tags": [], "ip_tags": [],
                                     "error": "推理中断"}
@@ -484,14 +494,15 @@ class ExperimentalMixin:
             _gpu_task_lock.release()
 
     def _tagger_engine_unavailable(self, vid_list: List, results: Dict[str, Any],
-                                   total: int) -> Dict[str, Any]:
-        """引擎启动失败：不逐个抽帧（无引擎不可能产出标签，抽帧纯耗时）。"""
-        _push_log("IP分析失败：分析引擎启动失败", "err")
+                                   total: int,
+                                   error: str = "分析引擎启动失败") -> Dict[str, Any]:
+        """引擎启动失败：不逐个抽帧。"""
+        _push_log(f"IP分析失败：{str(error)[:200]}", "err")
         for vid in vid_list:
             results[vid] = {"character_tags": [], "ip_tags": [],
-                            "error": "分析引擎启动失败"}
+                            "error": error}
         return {"ok": False, "results": results, "ok_count": 0,
-                "total": total, "error": "分析引擎启动失败"}
+                "total": total, "error": error}
 
     def _general_count(self) -> int:
         """General 标签展示/使用个数（存储为全量，截取在消费侧）。"""
@@ -509,9 +520,9 @@ class ExperimentalMixin:
         for key in _SEC_KEYS:
             tags = list(entry.get(key) or [])
             if lib is not None:
-                tags = [{**t, "zh": lib[name]["zh"], "desc": lib[name]["desc"]}
+                tags = [{**t, "zh": v["zh"], "desc": v["desc"]}
                         for t in tags
-                        if (name := str(t.get("name") or "")) in lib]
+                        if (v := lib.get(str(t.get("name") or "").lower())) is not None]
             if key == "general_tags":
                 tags = tags[:gen_n]
             data[key] = tags
@@ -546,16 +557,22 @@ class ExperimentalMixin:
             names: List[str] = []
             for key in _SEC_KEYS:
                 tags = data.get(key) or []
-                if key == "general_tags":
-                    tags = tags[:gen_n]
+                taken = 0
                 for t in tags:
                     n = str(t.get("name") or "")
-                    if not n or (lib is not None and n not in lib):
+                    if not n:
                         continue
+                    v = lib.get(n.lower()) if lib is not None else None
+                    if lib is not None and v is None:
+                        continue
+                    if key == "general_tags":
+                        if taken >= gen_n:
+                            break
+                        taken += 1
                     if n not in names:
                         names.append(n)
-                    if lib is not None:
-                        z = lib[n]["zh"]
+                    if v is not None:
+                        z = v["zh"]
                         if z and z not in names:
                             names.append(z)
             if names:

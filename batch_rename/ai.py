@@ -455,12 +455,11 @@ def analyze_frames(
     client: OpenAIClient, model: str, frames: List[Frame], config: Config,
     stop_event: threading.Event, video_path: str, duration: float,
     container_title: str = "", extra_meta: str = "",
-    literal_meta: Optional[str] = None,
     tagger_hits: Optional[List[Dict[str, str]]] = None,
+    tagger_general_hits: Optional[List[Dict[str, str]]] = None,
     slot_id: Optional[int] = None, term_recall=None,
 ) -> AnalyzeResult:
-    """调用 AI 分析关键帧；literal_meta（tagger C 段名单）作字面召回查询词，
-    tagger_hits（A 组条目）直接置顶注入；enhanced 追加第二轮向量召回修订。"""
+    """调用 AI 分析关键帧；注入 tagger 命中与字面召回，enhanced 追加第二轮向量修订。"""
     if not frames:
         logger.warning("无有效帧可发送")
         return AnalyzeResult("", "", [], 0, "无有效帧", "other")
@@ -470,8 +469,7 @@ def analyze_frames(
     if term_recall is not None:
         recall_section, lit_keywords = term_recall.merged_injection({
             "filename": " ".join(x for x in (Path(video_path).stem, container_title) if x),
-            "aux": literal_meta or "",
-        }, tagger_hits)
+        }, tagger_hits, tail_hits=tagger_general_hits)
     messages = _build_messages(frames, config, video_path, duration,
                                container_title, extra_meta,
                                recall_section=recall_section)

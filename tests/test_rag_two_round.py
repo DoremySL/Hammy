@@ -271,16 +271,15 @@ class TestOnModeSingleRound(unittest.TestCase):
         self.assertNotIn("词条检索", r1_text)  # aux 命中不算字面召回
         self.assertEqual(result.recalled, -1)  # 字面检索不追加召回日志
 
-    def test_literal_meta_participates(self):
-        # literal_meta（tagger 上下文）参与首轮字面查询
+    def test_tagger_general_hits_participates(self):
         client = _FakeClient([R1_CITY])
         result = analyze_frames(client, "m", _frames(), _cfg(), threading.Event(),
                                 "C:/城市夜景.mp4", 60.0,
-                                literal_meta="- 角色标签: 泳装",
+                                tagger_general_hits=[{"keyword": "泳装", "description": "游泳服装"}],
                                 term_recall=_on())
         r1_text = json.dumps(client.calls[0]["messages"], ensure_ascii=False)
         self.assertIn("- 泳装：游泳服装", r1_text)
-        self.assertEqual(result.recalled, -1)  # 字面注入不计入召回日志
+        self.assertEqual(result.recalled, -1)
 
 
 class TestPipelineHelpers(unittest.TestCase):

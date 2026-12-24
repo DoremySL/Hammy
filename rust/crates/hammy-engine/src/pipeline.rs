@@ -97,9 +97,8 @@ pub struct TaskContext {
     pub index: usize,
     /// LLM 组 prompt 用的辅助上下文（辅助 worker 完成时回填；prefill 直接携带）
     pub extra_meta: Mutex<String>,
-    pub literal_meta: Mutex<Option<String>>,
-    /// A 组优先注入条目（分数序）。Python 对位 `tagger_hits`。
     pub tagger_hits: Mutex<Vec<TagItem>>,
+    pub tagger_general_hits: Mutex<Vec<TagItem>>,
     /// ffprobe 元数据（Python dict info = {} → VideoMeta::default()）
     pub info: Mutex<VideoMeta>,
     /// None = 抽帧失败；LLM 消费时由 worker 取走（Python release 置 None 对位）
@@ -119,8 +118,8 @@ impl TaskContext {
         index: usize,
         aux_stages: &[String],
         extra_meta: impl Into<String>,
-        literal_meta: Option<String>,
         tagger_hits: Vec<TagItem>,
+        tagger_general_hits: Vec<TagItem>,
     ) -> Self {
         let mut stages_left: HashSet<String> = aux_stages.iter().cloned().collect();
         stages_left.insert("frames".to_string());
@@ -128,8 +127,8 @@ impl TaskContext {
             vp: vp.into(),
             index,
             extra_meta: Mutex::new(extra_meta.into()),
-            literal_meta: Mutex::new(literal_meta),
             tagger_hits: Mutex::new(tagger_hits),
+            tagger_general_hits: Mutex::new(tagger_general_hits),
             info: Mutex::new(VideoMeta::default()),
             frames: Mutex::new(None),
             state: Mutex::new(CtxState {
@@ -777,11 +776,6 @@ impl AIWorker {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .clone();
-            let literal_meta = ctx
-                .literal_meta
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone();
             let mut info = ctx.info.lock().unwrap_or_else(|e| e.into_inner()).clone();
             let thumb_frames = (self.config.frame_time_tags == 2).then_some(frames.as_slice());
             // Python 对位：success/failure 与 analyze_frames 同处一个 try/except，异常只记该文件失败
@@ -796,10 +790,10 @@ impl AIWorker {
                     info.duration,
                     &info.container_title,
                     &extra_meta,
-                    // Python 对位 literal_meta=ctx.literal_meta（None 时不参与字面查询）
-                    literal_meta.as_deref(),
-                    // Python 对位 tagger_hits=ctx.tagger_hits
                     &ctx.tagger_hits.lock().unwrap_or_else(|e| e.into_inner()),
+                    &ctx.tagger_general_hits
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()),
                     self.slot_id,
                     self.term_recall.as_deref(),
                 );
@@ -910,13 +904,12 @@ pub fn rag_suffix(recalled: i64) -> String {
 
 // ── 管线编排 ──────────────────────────────────────────
 
-/// prefill：视频路径 → 复用已有结果的上下文（extra_meta/literal_meta）。
+/// prefill：视频路径 → 复用已有结果的上下文。
 #[derive(Debug, Clone, Default)]
 pub struct Prefill {
     pub extra_meta: String,
-    pub literal_meta: Option<String>,
-    /// A 组优先注入条目（分数序）。Python 对位 prefill `tagger_hits`。
     pub tagger_hits: Vec<TagItem>,
+    pub tagger_general_hits: Vec<TagItem>,
 }
 
 /// 批量重命名管线编排器：组装各组件并执行；prefill 为视频路径 → 复用已有结果的上下文。
@@ -977,8 +970,8 @@ impl BatchPipeline {
                     i,
                     &aux_list,
                     pf.map(|p| p.extra_meta.clone()).unwrap_or_default(),
-                    pf.and_then(|p| p.literal_meta.clone()),
                     pf.map(|p| p.tagger_hits.clone()).unwrap_or_default(),
+                    pf.map(|p| p.tagger_general_hits.clone()).unwrap_or_default(),
                 ))
             })
             .collect();
@@ -1470,7 +1463,7 @@ mod tests {
 
     /// Python 对位 `TaskContext("C:/v.mp4", 0)` + ctx.frames 赋值。
     fn ctx_with_frames(vp: &str, frames: Option<Vec<Frame>>) -> Arc<TaskContext> {
-        let ctx = Arc::new(TaskContext::new(vp, 0, &[], "", None, Vec::new()));
+        let ctx = Arc::new(TaskContext::new(vp, 0, &[], "", Vec::new(), Vec::new()));
         *ctx.frames.lock().unwrap() = frames;
         ctx
     }
@@ -1515,7 +1508,7 @@ mod tests {
             0,
             &["tagger".to_string(), "asr".to_string()],
             "",
-            None,
+            Vec::new(),
             Vec::new(),
         ));
         let deliveries = Arc::new(AtomicUsize::new(0));
@@ -1550,7 +1543,7 @@ mod tests {
             0,
             &["asr".to_string()],
             "",
-            None,
+            Vec::new(),
             Vec::new(),
         ));
         ctx.complete_stage("asr");
@@ -1565,7 +1558,7 @@ mod tests {
             0,
             &["tagger".to_string(), "asr".to_string()],
             "",
-            None,
+            Vec::new(),
             Vec::new(),
         );
         ctx.fail_remaining(Some("tagger"));
@@ -1579,7 +1572,14 @@ mod tests {
 
     #[test]
     fn task_context_release_idempotent_and_frees() {
-        let ctx = Arc::new(TaskContext::new("C:/v.mp4", 0, &[], "", None, Vec::new()));
+        let ctx = Arc::new(TaskContext::new(
+            "C:/v.mp4",
+            0,
+            &[],
+            "",
+            Vec::new(),
+            Vec::new(),
+        ));
         let cache_fires = Arc::new(AtomicUsize::new(0));
         let aux_fires = Arc::new(AtomicUsize::new(0));
         let cf = cache_fires.clone();
@@ -1825,7 +1825,12 @@ mod tests {
         std::fs::write(&vp, b"x").unwrap();
         let ctx = ctx_with_frames(&vp.to_string_lossy(), Some(vec![frame("b64")]));
         *ctx.extra_meta.lock().unwrap() = "辅助上下文".into();
-        *ctx.literal_meta.lock().unwrap() = Some("标签查询词".into());
+        *ctx.tagger_general_hits.lock().unwrap() = vec![TagItem {
+            keyword: "标签".into(),
+            description: String::new(),
+            related: String::new(),
+            group: "Hammy-tagger-G".into(),
+        }];
         worker.process_task(ctx);
         let tl = captured.thumb_lookups.lock().unwrap();
         assert_eq!(tl.len(), 1);
@@ -1890,8 +1895,13 @@ mod tests {
             va.to_string_lossy().to_string(),
             Prefill {
                 extra_meta: "转录文本".into(),
-                literal_meta: Some("角色名".into()),
                 tagger_hits: Vec::new(),
+                tagger_general_hits: vec![TagItem {
+                    keyword: "角色名".into(),
+                    description: String::new(),
+                    related: String::new(),
+                    group: "Hammy-tagger-G".into(),
+                }],
             },
         );
         let mut stages = HashSet::new();
@@ -1918,11 +1928,11 @@ mod tests {
         let a = &pipe.contexts[0];
         assert_eq!(a.index, 0);
         assert_eq!(*a.extra_meta.lock().unwrap(), "转录文本");
-        assert_eq!(a.literal_meta.lock().unwrap().as_deref(), Some("角色名"));
+        assert_eq!(a.tagger_general_hits.lock().unwrap().len(), 1);
         assert!(a.stage_pending("tagger") && a.stage_pending("asr") && a.stage_pending("frames"));
         let b = &pipe.contexts[1];
         assert_eq!(*b.extra_meta.lock().unwrap(), "");
-        assert!(b.literal_meta.lock().unwrap().is_none());
+        assert!(b.tagger_general_hits.lock().unwrap().is_empty());
     }
 
     // ═══ 补充：rag_suffix / worker_slot_ids（ai.rs 已有直译，此处锁 pipeline 出口）═══

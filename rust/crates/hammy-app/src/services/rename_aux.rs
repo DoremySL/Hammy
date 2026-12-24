@@ -180,10 +180,11 @@ pub struct TaggerInjectWorker {
     pub threshold: f64,
     pub general_count: usize,
     pub save_fn: SaveFn,
+    pub disabled_groups: std::collections::HashSet<String>,
 }
 
-/// 已 send 未收结果上限（与手动分析一致）。Python 对位 `_PIPE_DEPTH`。
-const PIPE_DEPTH: usize = 2;
+/// 已 send 未收结果上限。
+const PIPE_DEPTH: usize = 4;
 
 /// sent 条目：ctx + vid + 显示名（Python `sent[ctx.index] = (ctx, vid, name)`）。
 type SentEntry = (Arc<TaskContext>, String, String);
@@ -244,13 +245,17 @@ impl TaggerInjectWorker {
                 Value::String(vr.get("category").map(value_to_str).unwrap_or_default());
         }
         results.insert(vid, entry.clone());
-        // Python: ctx.tagger_hits, ctx.literal_meta = tagger_mod.tagger_injection(entry, lib, self.general_count)
         {
-            let (hits, q) =
-                crate::services::tagger::tagger_injection(&entry, lib, self.general_count);
+            let (hits, gen_hits) = crate::services::tagger::tagger_injection(
+                &entry,
+                lib,
+                self.general_count,
+                &self.disabled_groups,
+            );
             *ctx.tagger_hits.lock().unwrap_or_else(|e| e.into_inner()) = hits;
-            *ctx.literal_meta.lock().unwrap_or_else(|e| e.into_inner()) =
-                if q.is_empty() { None } else { Some(q) };
+            *ctx.tagger_general_hits
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = gen_hits;
         }
         ctx.complete_stage("tagger");
     }
@@ -340,8 +345,7 @@ impl TaggerInjectWorker {
             };
             self.record(&vr, sent, results, lib);
         }
-        // Python: if not stream.send({"index": ctx.index, "name": name, "frames": [...]}): return
-        if !stream.send(&json!({"index": ctx.index as i64, "name": name, "frames": b64s})) {
+        if !stream.send(&json!({"index": ctx.index as i64, "name": name, "frames": b64s, "pretrimmed": true})) {
             return true;
         }
         sent.insert(ctx.index, (ctx.clone(), vid, name));
@@ -362,7 +366,8 @@ impl TaggerInjectWorker {
             if self.stop.is_cancelled() {
                 break;
             }
-            match q.recv_timeout(std::time::Duration::from_millis(500)) {
+            let wait_ms = if sent.is_empty() { 500 } else { 30 };
+            match q.recv_timeout(std::time::Duration::from_millis(wait_ms)) {
                 Ok(ctx) => {
                     if stream.is_none() && !start_failed && !self.stop.is_cancelled() {
                         *stream = self._start_engine(pipe.contexts.len());

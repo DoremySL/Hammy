@@ -280,11 +280,18 @@ fn parse_srt_ts(s: &str) -> Option<i64> {
 
 // ═══ 扩展上下文注入（Python `_build_*_meta_map` 对位） ════════════════
 
-/// tagger 注入上下文（Python `_build_tagger_meta_map` 对位）。
+/// tagger 注入上下文：vp → (A 组置顶条目, C 组 General 条目)。
 fn build_tagger_meta_map(
     paths: &[String],
     tcfg: &Value,
-) -> HashMap<String, (Vec<hammy_engine::term_recall::TagItem>, String)> {
+    disabled_groups: &std::collections::HashSet<String>,
+) -> HashMap<
+    String,
+    (
+        Vec<hammy_engine::term_recall::TagItem>,
+        Vec<hammy_engine::term_recall::TagItem>,
+    ),
+> {
     let mut result = HashMap::new();
     if !truthy(tcfg.get("enabled")) {
         return result;
@@ -301,9 +308,10 @@ fn build_tagger_meta_map(
         let Some(entry) = tags_store.get(vid) else {
             continue;
         };
-        let (hits, q) = crate::services::tagger::tagger_injection(entry, lib.as_ref(), gen_n);
-        if !hits.is_empty() || !q.is_empty() {
-            result.insert(vp.clone(), (hits, q));
+        let (hits, gen_hits) =
+            crate::services::tagger::tagger_injection(entry, lib.as_ref(), gen_n, disabled_groups);
+        if !hits.is_empty() || !gen_hits.is_empty() {
+            result.insert(vp.clone(), (hits, gen_hits));
         }
     }
     result
@@ -785,6 +793,17 @@ fn run_pipeline(
         }
     }
 
+    let pt = prompts::load_term_library();
+    let disabled_set: std::collections::HashSet<String> = pt
+        .get("disabled_groups")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .map(|v| v.as_str().unwrap_or("").to_string())
+                .collect()
+        })
+        .unwrap_or_default();
+
     let mut aux_workers: Vec<Arc<dyn hammy_engine::pipeline::AuxWorker>> = Vec::new();
     let mut aux_stages: std::collections::HashSet<String> = std::collections::HashSet::new();
     if asr_active {
@@ -816,16 +835,17 @@ fn run_pipeline(
             threshold,
             general_count: safe_int(&tcfg, "general_count", 15).max(0) as usize,
             save_fn: Arc::new(crate::services::tagger::save_tag_results),
+            disabled_groups: disabled_set.clone(),
         }));
         aux_stages.insert("tagger".to_string());
     }
 
     // prefill：已有结果复用，其余视频由 aux worker 交付
     let mut prefill: HashMap<String, hammy_engine::pipeline::Prefill> = HashMap::new();
-    for (vp, (hits, q)) in build_tagger_meta_map(paths, &tcfg) {
+    for (vp, (hits, gen_hits)) in build_tagger_meta_map(paths, &tcfg, &disabled_set) {
         let pf = prefill.entry(vp).or_default();
         pf.tagger_hits = hits;
-        pf.literal_meta = Some(q);
+        pf.tagger_general_hits = gen_hits;
     }
     for (vp, block) in build_transcribe_meta_map(paths, &wcfg, &engine_cfg.prompt_language) {
         prefill.entry(vp).or_default().extra_meta = block;
@@ -873,17 +893,7 @@ fn run_pipeline(
         None
     };
 
-    // ── 词条检索装配（gpu 锁内执行，与 Python try 块对位）──
-    let pt = prompts::load_term_library();
-    let disabled: Vec<String> = pt
-        .get("disabled_groups")
-        .and_then(Value::as_array)
-        .map(|a| {
-            a.iter()
-                .map(|v| v.as_str().unwrap_or("").to_string())
-                .collect()
-        })
-        .unwrap_or_default();
+    // ── 词条检索装配 ──
     let pt_items = pt
         .get("items")
         .and_then(Value::as_array)
@@ -891,7 +901,7 @@ fn run_pipeline(
             a.iter()
                 .filter(|it| {
                     let g = it.get("group").and_then(Value::as_str).unwrap_or("");
-                    !disabled.contains(&g.to_string())
+                    !disabled_set.contains(g)
                 })
                 .cloned()
                 .collect::<Vec<Value>>()
@@ -1451,13 +1461,14 @@ mod tests {
 
     #[test]
     fn tagger_meta_map_requires_enabled_and_data() {
+        let empty_dg = std::collections::HashSet::new();
         let exp = json!({"enabled": false});
-        assert!(build_tagger_meta_map(&["x.mp4".to_string()], &exp).is_empty());
+        assert!(build_tagger_meta_map(&["x.mp4".to_string()], &exp, &empty_dg).is_empty());
         let _g = crate::services::test_util::test_lock();
         crate::services::workspace_paths::set_workspace_root_for_tests(temp_ws("tagger_ws"));
         crate::services::workspace_store::reset_for_tests();
         let exp = json!({"enabled": true});
-        assert!(build_tagger_meta_map(&["x.mp4".to_string()], &exp).is_empty());
+        assert!(build_tagger_meta_map(&["x.mp4".to_string()], &exp, &empty_dg).is_empty());
         let vid = crate::services::workspace_paths::stable_id("x.mp4");
         let mut results = serde_json::Map::new();
         results.insert(
@@ -1468,11 +1479,7 @@ mod tests {
             }),
         );
         crate::services::tagger::save_tag_results(&results).unwrap();
-        let got = build_tagger_meta_map(&["x.mp4".to_string()], &exp);
-        assert_eq!(got.len(), 1);
-        let (hits, q) = got.get("x.mp4").unwrap();
-        assert!(hits.is_empty());
-        assert_eq!(q, "hatsune miku vocaloid");
+        assert!(build_tagger_meta_map(&["x.mp4".to_string()], &exp, &empty_dg).is_empty());
         prompts::save_term_library(
             &json!([{
                 "keyword": "初音未来",
@@ -1484,14 +1491,13 @@ mod tests {
             None,
         )
         .unwrap();
-        let got = build_tagger_meta_map(&["x.mp4".to_string()], &exp);
-        let (hits, q) = got.get("x.mp4").unwrap();
+        let got = build_tagger_meta_map(&["x.mp4".to_string()], &exp, &empty_dg);
+        let (hits, gen_hits) = got.get("x.mp4").unwrap();
         assert!(hits.is_empty());
-        assert_eq!(
-            q, "hatsune miku 初音未来",
-            "vocaloid 未映射被丢弃: {:?}",
-            got
-        );
+        assert_eq!(gen_hits.len(), 1);
+        assert_eq!(gen_hits[0].keyword, "初音未来");
+        let dg = std::collections::HashSet::from(["Hammy-tagger-G".to_string()]);
+        assert!(build_tagger_meta_map(&["x.mp4".to_string()], &exp, &dg).is_empty());
     }
 
     #[test]

@@ -4,7 +4,7 @@ from __future__ import annotations
 import re
 import threading
 import unicodedata
-from typing import Any, Dict, List, NamedTuple, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from .env import logger
 
@@ -50,14 +50,42 @@ def build_section(items: List[Dict[str, str]], header: str) -> str:
         lines.append(f"- {it['keyword']}：{desc}" if desc else f"- {it['keyword']}")
     return "\n".join(lines)
 
-class _Target(NamedTuple):
-    norm: str
-    compact: str
-    exact_re: Optional[re.Pattern]
-    compact_re: Optional[re.Pattern]
+class _Target:
+    """单个词面匹配目标（正则按需惰性编译）。"""
+    __slots__ = ("norm", "compact", "is_latin", "_exact_re", "_compact_re")
+
+    def __init__(self, norm: str, compact: str, is_latin: bool):
+        self.norm = norm
+        self.compact = compact
+        self.is_latin = is_latin
+        self._exact_re: Optional[re.Pattern] = None
+        self._compact_re: Optional[re.Pattern] = None
+
+    def match_exact(self, hay_n: str) -> bool:
+        if self.norm not in hay_n:
+            return False
+        pat = self._exact_re
+        if pat is None:
+            if self.is_latin:
+                pat = re.compile(rf"(?<![a-z0-9]){re.escape(self.norm)}(?![a-z0-9])")
+            else:
+                pat = re.compile(rf"(?<![{_CJK_CHARS}]){re.escape(self.norm)}(?![{_CJK_CHARS}])")
+            self._exact_re = pat
+        return pat.search(hay_n) is not None
+
+    def match_compact(self, hay_n: str, hay_c: str) -> bool:
+        if not self.compact or self.compact not in hay_c:
+            return False
+        pat = self._compact_re
+        if pat is None:
+            flex = r"[\s_-]*".join(map(re.escape, self.compact))
+            pat = re.compile(rf"(?<![a-z0-9]){flex}(?![a-z0-9])")
+            self._compact_re = pat
+        return pat.search(hay_n) is not None
+
 
 class _Entry:
-    """单标签匹配索引：关键词与各关联词各一组目标；纯 CJK 目标一律走词边界。"""
+    """单标签匹配索引：关键词与关联词各一组目标。"""
     __slots__ = ("idx", "item", "targets")
 
     def __init__(self, idx: int, item: Dict[str, str]):
@@ -68,17 +96,9 @@ class _Entry:
             norm = _norm(text)
             if not norm:
                 continue
-            compact = _compact(text)
-            exact_re = compact_re = None
-            if _LATIN_RE.search(norm):
-                exact_re = re.compile(rf"(?<![a-z0-9]){re.escape(norm)}(?![a-z0-9])")
-                flex = r"[\s_-]*".join(map(re.escape, compact))
-                compact_re = re.compile(rf"(?<![a-z0-9]){flex}(?![a-z0-9])")
-            else:
-                exact_re = re.compile(
-                    rf"(?<![{_CJK_CHARS}]){re.escape(norm)}(?![{_CJK_CHARS}])")
-                compact = ""  # 纯 CJK 无紧凑变体
-            self.targets.append(_Target(norm, compact, exact_re, compact_re))
+            is_latin = _LATIN_RE.search(norm) is not None
+            compact = _compact(text) if is_latin else ""
+            self.targets.append(_Target(norm, compact, is_latin))
 
 class TermRecall:
     """词条检索提供方：首轮字面召回注入（on/enhanced）+ enhanced 第二轮纯向量召回。"""
@@ -137,10 +157,19 @@ class TermRecall:
         hits.sort(key=lambda h: (-h[0], h[1]))
         return [e.item for _, _, e in hits[: self.top_k]]
 
-    def merged_injection(self, parts: Dict[str, str], hits: Any) -> Tuple[str, List[str]]:
-        """tagger 置顶条目 + 字面召回补足（共享 top_k、去重），返回 (段落, 关键词列表)。"""
-        items = [it for it in (hits or []) if isinstance(it, dict) and it.get("keyword")]
-        seen = {it["keyword"] for it in items}
+    def merged_injection(self, parts: Dict[str, str], hits: Any,
+                         tail_hits: Any = None) -> Tuple[str, List[str]]:
+        """tagger 角色/IP 置顶 + 字面召回 + tagger General 补足，共享 top_k 去重。"""
+        items: List[Dict[str, str]] = []
+        seen = set()
+        for it in (hits or ()):
+            if not isinstance(it, dict) or not it.get("keyword"):
+                continue
+            kw = it["keyword"]
+            if kw in seen:
+                continue
+            seen.add(kw)
+            items.append(it)
         for it in self.recall_literal(parts):
             if len(items) >= self.top_k:
                 break
@@ -148,6 +177,17 @@ class TermRecall:
                 continue
             seen.add(it["keyword"])
             items.append(it)
+        if self.mode in ("on", "enhanced"):
+            for it in (tail_hits or ()):
+                if len(items) >= self.top_k:
+                    break
+                if not isinstance(it, dict) or not it.get("keyword"):
+                    continue
+                kw = it["keyword"]
+                if kw in seen:
+                    continue
+                seen.add(kw)
+                items.append(it)
         if not items:
             return "", []
         return build_section(items, _LITERAL_HEADER[self.prompt_language]), [it["keyword"] for it in items]
@@ -213,11 +253,11 @@ class TermRecall:
 
     @staticmethod
     def _match(e: _Entry, hay_n: str, hay_c: str) -> Optional[str]:
-        """任一匹配目标（关键词或关联词）两级命中即召回：精确 → 紧凑。"""
+        """任一匹配目标两级命中即召回：精确 → 紧凑。"""
         for t in e.targets:
-            if t.norm in hay_n and t.exact_re.search(hay_n):
+            if t.match_exact(hay_n):
                 return "exact"
-            if t.compact and t.compact in hay_c and t.compact_re.search(hay_n):
+            if t.match_compact(hay_n, hay_c):
                 return "compact"
         return None
 

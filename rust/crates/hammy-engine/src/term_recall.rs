@@ -564,31 +564,40 @@ impl TermRecall {
             .collect()
     }
 
-    /// tagger 置顶条目在前 + 字面召回补足（共享 top_k、去重）→ (段落, 关键词列表)；Python 对位 `merged_injection`。
+    /// tagger 角色/IP 置顶 + 字面召回 + tagger General 补足，共享 top_k 去重。
     pub fn merged_injection(
         &self,
         parts: &BTreeMap<String, String>,
         hits: &[TagItem],
+        tail_hits: &[TagItem],
     ) -> (String, Vec<String>) {
-        // Python 对位 `[it for it in (hits or []) if isinstance(it, dict) and it.get("keyword")]`
-        let mut items: Vec<TagItem> = hits
-            .iter()
-            .filter(|it| !it.keyword.is_empty())
-            .cloned()
-            .collect();
-        let mut seen: HashSet<String> = items.iter().map(|it| it.keyword.clone()).collect();
-        // Python 对位 `for it in self.recall_literal(parts):`
+        let mut items: Vec<TagItem> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        for it in hits {
+            if it.keyword.is_empty() || !seen.insert(it.keyword.clone()) {
+                continue;
+            }
+            items.push(it.clone());
+        }
         for it in self.recall_literal(parts) {
-            // `if len(items) >= self.top_k: break`
             if items.len() >= self.top_k {
                 break;
             }
-            // `if it["keyword"] in seen: continue` / `seen.add(...)` / `items.append(it)`
-            if seen.contains(&it.keyword) {
+            if !seen.insert(it.keyword.clone()) {
                 continue;
             }
-            seen.insert(it.keyword.clone());
             items.push(it);
+        }
+        if matches!(self.mode, Mode::On | Mode::Enhanced) {
+            for it in tail_hits {
+                if items.len() >= self.top_k {
+                    break;
+                }
+                if it.keyword.is_empty() || !seen.insert(it.keyword.clone()) {
+                    continue;
+                }
+                items.push(it.clone());
+            }
         }
         if items.is_empty() {
             return (String::new(), Vec::new());
@@ -932,7 +941,7 @@ mod tests {
     #[test]
     fn test_off_no_injection() {
         let (section, kws) = TermRecall::new(items(), 40, None, None, 20, "off")
-            .merged_injection(&parts(&[("filename", "制服")]), &[]);
+            .merged_injection(&parts(&[("filename", "制服")]), &[], &[]);
         assert_eq!(section, "");
         assert!(kws.is_empty());
     }
@@ -1226,7 +1235,7 @@ mod tests {
             group: String::new(),
         }];
         let tr = on_over(its);
-        let (section, _) = tr.merged_injection(&parts(&[("aux", "2160p")]), &[]);
+        let (section, _) = tr.merged_injection(&parts(&[("aux", "2160p")]), &[], &[]);
         assert!(section.contains("- 4K：高分辨率"));
         assert!(!section.contains("2160p"));
         let section2 = tr.build_candidates_section(&tr.items);
@@ -1260,7 +1269,7 @@ mod tests {
     /// Python 测试直译：TestMergedInjection::test_injection_with_literal_hits
     #[test]
     fn test_injection_with_literal_hits() {
-        let (section, kws) = on().merged_injection(&parts(&[("filename", "制服")]), &[]);
+        let (section, kws) = on().merged_injection(&parts(&[("filename", "制服")]), &[], &[]);
         assert!(section.contains("【词条参考】"));
         assert!(section.contains("- 制服：穿着制服的场景"));
         assert_eq!(kws, vec!["制服"]);
@@ -1269,7 +1278,7 @@ mod tests {
     /// Python 测试直译：TestMergedInjection::test_injection_without_hits
     #[test]
     fn test_injection_without_hits() {
-        let (section, kws) = on().merged_injection(&parts(&[("filename", "无关文件名")]), &[]);
+        let (section, kws) = on().merged_injection(&parts(&[("filename", "无关文件名")]), &[], &[]);
         assert_eq!(section, "");
         assert!(kws.is_empty());
     }
@@ -1305,12 +1314,18 @@ mod tests {
                 group: String::new(),
             },
         ];
-        let (_, kws) = on_top(its.clone(), 2)
-            .merged_injection(&parts(&[("filename", "【制服】【海边】")]), &hits);
+        let (_, kws) = on_top(its.clone(), 2).merged_injection(
+            &parts(&[("filename", "【制服】【海边】")]),
+            &hits,
+            &[],
+        );
         // 预算被置顶条目吃满，海边挤出
         assert_eq!(kws, vec!["视觉确认", "制服"]);
-        let (section, kws) =
-            on_top(its, 3).merged_injection(&parts(&[("filename", "【制服】【海边】")]), &hits);
+        let (section, kws) = on_top(its, 3).merged_injection(
+            &parts(&[("filename", "【制服】【海边】")]),
+            &hits,
+            &[],
+        );
         assert_eq!(kws, vec!["视觉确认", "制服", "海边"]);
         assert!(
             section.find("- 视觉确认").unwrap() < section.find("- 海边").unwrap(),
@@ -1330,9 +1345,64 @@ mod tests {
                 related: String::new(),
                 group: String::new(),
             }],
+            &[TagItem {
+                keyword: "女仆头饰".into(),
+                description: String::new(),
+                related: String::new(),
+                group: String::new(),
+            }],
         );
         assert_eq!(kws, vec!["视觉确认"]);
         assert!(section.contains("视觉确认"));
+    }
+
+    #[test]
+    fn test_tail_hits_priority_and_exact() {
+        let its = vec![
+            TagItem {
+                keyword: "海边".into(),
+                description: String::new(),
+                related: String::new(),
+                group: String::new(),
+            },
+            TagItem {
+                keyword: "女仆".into(),
+                description: String::new(),
+                related: String::new(),
+                group: String::new(),
+            },
+        ];
+        let tr = on_top(its, 3);
+        let (_, kws) = tr.merged_injection(
+            &parts(&[("filename", "【海边】")]),
+            &[TagItem {
+                keyword: "灵梦".into(),
+                description: String::new(),
+                related: String::new(),
+                group: String::new(),
+            }],
+            &[
+                TagItem {
+                    keyword: "女仆头饰".into(),
+                    description: String::new(),
+                    related: String::new(),
+                    group: String::new(),
+                },
+                TagItem {
+                    keyword: "海边".into(),
+                    description: String::new(),
+                    related: String::new(),
+                    group: String::new(),
+                },
+                TagItem {
+                    keyword: "猫耳".into(),
+                    description: String::new(),
+                    related: String::new(),
+                    group: String::new(),
+                },
+            ],
+        );
+        assert_eq!(kws, vec!["灵梦", "海边", "女仆头饰"]);
     }
 
     // ── TestSections ──
@@ -1730,7 +1800,7 @@ mod tests {
     fn test_enhanced_without_dense_degrades() {
         let tr = enh(None);
         assert!(!tr.has_dense());
-        let (section, kws) = tr.merged_injection(&parts(&[("filename", "海边")]), &[]);
+        let (section, kws) = tr.merged_injection(&parts(&[("filename", "海边")]), &[], &[]);
         assert!(section.contains("- 海边：海边的场景"));
         assert_eq!(kws, vec!["海边"]);
     }

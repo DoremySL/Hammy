@@ -11,7 +11,7 @@ import threading
 import time
 from collections import deque
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 from batch_rename.subprocess_registry import register_subprocess, unregister_subprocess
 from batch_rename.env import SUBPROCESS_KWARGS
@@ -39,6 +39,7 @@ MODEL_DIR = TAGGER_DIR / "models"  # 模型根目录（魔搭 作者/仓库 布�
 REPO_ID = "DoremySL/Hammy-tagger-onnx"  # v5 单引擎动态五档仓库
 
 TAG_THRESHOLD = 0.75
+TAGGER_MAX_SIDE = 672
 PRESET_TERMS_FILE = "preset_terms.json"  # 模型仓库预设标签包（安装时导入词条检索）
 # 库分组：A=角色/IP（preset char/ip 段，置顶注入）；C=preset general 段（查询词召回）
 GROUP_CHAR_IP = "Hammy-tagger"
@@ -139,10 +140,11 @@ def load_term_library_map() -> Optional[Dict[str, Dict[str, str]]]:
             for zh, desc, en, grp in rows:
                 if not en or not zh:
                     continue
-                if en in lib:
+                key = en.lower()
+                if key in lib:
                     dup.append(en)
                     continue
-                lib[en] = {"zh": zh, "desc": desc, "group": grp}
+                lib[key] = {"zh": zh, "desc": desc, "group": grp}
             if lib:
                 mapping = lib
             if dup:
@@ -176,33 +178,29 @@ def import_preset_terms(log_fn: Optional[Callable[[str], None]] = None) -> Dict[
 
 
 def tagger_injection(entry: Dict[str, Any], lib: Optional[Dict[str, Dict[str, str]]],
-                     gen_n: int) -> Tuple[List[Dict[str, str]], str]:
-    """entry → (A 组置顶注入条目[分数序], G 组查询词)；lib 缺失退化为英文名查询词。"""
+                     gen_n: int,
+                     disabled_groups: Iterable[str] = ()) -> Tuple[List[Dict[str, str]], List[Dict[str, str]]]:
+    """entry → (A 组置顶条目, C 组 General 条目)，均按分数降序并跳过停用分组。"""
     if lib is None:
-        names: List[str] = []
-        for key in _SEC_KEYS:
-            tags = entry.get(key) or []
-            if key == "general_tags":
-                tags = tags[:max(0, gen_n)]
-            names += [str(t.get("name")) for t in tags if t.get("name")]
-        return [], " ".join(names)
-    hits, c_words = [], []
+        return [], []
+    disabled = set(disabled_groups)
+    hits, general_hits = [], []
     for key in _SEC_KEYS:
         for t in (entry.get(key) or []):
             name = str(t.get("name") or "")
-            v = lib.get(name)
-            if v is None:
-                continue                      # 白名单外丢弃
+            v = lib.get(name.lower())
+            if v is None or v["group"] in disabled:
+                continue
+            item = {"keyword": v["zh"], "related": name,
+                    "description": v["desc"], "group": v["group"]}
             score = -float(t.get("score") or 0)
             if v["group"] == GROUP_CHAR_IP:
-                hits.append((score, {"keyword": v["zh"], "related": name,
-                                     "description": v["desc"], "group": v["group"]}))
+                hits.append((score, item))
             else:
-                c_words.append((score, name, v["zh"]))
+                general_hits.append((score, item))
     hits.sort(key=lambda h: h[0])
-    query = " ".join(x for _, en, zh in sorted(c_words)[:max(0, gen_n)]
-                     for x in (en, zh) if x)
-    return [h[1] for h in hits], query
+    general_hits.sort(key=lambda h: h[0])
+    return [h[1] for h in hits], [g[1] for g in general_hits[:max(0, gen_n)]]
 
 
 def save_tag_results(results: Dict[str, Any]) -> None:
@@ -621,7 +619,9 @@ def remove_tagger() -> Dict[str, Any]:
         except Exception as e:
             return {"ok": False, "error": f"删除失败: {e}"}
     # 模块配置/开关/标签结果一并删除
-    from .workspace_paths import TAGGER_CONFIG_FILE
+    from .sqlite_util import remove_db_files
+    from .workspace_paths import TAGGER_CONFIG_FILE, TAGGER_DB_FILE
+    remove_db_files(TAGGER_CONFIG_FILE.parent / TAGGER_DB_FILE.name)
     shutil.rmtree(TAGGER_CONFIG_FILE.parent, ignore_errors=True)
     return {"ok": True,
             "message": "已删除 Tagger 文件夹" if existed else "目录不存在，无需删除"}
@@ -633,13 +633,13 @@ _NO_STOP = threading.Event()
 
 
 def video_sampling_config() -> Config:
-    """基础采样配置（主设置页 video 段）：点位/每点帧数/长边，LLM 与 Tagger 共用。"""
+    """手动 Tagger 抽帧配置：复用设置页点位数，长边固定 672。"""
     from .config_store import load_config
     video = load_config().get("video") or {}
     cfg = Config(
         sampling_points=max(1, safe_int(video.get("sampling_points"), 11)),
-        frames_per_point=max(1, safe_int(video.get("frames_per_point"), 2)),
-        frame_max_side=max(64, safe_int(video.get("frame_max_side"), 672)),
+        frames_per_point=1,
+        frame_max_side=TAGGER_MAX_SIDE,
     )
     cfg.validate()
     return cfg
@@ -683,6 +683,7 @@ class AnalyzeStream:
         self.broken = False  # 子进程异常/停止/超时后置位
         self._deadline = time.time() + _inference_timeout(video_count)
         self._result_q: "queue.Queue[Optional[Dict[str, Any]]]" = queue.Queue()
+        self._ready_ev = threading.Event()
         self._err_tail: "deque[str]" = deque(maxlen=200)
         self._error = ""
 
@@ -729,7 +730,9 @@ class AnalyzeStream:
                         continue
                     if not isinstance(obj, dict):
                         continue
-                    if obj.get("log"):
+                    if obj.get("ready"):
+                        self._ready_ev.set()
+                    elif obj.get("log"):
                         if self.on_log is not None:
                             try:
                                 self.on_log(str(obj["log"]))
@@ -741,6 +744,7 @@ class AnalyzeStream:
                         self._error = str(obj["error"])
             except Exception:
                 pass
+            self._ready_ev.set()
             self._result_q.put(None)  # stdout EOF 哨兵
 
         def _read_stderr():
@@ -793,12 +797,29 @@ class AnalyzeStream:
                 return None
             return vr
 
+    def wait_ready(self, timeout: float = 120.0) -> bool:
+        """等待分析子进程加载与预热就绪；停止/失败/超时返回 False。"""
+        end = min(self._deadline, time.time() + timeout)
+        while not self._ready_ev.wait(0.1):
+            if self.stop_event is not None and self.stop_event.is_set():
+                self.broken = True
+                return False
+            if time.time() > end:
+                self.broken = True
+                self._error = "引擎启动超时"
+                _terminate_proc(self.p)
+                return False
+        if self.p.poll() is not None or self._error:
+            self.broken = True
+            return False
+        return True
+
     def try_next_result(self) -> Optional[Dict[str, Any]]:
         """非阻塞版 next_result：无就绪结果时返回 None（不置位 broken）。"""
         if self.broken:
             return None
         try:
-            vr = self._result_q.get(timeout=0.02)
+            vr = self._result_q.get_nowait()
         except queue.Empty:
             return None
         if vr is None:  # stdout EOF
@@ -874,6 +895,7 @@ def start_analyze_stream(
         "precision": precision,
         "char_threshold": tag_threshold,
         "ip_threshold": ip_threshold,
+        "general_threshold": tag_threshold,
     }
     try:
         return AnalyzeStream(params, video_count,

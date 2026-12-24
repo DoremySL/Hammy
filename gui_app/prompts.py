@@ -617,7 +617,7 @@ def get_tagger_term(en_name: str) -> Optional[Dict[str, Any]]:
     with connect_db(WORKSPACE_DB_FILE, WORKSPACE_SCHEMA) as conn:
         row = conn.execute(
             "SELECT id, keyword, description, related, group_name FROM term_items "
-            "WHERE group_name IN ('Hammy-tagger', 'Hammy-tagger-G') AND related = ? "
+            "WHERE group_name IN ('Hammy-tagger', 'Hammy-tagger-G') AND lower(related) = lower(?) "
             "ORDER BY sort_order ASC, id ASC LIMIT 1",
             (en_name,),
         ).fetchone()

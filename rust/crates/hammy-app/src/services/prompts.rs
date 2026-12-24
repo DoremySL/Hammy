@@ -1009,7 +1009,7 @@ pub fn get_tagger_term(en_name: &str) -> Option<Value> {
     with_db(&db, WORKSPACE_SCHEMA, false, |conn| {
         let mut stmt = conn.prepare(
             "SELECT id, keyword, description, related, group_name FROM term_items
-             WHERE group_name IN ('Hammy-tagger', 'Hammy-tagger-G') AND related = ?1
+             WHERE group_name IN ('Hammy-tagger', 'Hammy-tagger-G') AND lower(related) = lower(?1)
              ORDER BY sort_order ASC, id ASC LIMIT 1",
         )?;
         let mut rows = stmt.query([en_name])?;
