@@ -2,10 +2,12 @@
 import datetime
 import os
 import re
-import sys
 import threading
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
+
+if TYPE_CHECKING:
+    from .config import Config
 
 from .env import logger
 from .utils import to_long_path, path_exists, path_stat, rename_file
@@ -20,7 +22,7 @@ _WIN_RESERVED_NAMES = frozenset({
 
 _MIN_VALID_YEAR = 2000          # 早于此的日期视为占位/无效
 _MIN_VALID_TIMESTAMP = 100_000_000  # 1973-03-03，早于此视为无效
-_MAX_COLLISION_SUFFIX = 100
+MAX_COLLISION_SUFFIX = 100
 _MAX_STEM_PART_CHARS = 50
 
 _rename_lock = threading.Lock()
@@ -59,7 +61,6 @@ def extract_date_str(video_path: str, creation_time: str) -> str:
         return dt.astimezone().strftime("%Y%m%d-%H%M")
     try:
         st = path_stat(video_path)
-        # 优先 st_birthtime（macOS/BSD），否则取较早的 mtime/ctime
         birth = getattr(st, "st_birthtime", None)
         if birth and birth > _MIN_VALID_TIMESTAMP:
             ts = birth
@@ -67,7 +68,7 @@ def extract_date_str(video_path: str, creation_time: str) -> str:
             ts = min(st.st_mtime, st.st_ctime)
         if ts > _MIN_VALID_TIMESTAMP:
             return datetime.datetime.fromtimestamp(ts).strftime("%Y%m%d-%H%M")
-    except Exception as e:
+    except OSError as e:
         logger.debug(f"读取文件时间戳失败 ({Path(video_path).name}): {e}")
     return datetime.datetime.now().strftime("%Y%m%d-%H%M")
 
@@ -81,14 +82,13 @@ def sanitize_filename(text: str, max_chars: Optional[int] = _MAX_STEM_PART_CHARS
     if max_chars and len(text) > max_chars:
         text = text[:max_chars]
     text = text.rstrip('. _-')
-    if sys.platform == "win32":
-        if text.upper() in _WIN_RESERVED_NAMES:
-            text = text + "_"
+    if text.upper() in _WIN_RESERVED_NAMES:
+        text = text + "_"
     return text or "untitled"
 
 
 def resolve_collision(dest_dir: Path, stem: str, suffix: str, src_long: str,
-                      max_try: int = _MAX_COLLISION_SUFFIX) -> Tuple[Optional[Path], str]:
+                      max_try: int = MAX_COLLISION_SUFFIX) -> Tuple[Optional[Path], str]:
     """解析不冲突的目标路径，返回 (Path, 状态)：ok / skipped / error。"""
     target = dest_dir / f"{stem}{suffix}"
     if not path_exists(target):
@@ -119,7 +119,7 @@ def rename_video(video_path: str, new_stem: str,
 
         try:
             orig_stat = path_stat(p)
-        except Exception as e:
+        except OSError as e:
             logger.debug(f"读取原文件 stat 失败（将不保留时间戳）: {e}")
             orig_stat = None
         ok, err = rename_file(str(p), str(target))
@@ -132,10 +132,10 @@ def rename_video(video_path: str, new_stem: str,
         if orig_stat:
             try:
                 os.utime(to_long_path(str(target)), (orig_stat.st_atime, orig_stat.st_mtime))
-            except Exception as e:
+            except OSError as e:
                 logger.debug(f"保留时间戳失败: {e}")
 
-        _rename_companion_files(p, target)
+        rename_companion_files(p, target)
 
         return str(target), "ok"
 
@@ -143,7 +143,7 @@ def rename_video(video_path: str, new_stem: str,
 _COMPANION_SUFFIXES = (".nfo", ".srt", ".zh.srt", "-poster.jpg")
 
 
-def _rename_companion_files(old_video: Path, new_video: Path,
+def rename_companion_files(old_video: Path, new_video: Path,
                             suffixes: Tuple[str, ...] = _COMPANION_SUFFIXES) -> None:
     """同步重命名同目录下的伴随文件。"""
     old_stem = old_video.stem
@@ -161,7 +161,7 @@ def _rename_companion_files(old_video: Path, new_video: Path,
                 continue
             os.replace(to_long_path(str(old_file)), to_long_path(str(new_file)))
             logger.debug(f"[伴随] {old_file.name} -> {new_file.name}")
-        except Exception as e:
+        except OSError as e:
             logger.debug(f"[伴随] 重命名失败 {old_file.name}: {e}")
 
 
@@ -178,9 +178,9 @@ def _expand_counter(s: str, counter: int) -> str:
                 k, v = k.strip(), v.strip()
                 if k == "padding" and v.isdigit():
                     padding = int(v)
-                elif k == "start" and v.lstrip("-").isdigit():
+                elif k == "start" and (v[1:] if v.startswith("-") else v).isdigit():
                     start = int(v)
-                elif k == "increment" and v.lstrip("-").isdigit():
+                elif k == "increment" and (v[1:] if v.startswith("-") else v).isdigit():
                     increment = int(v)
         return str(start + (counter - 1) * increment).zfill(padding)
     return re.sub(r"\$\{([^}]*)\}", repl, s)
@@ -249,7 +249,7 @@ def apply_manual_transform(stem: str, mode: str, text: str, text2: str = "",
         return stem, "重命名结果为空"
     if case_mode:
         new_stem = _case_transform(new_stem, case_mode)
-    if sys.platform == "win32" and new_stem.upper() in _WIN_RESERVED_NAMES:
+    if new_stem.upper() in _WIN_RESERVED_NAMES:
         return stem, "结果与系统保留名冲突"
     return new_stem, ""
 

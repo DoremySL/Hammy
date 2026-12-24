@@ -7,8 +7,9 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import unittest
 
-from batch_rename.ai import AnalyzeResult, _THUMB_TIME_RE, _call_and_parse
+from batch_rename.ai import AnalyzeResult, _call_and_parse
 from batch_rename.config import Config
+from batch_rename.utils import THUMB_TIME_RE
 from gui_app import discovery, prompts, runner
 
 
@@ -25,11 +26,11 @@ def _call_ai(raw: str) -> AnalyzeResult:
 class TestThumbTimeRegex(unittest.TestCase):
     def test_valid(self):
         for s in ("0:00:05", "00:01:23", "123:45:56"):
-            self.assertTrue(_THUMB_TIME_RE.fullmatch(s))
+            self.assertTrue(THUMB_TIME_RE.fullmatch(s))
 
     def test_invalid(self):
         for s in ("", "01:23", "1:2:3", "00:01:23.5", "abc", "00:01:0a"):
-            self.assertIsNone(_THUMB_TIME_RE.fullmatch(s))
+            self.assertIsNone(THUMB_TIME_RE.fullmatch(s))
 
 
 class TestAiExtractThumbTime(unittest.TestCase):
@@ -101,56 +102,16 @@ class TestBuildPromptThumbTime(unittest.TestCase):
         self.assertEqual(data["thumb_time"], "00:12:34")
 
 
-class TestGetActiveThumbTime(unittest.TestCase):
-    def _get(self, with_tt):
-        with mock.patch("gui_app.config_store.load_config",
-                        return_value={"active_prompt_id": "default"}), \
-             mock.patch("gui_app.prompts.list_presets",
-                        return_value=prompts._builtin_presets()):
-            return prompts.get_active(with_thumb_time=with_tt)
-
-    def test_appends_field_only(self):
-        r = self._get(True)
-        self.assertIn('"thumb_time":', r["prompt"])
-        self.assertIn("从上方截图标注的时间戳中选1个最具海报感与氛围感的帧", r["prompt"])
-        self.assertNotIn("thumb_time", r["system_prompt"])
-
-    def test_default_untouched(self):
-        r = self._get(False)
-        self.assertNotIn("总结最能代表该视频的截图时间戳", r["system_prompt"])
-        self.assertNotIn("thumb_time", r["prompt"])
-
-
 class TestBuildEngineConfigTriState(unittest.TestCase):
-    def _build(self, raw):
-        c = {"ai": {}, "naming": {}, "experimental": {}, "video": {"frame_time_tags": raw}}
-        with mock.patch("gui_app.runner.prompts.get_active",
-                        return_value={"preset": {}, "prompt": "p", "system_prompt": "s"}) as ga:
-            eng = runner.build_engine_config(c)
-        return eng, ga
-
-    def test_mode_0(self):
-        eng, ga = self._build(0)
-        self.assertEqual(eng.frame_time_tags, 0)
-        ga.assert_called_with(with_thumb_time=False)
-
-    def test_mode_1(self):
-        eng, ga = self._build(1)
-        self.assertEqual(eng.frame_time_tags, 1)
-        ga.assert_called_with(with_thumb_time=False)
-
-    def test_mode_2(self):
-        eng, ga = self._build(2)
-        self.assertEqual(eng.frame_time_tags, 2)
-        ga.assert_called_with(with_thumb_time=True)
-
-    def test_string_value(self):
-        eng, _ = self._build("2")
-        self.assertEqual(eng.frame_time_tags, 2)
-
-    def test_invalid_falls_back(self):
-        eng, _ = self._build("x")
-        self.assertEqual(eng.frame_time_tags, 0)
+    def test_tri_state_values(self):
+        cases = [(0, 0, False), (1, 1, False), (2, 2, True), ("2", 2, True), ("x", 0, False)]
+        for raw, expected, with_tt in cases:
+            c = {"ai": {}, "naming": {}, "experimental": {}, "video": {"frame_time_tags": raw}}
+            with mock.patch("gui_app.runner.prompts.get_active",
+                            return_value={"preset": {}, "prompt": "p", "system_prompt": "s"}) as ga:
+                eng = runner.build_engine_config(c)
+            self.assertEqual(eng.frame_time_tags, expected)
+            ga.assert_called_with(with_thumb_time=with_tt)
 
 
 if __name__ == "__main__":

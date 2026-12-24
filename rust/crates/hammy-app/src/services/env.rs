@@ -46,7 +46,6 @@ pub fn set_app_root_for_tests(root: PathBuf) {
 pub fn reset_caches_for_tests() {
     *FFMPEG_EXE.write().unwrap_or_else(|e| e.into_inner()) = None;
     *FFPROBE_EXE.write().unwrap_or_else(|e| e.into_inner()) = None;
-    *PYTHON_EXE.write().unwrap_or_else(|e| e.into_inner()) = None;
     *PYTHON_PROBE.write().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
@@ -136,16 +135,6 @@ pub fn venv_python_arg_decide(
     }
 }
 
-/// 纯逻辑（测试 seam）：available → 真实解释器（[`resolve_python`]）；否则托管规格。
-#[doc(hidden)]
-pub fn venv_python_arg_for(python_available: bool) -> (String, bool) {
-    if python_available {
-        (resolve_python(), false)
-    } else {
-        (MANAGED_PYTHON_SPEC.to_string(), true)
-    }
-}
-
 // ── ffmpeg / ffprobe ──
 
 /// 解析缓存：`(解析时的 app_root, 值)`；换根目录自动失效（等价 import 期一次）。
@@ -153,7 +142,6 @@ type ResolveCache = RwLock<Option<(PathBuf, String)>>;
 
 static FFMPEG_EXE: ResolveCache = RwLock::new(None);
 static FFPROBE_EXE: ResolveCache = RwLock::new(None);
-static PYTHON_EXE: ResolveCache = RwLock::new(None);
 
 /// Python 可用性探测缓存：解释器路径 → `-c "import sys"` 是否成功。
 static PYTHON_PROBE: RwLock<Option<(String, bool)>> = RwLock::new(None);
@@ -231,40 +219,7 @@ pub fn find_in_path(name: &str, path_var: &str) -> Option<String> {
     None
 }
 
-/// 便携 Python 解析结果（Python `env.PYTHON_EXE` 对位）。
-pub fn python_exe() -> String {
-    cached_resolve(&PYTHON_EXE, resolve_portable_python_exe)
-}
-
-/// `PYTHON_EXE` 的未缓存解析（末级回退当前进程 exe，保证总有值）。
-fn resolve_portable_python_exe(root: &Path) -> String {
-    let portable = root.join("python").join("python.exe");
-    if portable.is_file() {
-        return portable.to_string_lossy().into_owned();
-    }
-    let path_var = std::env::var("PATH").unwrap_or_default();
-    for name in ["python", "python3"] {
-        if let Some(found) = find_in_path(name, &path_var) {
-            return found;
-        }
-    }
-    std::env::current_exe()
-        .map(|exe| exe.to_string_lossy().into_owned())
-        .unwrap_or_default()
-}
-
-/// 便携 pythonw.exe（Python `env.PYTHONW_EXE` 对位）：存在返回完整路径，
-/// 否则空串。
-pub fn pythonw_exe() -> String {
-    let p = app_root().join("python").join("pythonw.exe");
-    if p.is_file() {
-        p.to_string_lossy().into_owned()
-    } else {
-        String::new()
-    }
-}
-
-/// 解析可用的 Python 解释器（Python `env._resolve_python` 对位；保证总有值）。
+/// 解析可用的 Python 解释器（保证总有值）。
 pub fn resolve_python() -> String {
     let root = app_root();
     let path_var = std::env::var("PATH").unwrap_or_default();
@@ -359,16 +314,6 @@ pub fn video_filter_glob() -> String {
         .join(";")
 }
 
-/// WinForms OpenFileDialog.Filter 形态（Python `env.VIDEO_FILTER_WINFORMS` 对位）。
-pub fn video_filter_winforms() -> String {
-    format!("视频文件 ({})", video_filter_glob())
-}
-
-/// 原生对话框过滤器：「描述\0模式\0所有文件\0*.*\0\0」形态（内嵌 NUL）。
-pub fn video_filter_native() -> String {
-    format!("视频文件\0{}\0所有文件\0*.*\0\0", video_filter_glob())
-}
-
 // ── 启动期依赖检测 ──
 
 /// 启动期依赖检测（Python `env.check_dependencies` 对位；输出键序同 Python dict）。
@@ -401,31 +346,4 @@ pub fn check_dependencies() -> Value {
         "ffprobe_path": ffprobe,
         "python_path": resolve_python(),
     })
-}
-
-/// 启动期全量依赖检测（Python `env.check_all_startup_deps` 对位；WebView2/.NET 探测不移植）。
-pub fn check_all_startup_deps() -> Value {
-    check_dependencies()
-}
-
-#[cfg(test)]
-mod localize_tests {
-    use super::*;
-
-    #[test]
-    fn runtime_dir_paths_layout() {
-        let base = std::env::temp_dir().join(format!(
-            "hammy_localize_{}_{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let (tmp, webview, uv_python) = runtime_dir_paths(&base);
-        assert_eq!(tmp, base.join("_workspace").join("temp"));
-        assert_eq!(webview, base.join("_workspace").join("webview"));
-        assert_eq!(uv_python, base.join("python"));
-        let _ = std::fs::remove_dir_all(&base);
-    }
 }

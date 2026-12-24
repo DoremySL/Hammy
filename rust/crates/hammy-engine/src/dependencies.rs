@@ -51,51 +51,53 @@ pub fn find_tool(name: &str, app_root: &Path) -> String {
     let local_appdata = std::env::var("LOCALAPPDATA").unwrap_or_default();
     let program_files = std::env::var("ProgramFiles").unwrap_or_default();
     // WinGet portable 包归档布局（Gyan.FFmpeg）
-    let winget_packages = PathBuf::from(&local_appdata)
-        .join("Microsoft")
-        .join("WinGet")
-        .join("Packages");
-    if winget_packages.exists()
-        && let Ok(pkgs) = std::fs::read_dir(&winget_packages)
-    {
-        for pkg in pkgs.flatten() {
-            if !pkg
-                .file_name()
-                .to_string_lossy()
-                .to_lowercase()
-                .starts_with("gyan.ffmpeg")
-            {
-                continue;
-            }
-            // 包目录下按 walkdir 找 bin/{name}.exe（深度限 4 防大目录扫描）
-            let mut stack = vec![(pkg.path(), 0usize)];
-            let mut found: Option<PathBuf> = None;
-            while let Some((dir, depth)) = stack.pop() {
-                if depth > 4 {
+    if !local_appdata.is_empty() {
+        let winget_packages = PathBuf::from(&local_appdata)
+            .join("Microsoft")
+            .join("WinGet")
+            .join("Packages");
+        if winget_packages.exists()
+            && let Ok(pkgs) = std::fs::read_dir(&winget_packages)
+        {
+            let target = format!("{name}{ext}");
+            for pkg in pkgs.flatten() {
+                if !pkg
+                    .file_name()
+                    .to_string_lossy()
+                    .to_lowercase()
+                    .starts_with("gyan.ffmpeg")
+                {
                     continue;
                 }
-                let Ok(rd) = std::fs::read_dir(&dir) else {
-                    continue;
-                };
-                for e in rd.flatten() {
-                    let p = e.path();
-                    if p.is_dir() {
-                        stack.push((p, depth + 1));
-                    } else if p
-                        .file_name()
-                        .map(|n| n.to_string_lossy() == format!("{name}{ext}"))
-                        .unwrap_or(false)
-                    {
-                        found = Some(p);
+                let mut stack = vec![(pkg.path(), 0usize)];
+                let mut found: Option<PathBuf> = None;
+                while let Some((dir, depth)) = stack.pop() {
+                    if depth > 4 {
+                        continue;
+                    }
+                    let Ok(rd) = std::fs::read_dir(&dir) else {
+                        continue;
+                    };
+                    for e in rd.flatten() {
+                        let p = e.path();
+                        if p.is_dir() {
+                            stack.push((p, depth + 1));
+                        } else if p
+                            .file_name()
+                            .map(|n| n.to_string_lossy().eq_ignore_ascii_case(&target))
+                            .unwrap_or(false)
+                        {
+                            found = Some(p);
+                            break;
+                        }
+                    }
+                    if found.is_some() {
                         break;
                     }
                 }
-                if found.is_some() {
-                    break;
+                if let Some(f) = found {
+                    return f.to_string_lossy().to_string();
                 }
-            }
-            if let Some(f) = found {
-                return f.to_string_lossy().to_string();
             }
         }
     }

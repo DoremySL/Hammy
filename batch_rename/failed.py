@@ -3,7 +3,7 @@ import os
 from pathlib import Path
 from typing import List, Optional, Tuple
 
-from .env import logger
+from .env import FAILED_DIR, logger
 from .utils import to_long_path, path_exists, rename_file
 from .naming import resolve_collision
 
@@ -21,22 +21,23 @@ def move_with_companion(full_path: str, subdir: str) -> Tuple[bool, Optional[Pat
             return True, dest, ""
         if status == "error":
             return False, None, "路径冲突"
-        if not rename_file(full_path, str(dest))[0]:
-            return False, None, "系统重命名失败"
+        ok, err = rename_file(full_path, str(dest))
+        if not ok:
+            return False, None, err or "系统重命名失败"
         src_nfo = p.with_suffix(".nfo")
         if path_exists(str(src_nfo)):
             nfo_ok, nfo_err = rename_file(str(src_nfo), str(dest.with_suffix(".nfo")))
             if not nfo_ok:
                 logger.warning(f"移动伴随 NFO 失败: {src_nfo.name}: {nfo_err}")
         return True, dest, ""
-    except Exception as e:
+    except OSError as e:
         return False, None, str(e)
 
 
 def move_to_failed(error_files: List[Tuple[str, str]]) -> None:
     """将处理失败的文件移入 _failed 子目录。"""
     for full_path, fname in error_files:
-        ok, dest, err = move_with_companion(full_path, "_failed")
+        ok, dest, err = move_with_companion(full_path, FAILED_DIR)
         if not ok:
             logger.warning(f"移动失败文件失败: {fname}" + (f": {err}" if err else ""))
             continue

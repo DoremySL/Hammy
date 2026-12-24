@@ -70,7 +70,7 @@ def main() -> int:
         f.write(README_PORTABLE)
 
     # 2.5 前端资源（UI 磁盘加载，必须与 exe 同级；只覆盖应用自有文件）
-    #     前端与 Python 版共用仓库顶层 ui/（Rust 入口 index_tauri.html 在其中）
+    #     前端与 Python 版共用仓库顶层 ui/（ui_loader.rs 动态展开 index.html）
     shutil.copytree(
         os.path.join(os.path.dirname(ROOT), "ui"),
         os.path.join(OUT_DIR, "ui"),

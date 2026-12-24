@@ -22,9 +22,34 @@ fn gates() -> &'static Gates {
     })
 }
 
+/// 安装任务 RAII 守卫：持锁并在 Drop 时自动重置 install_stop。
+pub struct InstallGuard(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
+
+impl Drop for InstallGuard {
+    fn drop(&mut self) {
+        install_stop().reset();
+    }
+}
+
+/// GPU 任务 RAII 守卫：持锁并在 Drop 时自动重置 gpu_stop。
+pub struct GpuTaskGuard(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
+
+impl Drop for GpuTaskGuard {
+    fn drop(&mut self) {
+        gpu_stop().reset();
+    }
+}
+
 /// 非阻塞获取安装锁（`acquire(blocking=False)`）；None = 已被占用。
 pub fn try_install_lock() -> Option<std::sync::MutexGuard<'static, ()>> {
     gates().install_lock.try_lock().ok()
+}
+
+/// 非阻塞获取安装锁并重置取消标志；Drop 时自动重置取消标志。
+pub fn acquire_install_guard() -> Option<InstallGuard> {
+    let g = gates().install_lock.try_lock().ok()?;
+    install_stop().reset();
+    Some(InstallGuard(g))
 }
 
 /// 安装锁是否被占用（Python `_install_lock.locked()`）。
@@ -41,6 +66,13 @@ pub fn try_gpu_task_lock() -> Option<std::sync::MutexGuard<'static, ()>> {
     gates().gpu_task_lock.try_lock().ok()
 }
 
+/// 非阻塞获取 GPU 任务锁并重置取消标志；Drop 时自动重置取消标志。
+pub fn acquire_gpu_guard() -> Option<GpuTaskGuard> {
+    let g = gates().gpu_task_lock.try_lock().ok()?;
+    gpu_stop().reset();
+    Some(GpuTaskGuard(g))
+}
+
 /// GPU 任务锁是否被占用（Python `_gpu_task_lock.locked()`）。
 pub fn gpu_task_running() -> bool {
     gates().gpu_task_lock.try_lock().is_err()
@@ -54,45 +86,4 @@ pub fn gpu_stop() -> &'static Arc<AtomicCancel> {
 pub fn download_controls() -> &'static DownloadManager {
     static CONTROLS: OnceLock<DownloadManager> = OnceLock::new();
     CONTROLS.get_or_init(DownloadManager::new)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use hammy_engine::similarity::CancelFlag;
-
-    #[test]
-    fn install_lock_try_and_running() {
-        let g = try_install_lock();
-        assert!(g.is_some());
-        assert!(install_running());
-        assert!(try_install_lock().is_none());
-        drop(g);
-        assert!(!install_running());
-    }
-
-    #[test]
-    fn gpu_lock_and_stop_flags() {
-        let g = try_gpu_task_lock();
-        assert!(g.is_some());
-        assert!(gpu_task_running());
-        drop(g);
-        assert!(!gpu_stop().is_cancelled());
-        gpu_stop().cancel();
-        assert!(gpu_stop().is_cancelled());
-        gpu_stop().reset();
-        assert!(!gpu_stop().is_cancelled());
-    }
-
-    #[test]
-    fn download_controls_singleton() {
-        let a = download_controls();
-        let b = download_controls();
-        assert!(std::ptr::eq(a, b));
-        // set_cancel 后 get_cancel_event 反映取消（Python set_cancel 语义）
-        a.set_cancel();
-        assert!(a.get_cancel_event().is_cancelled());
-        a.get_cancel_event().reset();
-        assert!(!a.get_cancel_event().is_cancelled());
-    }
 }

@@ -80,9 +80,7 @@ fn panic_payload(info: &std::panic::PanicHookInfo<'_>) -> String {
 
 static MSGBOX_SHOWN: AtomicBool = AtomicBool::new(false);
 
-#[cfg(windows)]
 fn show_error_msgbox_once(msg: &str) {
-    // Python `_msgbox` 对位；进程内至多弹一次
     if MSGBOX_SHOWN
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
         .is_err()
@@ -92,11 +90,7 @@ fn show_error_msgbox_once(msg: &str) {
     show_msgbox(msg, "错误");
 }
 
-#[cfg(not(windows))]
-fn show_error_msgbox_once(_msg: &str) {}
-
-/// Python: `_msgbox(msg, title, flags=0x10)`（MB_ICONERROR）。
-#[cfg(windows)]
+/// 弹出置顶错误框。
 pub fn show_msgbox(msg: &str, title: &str) -> i32 {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         MessageBoxW, MB_ICONERROR, MB_SETFOREGROUND,
@@ -112,11 +106,6 @@ pub fn show_msgbox(msg: &str, title: &str) -> i32 {
             MB_ICONERROR | MB_SETFOREGROUND,
         )
     }
-}
-
-#[cfg(not(windows))]
-pub fn show_msgbox(_msg: &str, _title: &str) -> i32 {
-    0
 }
 
 #[cfg(test)]

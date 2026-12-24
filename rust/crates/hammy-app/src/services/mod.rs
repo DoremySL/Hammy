@@ -22,6 +22,7 @@ pub mod similar;
 pub mod sqlite_util;
 pub mod srt_translate;
 pub mod tagger;
+pub mod term_store;
 #[cfg(test)]
 pub(crate) mod test_util;
 pub mod transcribe;

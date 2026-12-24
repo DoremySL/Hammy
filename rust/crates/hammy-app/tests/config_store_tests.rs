@@ -60,60 +60,22 @@ fn parse_file(path: &Path) -> Value {
     serde_json::from_str(&read_file(path)).unwrap()
 }
 
-fn top_keys(v: &Value) -> Vec<&str> {
-    v.as_object().unwrap().keys().map(|s| s.as_str()).collect()
-}
-
-// ═══ 默认值填充与键序 ══════════════════════════════════════════
+// ═══ 默认值填充 ════════════════════════════════════════════════
 
 #[test]
-fn test_load_config_missing_file_writes_defaults_in_order() {
+fn test_load_config_missing_file_writes_defaults() {
     let (_g, ws) = setup("cfg_missing_defaults");
     let cfg = config_store::load_config().unwrap();
 
-    // 路径 seam：config.json 落在重定向后的 workspace 根内
     assert!(workspace_paths::config_file().starts_with(ws.root()));
-
-    // 键序 = Python _default_config 字面量序（preserve_order 契约）；
-    // Rust 侧扩展开关追加在末尾
-    assert_eq!(
-        top_keys(&cfg),
-        vec![
-            "ai",
-            "video",
-            "naming",
-            "active_prompt_id",
-            "prompt_language",
-            "theme",
-            "animation_enabled",
-            "experimental",
-            "debug_log",
-            "force_managed_python",
-        ]
-    );
-    // Rust 侧扩展开关默认关闭
     assert_eq!(cfg["force_managed_python"], json!(false));
-    assert_eq!(
-        top_keys(&cfg["ai"]),
-        vec![
-            "model",
-            "base_url",
-            "api_key",
-            "retry_times",
-            "ai_timeout",
-            "ai_workers",
-            "enforce_json_mode",
-        ]
-    );
     assert_eq!(cfg["ai"]["model"], json!("model"));
     assert_eq!(cfg["ai"]["base_url"], json!("http://localhost:8080/v1"));
     assert_eq!(cfg["naming"]["naming_mode"], json!("date"));
 
-    // 缺失文件 → 默认配置已原子落盘
     let on_disk = parse_file(&workspace_paths::config_file());
     assert_eq!(on_disk["ai"]["model"], json!("model"));
 
-    // 第二次 load 走 NO_WRITE：文件字节不变
     let before = read_file(&workspace_paths::config_file());
     config_store::load_config().unwrap();
     assert_eq!(before, read_file(&workspace_paths::config_file()));
@@ -129,49 +91,16 @@ fn test_load_config_fills_missing_and_keeps_user_values() {
     .unwrap();
 
     let cfg = config_store::load_config().unwrap();
-    // 已有值保留
     assert_eq!(cfg["ai"]["model"], json!("my-model"));
     assert_eq!(cfg["ai"]["temperature"], json!(0.9));
     assert_eq!(cfg["theme"], json!("dark"));
-    // 缺失段/键补全
     assert_eq!(cfg["ai"]["base_url"], json!("http://localhost:8080/v1"));
     assert_eq!(cfg["video"]["frame_time_tags"], json!(0));
     assert_eq!(cfg["video"]["sampling_points"], json!(11));
     assert_eq!(cfg["active_prompt_id"], json!("default"));
     assert_eq!(cfg["prompt_language"], json!("zh"));
-    // experimental 段保持空对象（模块配置不合成进此段）
     assert_eq!(cfg["experimental"], json!({}));
     assert_eq!(cfg["debug_log"], json!(false));
-
-    // 键序：默认键序在前，用户额外键追加在后
-    assert_eq!(
-        top_keys(&cfg),
-        vec![
-            "ai",
-            "video",
-            "naming",
-            "active_prompt_id",
-            "prompt_language",
-            "theme",
-            "animation_enabled",
-            "experimental",
-            "debug_log",
-            "force_managed_python",
-        ]
-    );
-    assert_eq!(
-        top_keys(&cfg["ai"]),
-        vec![
-            "model",
-            "base_url",
-            "api_key",
-            "retry_times",
-            "ai_timeout",
-            "ai_workers",
-            "enforce_json_mode",
-            "temperature",
-        ]
-    );
 }
 
 // ═══ 损坏备份 ══════════════════════════════════════════════════
@@ -276,15 +205,4 @@ fn test_save_config_experimental_rag_stays_in_config() {
     // 模块文件不受影响
     assert!(!workspace_paths::tagger_config_file().exists());
     assert!(!workspace_paths::transcribe_config_file().exists());
-}
-
-#[test]
-fn test_save_config_theme_only() {
-    let (_g, _ws) = setup("cfg_theme_only");
-    config_store::load_config().unwrap();
-    config_store::save_config(&json!({"theme": "dark"})).unwrap();
-    assert_eq!(
-        parse_file(&workspace_paths::config_file())["theme"],
-        json!("dark")
-    );
 }

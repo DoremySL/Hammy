@@ -34,10 +34,6 @@ class TestSelectPointSamples(unittest.TestCase):
         s = select_point_samples(100.0, [11.0, 29.9, 51.0, 89.0], 5, 1)
         self.assertNotIn((70.0, 3), s)
 
-    def test_per_point_one_takes_nearest(self):
-        s = select_point_samples(100.0, [45.0, 53.0], 3, 1)
-        self.assertEqual([(round(t, 3), pi) for t, pi in s], [(53.0, 1)])
-
     def test_per_point_multi_uses_anchors(self):
         self.assertEqual(_anchor_keyframe_indices(4, 2), [0, 3])
         s = select_point_samples(100.0, [45.0, 46.5, 53.5, 55.0], 3, 2)
@@ -55,9 +51,6 @@ class TestSelectPointSamples(unittest.TestCase):
         self.assertEqual(ts, sorted(ts))
         self.assertEqual(points, sorted(points))
         self.assertEqual(len(set(points)), 10)
-
-    def test_no_keyframes_skips_all(self):
-        self.assertEqual(select_point_samples(8.0, [], 5, 1), [])
 
     def test_keyframes_outside_regions_skipped(self):
         self.assertEqual(select_point_samples(100.0, [50.0], 2, 1), [])

@@ -191,7 +191,12 @@ fn download_after_begin(source: &str, repo_id: &str, files: &[String]) -> Value 
                 serde_json::to_value(r)
                     .unwrap_or_else(|_| json!({"ok": false, "error": "下载结果序列化失败"}))
             })
-            .unwrap_or_else(|e| json!({"ok": false, "error": format!("下载过程异常: {e}")}))
+            .unwrap_or_else(|e| match e {
+                hammy_infra::downloader::DownloadError::Cancelled => {
+                    json!({"ok": false, "cancelled": true, "error": "下载已取消"})
+                }
+                other => json!({"ok": false, "error": format!("下载过程异常: {other}")}),
+            })
     }))
     .unwrap_or_else(|_| json!({"ok": false, "error": "下载过程异常: 内部错误"}));
     // Python 对位 finally 体：先推送结果再释放坑位
@@ -552,14 +557,7 @@ mod tests {
         let r = model_download("hf", "auth/repo", &["m.gguf".to_string()]);
         clear_push();
         assert_eq!(r["ok"], json!(false), "{r}");
-        // Python：下载引擎异常被 mixin 捕获 → "下载过程异常: {e}"
-        assert_eq!(
-            r["error"],
-            json!(format!(
-                "下载过程异常: {}",
-                hammy_infra::downloader::DownloadError::Cancelled
-            ))
-        );
+        assert_eq!(r["cancelled"], json!(true), "{r}");
 
         // finally 语义：hfDownloadDone 仍推送 + 坑位释放（可再次占坑）
         let events = got.lock().unwrap();

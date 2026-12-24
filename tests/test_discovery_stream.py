@@ -75,7 +75,7 @@ class TestScanStreamBucket(unittest.TestCase):
             self.assertTrue(discovery._is_stream_video(str(flv)))
             self.assertFalse(discovery._is_stream_video(str(Path(root, "a.txt"))))
 
-    def test_processable_videos_includes_weak(self):
+    def test_collect_all_includes_weak(self):
         # 去重/相似等处理型扫描纳入弱索引封装（已可直接处理）
         with tempfile.TemporaryDirectory() as root:
             Path(root, "a.mp4").write_bytes(b"junk")
@@ -84,7 +84,7 @@ class TestScanStreamBucket(unittest.TestCase):
             Path(root, "d.flv").write_bytes(_flv())
             with mock.patch.object(discovery, "load_manifest",
                                    lambda: {"roots": [root], "adhoc_files": []}):
-                names = [Path(v).name for v in discovery.processable_videos()]
+                names = [Path(v).name for v in discovery.collect_all()]
         self.assertEqual(names, ["a.mp4", "b.ts", "c.mpg", "d.flv"])
 
 

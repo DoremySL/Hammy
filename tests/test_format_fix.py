@@ -1,5 +1,6 @@
 """format_fix：_decodable 命令形态与返回值映射。"""
 import sys
+import tempfile
 from pathlib import Path
 from unittest import mock
 
@@ -13,7 +14,7 @@ class TestDecodable(unittest.TestCase):
     def _patch(self, result):
         captured = {}
 
-        def fake_run(cmd, timeout):
+        def fake_run(cmd, timeout, stop_event=None):
             captured.update(cmd=cmd, timeout=timeout)
             return result
 
@@ -39,9 +40,8 @@ class TestDecodable(unittest.TestCase):
 
 class TestConvertContainer(unittest.TestCase):
     def _run(self, name, info):
-        format_fix.reset_cancel()
         with mock.patch.object(format_fix, "path_exists", lambda p: True), \
-             mock.patch.object(format_fix, "_probe_json", lambda p: info), \
+             mock.patch.object(format_fix, "_probe_json", lambda p, stop_event=None: info), \
              mock.patch.object(format_fix, "_ensure_tools", lambda: None):
             return format_fix.convert_container(name)
 
@@ -74,6 +74,35 @@ class TestConvertContainer(unittest.TestCase):
             r = self._run("batch_04", info)
         self.assertTrue(r.get("ok"))
         self.assertEqual(remux.call_args.args[2], "batch_04")
+
+
+class TestScanFixable(unittest.TestCase):
+    def test_merged_items_with_convert_flag(self):
+        from gui_app.api_mixins import sources as sources_mod
+        from gui_app.api_mixins.sources import SourcesMixin
+        extless = [
+            {"path": r"D:\x\a", "name": "a", "dir": r"D:\x", "size": 10,
+             "ok": True, "ext": ".avi", "codecs": "h264", "reason": ""},
+            {"path": r"D:\x\b", "name": "b", "dir": r"D:\x", "size": 20,
+             "ok": True, "ext": ".ts", "codecs": "h264", "reason": ""},
+            {"path": r"D:\x\c", "name": "c", "dir": r"D:\x", "size": 5,
+             "ok": False, "ext": None, "codecs": "", "reason": "无法识别"},
+        ]
+        stream = [{"path": r"D:\x\d.ts", "name": "d.ts", "dir": r"D:\x", "size": 99}]
+        with tempfile.TemporaryDirectory() as root:
+            with mock.patch.object(sources_mod, "load_manifest", lambda: {"roots": [root]}), \
+                 mock.patch.object(sources_mod.format_fix, "scan_extensionless",
+                                   lambda roots, stop_event=None: extless), \
+                 mock.patch.object(sources_mod.discovery, "scan_all",
+                                   lambda: {"stream": stream}):
+                r = SourcesMixin().scan_fixable()
+        items = {it["name"]: it for it in r["items"]}
+        self.assertEqual(len(items), 4)
+        self.assertFalse(items["a"]["convert"])
+        self.assertTrue(items["b"]["convert"])
+        self.assertFalse(items["c"]["convert"])
+        self.assertTrue(items["d.ts"]["convert"] and items["d.ts"]["ok"])
+        self.assertEqual(r["roots"], 1)
 
 
 if __name__ == "__main__":

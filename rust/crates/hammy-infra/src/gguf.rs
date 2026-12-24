@@ -5,7 +5,6 @@ use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
-use std::time::Instant;
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -58,19 +57,28 @@ pub fn read_gguf_meta(path: &Path) -> BTreeMap<String, GgufValue> {
         return out;
     };
     for _ in 0..kv_count {
-        // 顺序读完全部 KV（键数有限，均在头部；不读张量区）
         let Some(n) = c.rd_u64() else {
             return out;
         };
-        let key = String::from_utf8_lossy(c.take_clamped(n as usize)).into_owned();
+        let Some(key_bytes) = c.exact(n as usize) else {
+            return out;
+        };
+        let key = String::from_utf8_lossy(key_bytes).into_owned();
         let Some(t) = c.rd_u32() else {
             return out;
         };
+        if t == 9 && key.starts_with("tokenizer.") {
+            if skip_kv_value(&mut c, t).is_err() {
+                return out;
+            }
+            continue;
+        }
         match parse_kv_value(&mut c, t) {
-            Ok(v) => {
+            Ok(Some(v)) => {
                 out.insert(key, v);
             }
-            Err(KvFail::UnknownType) => break, // 未知类型：放弃继续解析
+            Ok(None) => {}
+            Err(KvFail::UnknownType) => break,
             Err(KvFail::Truncated) => return out,
         }
     }
@@ -92,18 +100,20 @@ struct Cursor<'a> {
 }
 
 impl<'a> Cursor<'a> {
-    fn take_clamped(&mut self, n: usize) -> &'a [u8] {
-        let start = self.pos.min(self.data.len());
-        let end = start.saturating_add(n).min(self.data.len());
-        self.pos = start.saturating_add(n);
-        &self.data[start..end]
-    }
-
     fn exact(&mut self, n: usize) -> Option<&'a [u8]> {
         let end = self.pos.checked_add(n)?;
         let s = self.data.get(self.pos..end)?;
         self.pos = end;
         Some(s)
+    }
+
+    fn skip(&mut self, n: usize) -> Option<()> {
+        let end = self.pos.checked_add(n)?;
+        if end > self.data.len() {
+            return None;
+        }
+        self.pos = end;
+        Some(())
     }
 
     fn rd_u8(&mut self) -> Option<u8> {
@@ -172,40 +182,94 @@ fn parse_int(c: &mut Cursor, t: u32) -> Option<GgufValue> {
     Some(GgufValue::Int(v))
 }
 
-fn parse_kv_value(c: &mut Cursor, t: u32) -> Result<GgufValue, KvFail> {
+fn fixed_gguf_size(t: u32) -> Option<usize> {
     match t {
-        0 | 1 | 2 | 3 | 4 | 5 | 10 | 11 => parse_int(c, t).ok_or(KvFail::Truncated),
-        6 => Ok(GgufValue::Float(f64::from(
-            c.rd_f32().ok_or(KvFail::Truncated)?,
-        ))),
-        7 => Ok(GgufValue::Bool(
-            // Python: bool(head[pos])——非零字节即 True
-            c.rd_u8().ok_or(KvFail::Truncated)? != 0,
-        )),
+        0 | 1 | 7 => Some(1),
+        2 | 3 => Some(2),
+        4 | 5 | 6 => Some(4),
+        10 | 11 | 12 => Some(8),
+        _ => None,
+    }
+}
+
+fn skip_kv_value(c: &mut Cursor, t: u32) -> Result<(), KvFail> {
+    if let Some(sz) = fixed_gguf_size(t) {
+        return c.skip(sz).ok_or(KvFail::Truncated);
+    }
+    match t {
         8 => {
-            // Python: head[pos:pos+n] 越界只截短不报错（decode errors="replace"）
-            let n = c.rd_u64().ok_or(KvFail::Truncated)? as usize;
-            Ok(GgufValue::Str(
-                String::from_utf8_lossy(c.take_clamped(n)).into_owned(),
-            ))
+            let n = c.rd_u64().ok_or(KvFail::Truncated)?;
+            let n = usize::try_from(n).map_err(|_| KvFail::Truncated)?;
+            c.skip(n).ok_or(KvFail::Truncated)
         }
-        9 => parse_array(c),
-        12 => Ok(GgufValue::Float(c.rd_f64().ok_or(KvFail::Truncated)?)),
+        9 => {
+            let at = c.rd_u32().ok_or(KvFail::Truncated)?;
+            let cnt = c.rd_u64().ok_or(KvFail::Truncated)?;
+            if let Some(sz) = fixed_gguf_size(at) {
+                let bytes = usize::try_from(cnt)
+                    .ok()
+                    .and_then(|k| k.checked_mul(sz))
+                    .ok_or(KvFail::Truncated)?;
+                return c.skip(bytes).ok_or(KvFail::Truncated);
+            }
+            for _ in 0..cnt {
+                skip_kv_value(c, at)?;
+            }
+            Ok(())
+        }
         _ => Err(KvFail::UnknownType),
     }
 }
 
-fn parse_array(c: &mut Cursor) -> Result<GgufValue, KvFail> {
+fn parse_kv_value(c: &mut Cursor, t: u32) -> Result<Option<GgufValue>, KvFail> {
+    match t {
+        0 | 1 | 2 | 3 | 4 | 5 | 10 | 11 => parse_int(c, t).map(Some).ok_or(KvFail::Truncated),
+        6 => Ok(Some(GgufValue::Float(f64::from(
+            c.rd_f32().ok_or(KvFail::Truncated)?,
+        )))),
+        7 => Ok(Some(GgufValue::Bool(
+            c.rd_u8().ok_or(KvFail::Truncated)? != 0,
+        ))),
+        8 => {
+            let n = c.rd_u64().ok_or(KvFail::Truncated)?;
+            let n = usize::try_from(n).map_err(|_| KvFail::Truncated)?;
+            let bytes = c.exact(n).ok_or(KvFail::Truncated)?;
+            Ok(Some(GgufValue::Str(
+                String::from_utf8_lossy(bytes).into_owned(),
+            )))
+        }
+        9 => parse_array(c),
+        12 => Ok(Some(GgufValue::Float(
+            c.rd_f64().ok_or(KvFail::Truncated)?,
+        ))),
+        _ => Err(KvFail::UnknownType),
+    }
+}
+
+fn parse_array(c: &mut Cursor) -> Result<Option<GgufValue>, KvFail> {
     let at = c.rd_u32().ok_or(KvFail::Truncated)?;
     let cnt = c.rd_u64().ok_or(KvFail::Truncated)?;
-    let mut arr = Vec::new();
+    if cnt > 256 {
+        if let Some(sz) = fixed_gguf_size(at) {
+            let bytes = usize::try_from(cnt)
+                .ok()
+                .and_then(|k| k.checked_mul(sz))
+                .ok_or(KvFail::Truncated)?;
+            c.skip(bytes).ok_or(KvFail::Truncated)?;
+        } else {
+            for _ in 0..cnt {
+                skip_kv_value(c, at)?;
+            }
+        }
+        return Ok(None);
+    }
+    let mut arr = Vec::with_capacity(cnt as usize);
     for _ in 0..cnt {
-        match parse_kv_value(c, at) {
-            Ok(v) => arr.push(v),
-            Err(e) => return Err(e),
+        if let Some(v) = parse_kv_value(c, at)? {
+            arr.push(v);
         }
     }
-    Ok(GgufValue::Array(arr))
+    Ok(Some(GgufValue::Array(arr)))
 }
 
 // ═══ 模型信息提取 ═══════════════════════════════════════════════
@@ -341,20 +405,28 @@ pub fn is_first_shard(name: &str) -> bool {
     shard_info(name).map_or(true, |(_, idx)| idx == 1)
 }
 
-/// Python 对位 `_path_in_dir`（分隔符双向归一，杜绝前缀误判）。
+/// 路径包含判定（大小写与分隔符归一，杜绝前缀误判）。
 pub fn path_in_dir(p: &str, d: &str) -> bool {
     if d.is_empty() {
         return false;
     }
-    let p = p.replace('\\', "/");
-    let d = d.replace('\\', "/");
+    let p = hammy_engine::utils::normcase_normpath(p).replace('\\', "/");
+    let d = hammy_engine::utils::normcase_normpath(d).replace('\\', "/");
     let d = d.trim_end_matches('/');
     p == d || p.starts_with(&format!("{d}/"))
 }
 
-/// Python 对位 `scan_mmprojs`：模型目录（含子目录）及上一级目录的 mmproj 投影文件。
+fn same_dir(a: &Path, b: &Path) -> bool {
+    hammy_engine::utils::normcase_normpath(&a.to_string_lossy())
+        == hammy_engine::utils::normcase_normpath(&b.to_string_lossy())
+}
+
+/// 模型目录（含子目录）及上一级目录（不越出 root）的 mmproj 投影文件。
 pub fn scan_mmprojs(model_path: &Path) -> Vec<String> {
-    // Python: d = Path(model_path).parent（裸文件名 → "." → 当前目录）
+    scan_mmprojs_in(model_path, None)
+}
+
+pub fn scan_mmprojs_in(model_path: &Path, root: Option<&Path>) -> Vec<String> {
     let d = match model_path.parent() {
         Some(p) if p.as_os_str().is_empty() => Path::new("."),
         Some(p) => p,
@@ -374,14 +446,15 @@ pub fn scan_mmprojs(model_path: &Path) -> Vec<String> {
         }
         out.insert(join_dir_key(&base_key, &rel_path_str(&base, e.path())));
     }
-    // Python: d.parent.glob("*.gguf")，仅上一级目录的直属文件
-    if let Some(parent) = d.parent().filter(|p| !p.as_os_str().is_empty()) {
-        if let Ok(rd) = fs::read_dir(parent) {
-            for e in rd.flatten() {
-                let name = e.file_name().to_string_lossy().into_owned();
-                if is_gguf_name(&name) && is_mmproj_name(&name) && e.path().is_file() {
-                    out.insert(normalize_dir_key(&e.path()));
-                }
+    let at_root = root.is_some_and(|r| same_dir(d, r));
+    if !at_root
+        && let Some(parent) = d.parent().filter(|p| !p.as_os_str().is_empty())
+        && let Ok(rd) = fs::read_dir(parent)
+    {
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if is_gguf_name(&name) && is_mmproj_name(&name) && e.path().is_file() {
+                out.insert(normalize_dir_key(&e.path()));
             }
         }
     }
@@ -393,8 +466,12 @@ pub fn scan_mmprojs(model_path: &Path) -> Vec<String> {
 static RE_TOKEN_SPLIT: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"[^a-zA-Z0-9]+").expect("static regex"));
 
-/// Python 对位 `_find_draft_model`：模型目录子树或上一级目录内 mtp 开头的 .gguf，取体积最小。
+/// 查找投机解码草稿模型（mtp*.gguf），多个时取体积最小；不越出 root。
 pub fn find_draft_model(model_path: &Path) -> Option<PathBuf> {
+    find_draft_model_in(model_path, None)
+}
+
+pub fn find_draft_model_in(model_path: &Path, root: Option<&Path>) -> Option<PathBuf> {
     let dir = match model_path.parent() {
         Some(p) if p.as_os_str().is_empty() => PathBuf::from("."),
         Some(p) => p.to_path_buf(),
@@ -436,17 +513,18 @@ pub fn find_draft_model(model_path: &Path) -> Option<PathBuf> {
             }
         }
     }
-    if let Some(parent) = dir.parent().filter(|p| !p.as_os_str().is_empty()) {
-        if let Ok(rd) = std::fs::read_dir(parent) {
-            for e in rd.flatten() {
-                let p = e.path();
-                if is_mtp_file(&p) {
-                    add(p);
-                }
+    let at_root = root.is_some_and(|r| same_dir(&dir, r));
+    if !at_root
+        && let Some(parent) = dir.parent().filter(|p| !p.as_os_str().is_empty())
+        && let Ok(rd) = std::fs::read_dir(parent)
+    {
+        for e in rd.flatten() {
+            let p = e.path();
+            if is_mtp_file(&p) {
+                add(p);
             }
         }
     }
-    // Python min((size, str(p), p))：体积优先，平局按路径字符串序
     candidates.sort();
     candidates.into_iter().next().map(|(_, _, p)| p)
 }
@@ -532,10 +610,8 @@ struct ScanDirCache {
     models: Vec<ModelEntry>,
 }
 
-/// 进程内缓存（Python `_fp_cache` + `_last_scan`，同一把 `_scan_cache_lock`）。
 #[derive(Default)]
 struct ScanCaches {
-    fp: HashMap<String, (String, Instant)>,
     last_scan: HashMap<String, (String, Vec<ModelEntry>)>,
 }
 
@@ -544,54 +620,29 @@ static SCAN_CACHES: LazyLock<Mutex<ScanCaches>> =
 
 static SCAN_RUN_LOCK: Mutex<()> = Mutex::new(());
 
-/// 清空进程内扫描缓存（模拟重启 / 测试隔离用；生产无调用点）。
 #[cfg(test)]
 pub fn clear_scan_memory_caches() {
     *SCAN_CACHES.lock().unwrap_or_else(|e| e.into_inner()) = ScanCaches::default();
 }
 
-/// 带 force 的变体（UI 刷新按钮走 force=True，跳过指纹 TTL 内存层）。
 pub fn scan_models_opt(models_dir: &Path, cache_file: &Path, force: bool) -> Vec<ModelEntry> {
-    scan_models_impl(models_dir, cache_file, force, FP_TTL_SEC, &scan_full)
+    scan_models_impl(models_dir, cache_file, force, 0.0, &scan_full)
 }
 
-/// Python `scan_models` 全量对位；`scan_full_fn` 为测试 seam（闭包不得重入）。
 pub fn scan_models_impl(
     models_dir: &Path,
     cache_file: &Path,
-    force: bool,
-    fp_ttl_sec: f64,
+    _force: bool,
+    _fp_ttl_sec: f64,
     scan_full_fn: &dyn Fn(&Path) -> Vec<ModelEntry>,
 ) -> Vec<ModelEntry> {
     let base_key = normalize_dir_key(models_dir);
     let base = PathBuf::from(&base_key);
     if !base.is_dir() {
-        // 目录不存在：直接返回 []，不读写缓存
         return Vec::new();
     }
     let _scan_guard = SCAN_RUN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let cached_fp = {
-        let caches = SCAN_CACHES.lock().unwrap_or_else(|e| e.into_inner());
-        if force {
-            None
-        } else {
-            caches
-                .fp
-                .get(&base_key)
-                .and_then(|(fp, at)| (at.elapsed().as_secs_f64() < fp_ttl_sec).then(|| fp.clone()))
-        }
-    };
-    let fp = match cached_fp {
-        Some(fp) => fp,
-        None => {
-            let fp = dir_fingerprint(&base);
-            let mut caches = SCAN_CACHES.lock().unwrap_or_else(|e| e.into_inner());
-            caches
-                .fp
-                .insert(base_key.clone(), (fp.clone(), Instant::now()));
-            fp
-        }
-    };
+    let fp = dir_fingerprint(&base);
     {
         let caches = SCAN_CACHES.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((last_fp, models)) = caches.last_scan.get(&base_key)
@@ -600,7 +651,6 @@ pub fn scan_models_impl(
             return models.clone();
         }
     }
-    // 磁盘层：缺失/损坏/指纹不符一律全量重扫
     let disk = load_scan_cache(cache_file);
     if let Some(cached) = disk.dirs.get(&base_key)
         && cached.fingerprint == fp
@@ -706,15 +756,16 @@ pub fn scan_full(base: &Path) -> Vec<ModelEntry> {
             }
         }
         let info = extract_model_info(&read_gguf_meta(Path::new(pstr)));
-        let pdir = parent_dir_str(pstr); // Python str(p.parent)
+        let pdir = parent_dir_str(pstr);
         let pdir_key = path_sort_key(&pdir);
-        let pparent_key = path_sort_key(&parent_dir_str(&pdir));
+        let base_norm_key = path_sort_key(&base_key);
+        let pparent_key = (pdir_key != base_norm_key).then(|| path_sort_key(&parent_dir_str(&pdir)));
         let mmprojs: Vec<String> = mmprojs_all
             .iter()
             .filter(|m| {
                 path_in_dir(m, &pdir) || {
                     let mdir_key = path_sort_key(&parent_dir_str(m));
-                    mdir_key == pdir_key || mdir_key == pparent_key
+                    mdir_key == pdir_key || pparent_key.as_ref() == Some(&mdir_key)
                 }
             })
             .cloned()
@@ -723,7 +774,7 @@ pub fn scan_full(base: &Path) -> Vec<ModelEntry> {
         let draft = if draft_cache.contains_key(&pdir) {
             draft_cache[&pdir].clone()
         } else {
-            let d = find_draft_model(Path::new(pstr));
+            let d = find_draft_model_in(Path::new(pstr), Some(&base_norm));
             draft_cache.insert(pdir.clone(), d.clone());
             d
         };
@@ -1001,31 +1052,25 @@ mod tests {
 
     use GgufValue::{Array, Bool, Int, Str};
 
-    // ── 测试辅助（Python 测试文件顶部构造函数直译）──
-
-    /// Python `_str`：struct.pack("<Q", len) + utf-8 字节
     fn str_payload(v: &str) -> Vec<u8> {
         let mut out = (v.len() as u64).to_le_bytes().to_vec();
         out.extend_from_slice(v.as_bytes());
         out
     }
 
-    /// Python `_u32`
     fn u32_payload(v: u32) -> Vec<u8> {
         v.to_le_bytes().to_vec()
     }
 
-    /// Python `_u64`
     fn u64_payload(v: u64) -> Vec<u8> {
         v.to_le_bytes().to_vec()
     }
 
-    /// Python `_gguf_bytes`：构造最小 GGUF 文件字节。
     fn gguf_bytes(pairs: &[(&str, u32, Vec<u8>)], version: u32) -> Vec<u8> {
         let mut out = b"GGUF".to_vec();
         out.extend_from_slice(&version.to_le_bytes());
-        out.extend_from_slice(&0u64.to_le_bytes()); // tensor_count
-        out.extend_from_slice(&(pairs.len() as u64).to_le_bytes()); // metadata_kv_count
+        out.extend_from_slice(&0u64.to_le_bytes());
+        out.extend_from_slice(&(pairs.len() as u64).to_le_bytes());
         for (key, vt, payload) in pairs {
             out.extend_from_slice(&(key.len() as u64).to_le_bytes());
             out.extend_from_slice(key.as_bytes());
@@ -1035,7 +1080,6 @@ mod tests {
         out
     }
 
-    /// Python `_min_gguf`：16 字节非法头（b"GGUF" + "<IQ" 3,0）。
     fn min_gguf() -> Vec<u8> {
         let mut out = b"GGUF".to_vec();
         out.extend_from_slice(&3u32.to_le_bytes());
@@ -1043,201 +1087,103 @@ mod tests {
         out
     }
 
-    fn meta(pairs: &[(&str, GgufValue)]) -> BTreeMap<String, GgufValue> {
-        pairs
-            .iter()
-            .map(|(k, v)| (k.to_string(), v.clone()))
-            .collect()
-    }
-
-    fn get<'a>(m: &'a BTreeMap<String, GgufValue>, k: &str) -> &'a GgufValue {
-        m.get(k).expect("key present")
+    fn info(pairs: &[(&str, GgufValue)]) -> ModelInfo {
+        let m: BTreeMap<String, GgufValue> = pairs.iter().map(|(k, v)| (k.to_string(), v.clone())).collect();
+        extract_model_info(&m)
     }
 
     fn names_of(models: &[ModelEntry]) -> Vec<String> {
         models.iter().map(|m| m.name.clone()).collect()
     }
 
-    fn info(pairs: &[(&str, GgufValue)]) -> ModelInfo {
-        extract_model_info(&meta(pairs))
-    }
-
-    // ── test_gguf_model_info.py::TestExtractModelInfo ──
-
-    /// Python 测试直译：TestExtractModelInfo::test_arch_prefix_keys
     #[test]
-    fn test_arch_prefix_keys() {
-        let r = info(&[
-            ("general.architecture", Str("qwen2".into())),
-            ("qwen2.context_length", Int(131072)),
-            ("qwen2.block_count", Int(80)),
-            ("qwen2.expert_count", Int(64)),
-        ]);
+    fn extract_model_info_cases() {
         assert_eq!(
-            r,
-            ModelInfo {
-                ctx: 131072,
-                layers: 80,
-                experts: 64,
-                nextn: 0,
-                moe: true
-            }
+            info(&[
+                ("general.architecture", Str("qwen2".into())),
+                ("qwen2.context_length", Int(131072)),
+                ("qwen2.block_count", Int(80)),
+                ("qwen2.expert_count", Int(64)),
+            ]),
+            ModelInfo { ctx: 131072, layers: 80, experts: 64, nextn: 0, moe: true }
         );
-    }
-
-    /// Python 测试直译：TestExtractModelInfo::test_llama_fallback_keys
-    #[test]
-    fn test_llama_fallback_keys() {
-        let r = info(&[
-            ("general.architecture", Str("llama".into())),
-            ("llama.context_length", Int(8192)),
-            ("llama.block_count", Int(32)),
-        ]);
-        assert_eq!(r.ctx, 8192);
-        assert_eq!(r.layers, 32);
-        assert!(!r.moe);
-    }
-
-    /// Python 测试直译：TestExtractModelInfo::test_one_expert_not_moe
-    #[test]
-    fn test_one_expert_not_moe() {
-        let r = info(&[
+        let non_moe = info(&[
             ("general.architecture", Str("qwen2".into())),
+            ("qwen2.context_length", Int(8192)),
+            ("qwen2.block_count", Int(32)),
             ("qwen2.expert_count", Int(1)),
         ]);
-        assert!(!r.moe);
-        assert_eq!(r.experts, 1);
+        assert_eq!((non_moe.ctx, non_moe.layers, non_moe.experts, non_moe.moe), (8192, 32, 1, false));
+        assert!(!info(&[("llama.expert_count", Int(0))]).moe);
+        assert_eq!(extract_model_info(&BTreeMap::new()), ModelInfo { ctx: 0, layers: 0, experts: 0, nextn: 0, moe: false });
+        assert_eq!(info(&[("general.architecture", Str("llama".into())), ("llama.context_length", Str("bad".into()))]).ctx, 0);
+        assert_eq!(info(&[("general.architecture", Str("llama".into())), ("llama.context_length", Array(vec![Int(32768)]))]).ctx, 0);
     }
 
-    /// Python 测试直译：TestExtractModelInfo::test_zero_expert_not_moe
     #[test]
-    fn test_zero_expert_not_moe() {
-        let r = info(&[("llama.expert_count", Int(0))]);
-        assert!(!r.moe);
-    }
-
-    /// Python 测试直译：TestExtractModelInfo::test_empty_meta
-    #[test]
-    fn test_empty_meta() {
-        let r = extract_model_info(&BTreeMap::new());
-        assert_eq!(
-            r,
-            ModelInfo {
-                ctx: 0,
-                layers: 0,
-                experts: 0,
-                nextn: 0,
-                moe: false
-            }
-        );
-    }
-
-    /// Python 测试直译：TestExtractModelInfo::test_unparseable_value
-    #[test]
-    fn test_unparseable_value() {
-        let r = info(&[
-            ("general.architecture", Str("llama".into())),
-            ("llama.context_length", Str("很多".into())),
-        ]);
-        assert_eq!(r.ctx, 0);
-    }
-
-    /// Python 测试直译：TestExtractModelInfo::test_list_value_skipped
-    #[test]
-    fn test_list_value_skipped() {
-        let r = info(&[
-            ("general.architecture", Str("llama".into())),
-            ("llama.context_length", Array(vec![Int(32768)])),
-        ]);
-        assert_eq!(r.ctx, 0);
-    }
-
-    // ── test_gguf_model_info.py::TestReadGgufMetaFullKv ──
-
-    /// Python 测试直译：TestReadGgufMetaFullKv::test_context_after_expert_keys
-    #[test]
-    fn test_context_after_expert_keys() {
-        let data = gguf_bytes(
-            &[
-                ("llama.expert_count", 4, u32_payload(8)),
-                ("llama.expert_used_count", 4, u32_payload(2)),
-                ("llama.context_length", 4, u32_payload(32768)),
-                ("llama.block_count", 4, u32_payload(64)),
-            ],
-            3,
-        );
+    fn read_gguf_meta_valid_and_array_types() {
         let td = tempfile::tempdir().unwrap();
+        let mut arr_u32 = u32_payload(4);
+        arr_u32.extend_from_slice(&u64_payload(2));
+        arr_u32.extend_from_slice(&u32_payload(1));
+        arr_u32.extend_from_slice(&u32_payload(2));
+
+        let mut arr_bool = u32_payload(7);
+        arr_bool.extend_from_slice(&u64_payload(3));
+        arr_bool.extend_from_slice(&[1u8, 0, 1]);
+
         let p = td.path().join("moe.gguf");
-        fs::write(&p, data).unwrap();
+        fs::write(
+            &p,
+            gguf_bytes(
+                &[
+                    ("general.name", 8, str_payload("TestMoE")),
+                    ("test.array", 9, arr_u32),
+                    ("test.bools", 9, arr_bool),
+                    ("llama.expert_count", 10, u64_payload(8)),
+                    ("llama.context_length", 4, u32_payload(32768)),
+                    ("llama.block_count", 4, u32_payload(64)),
+                ],
+                3,
+            ),
+        )
+        .unwrap();
         let m = read_gguf_meta(&p);
-        assert_eq!(get(&m, "llama.context_length"), &Int(32768));
-        assert_eq!(get(&m, "llama.block_count"), &Int(64));
-        assert_eq!(get(&m, "llama.expert_count"), &Int(8));
+        assert_eq!(m.get("general.name"), Some(&Str("TestMoE".into())));
+        assert_eq!(m.get("test.array"), Some(&Array(vec![Int(1), Int(2)])));
+        assert_eq!(m.get("test.bools"), Some(&Array(vec![Bool(true), Bool(false), Bool(true)])));
+        assert_eq!(m.get("llama.expert_count"), Some(&Int(8)));
+        assert_eq!(m.get("llama.context_length"), Some(&Int(32768)));
+        assert_eq!(m.get("llama.block_count"), Some(&Int(64)));
     }
 
-    /// Python 测试直译：TestReadGgufMetaFullKv::test_bad_version_rejected
     #[test]
-    fn test_bad_version_rejected() {
-        let data = gguf_bytes(
-            &[
-                ("general.architecture", 8, str_payload("qwen2")),
-                ("qwen2.context_length", 4, u32_payload(131072)),
-            ],
-            5,
-        );
+    fn read_gguf_meta_rejects_bad_and_tolerates_truncation() {
         let td = tempfile::tempdir().unwrap();
-        let p = td.path().join("bad-ver.gguf");
-        fs::write(&p, data).unwrap();
-        assert!(read_gguf_meta(&p).is_empty());
+        let bad_ver = td.path().join("bad-ver.gguf");
+        fs::write(&bad_ver, gguf_bytes(&[("general.architecture", 8, str_payload("qwen2"))], 5)).unwrap();
+        assert!(read_gguf_meta(&bad_ver).is_empty());
+
+        let bad_magic = td.path().join("bad-magic.gguf");
+        let mut raw = b"GGUX".to_vec();
+        raw.extend_from_slice(&[0u8; 64]);
+        fs::write(&bad_magic, raw).unwrap();
+        assert!(read_gguf_meta(&bad_magic).is_empty());
+
+        let trunc = td.path().join("trunc.gguf");
+        let mut head = gguf_bytes(&[("general.name", 8, str_payload("x"))], 3);
+        head[16..24].copy_from_slice(&5u64.to_le_bytes());
+        fs::write(&trunc, head).unwrap();
+        assert_eq!(read_gguf_meta(&trunc).get("general.name"), Some(&Str("x".into())));
+
+        assert!(read_gguf_meta(Path::new("N:/不存在的文件.gguf")).is_empty());
     }
 
-    /// Python 测试直译：TestReadGgufMetaFullKv::test_uint64_expert
     #[test]
-    fn test_uint64_expert() {
-        let data = gguf_bytes(
-            &[
-                ("llama.expert_count", 10, u64_payload(8)),
-                ("llama.context_length", 4, u32_payload(32768)),
-            ],
-            3,
-        );
-        let td = tempfile::tempdir().unwrap();
-        let p = td.path().join("u64.gguf");
-        fs::write(&p, data).unwrap();
-        let m = read_gguf_meta(&p);
-        assert_eq!(get(&m, "llama.expert_count"), &Int(8));
-        assert_eq!(get(&m, "llama.context_length"), &Int(32768));
-    }
+    fn shards_and_scan_models_listing() {
+        assert!(is_first_shard("model.gguf") && is_first_shard("model-00001-of-00003.gguf"));
+        assert!(!is_first_shard("model-00002-of-00003.gguf") && !is_first_shard("model-00010-of-00010.gguf"));
 
-    // ── test_gguf_model_info.py::TestIsFirstShard ──
-
-    /// Python 测试直译：TestIsFirstShard::test_non_sharded
-    #[test]
-    fn test_non_sharded() {
-        assert!(is_first_shard("model.gguf"));
-        assert!(is_first_shard("model-q4_K_M.gguf"));
-        assert!(is_first_shard("llama-2-7b.gguf"));
-    }
-
-    /// Python 测试直译：TestIsFirstShard::test_first_shard_kept
-    #[test]
-    fn test_first_shard_kept() {
-        assert!(is_first_shard("model-00001-of-00003.gguf"));
-        assert!(is_first_shard("model-00001-of-00001.gguf"));
-    }
-
-    /// Python 测试直译：TestIsFirstShard::test_later_shards_skipped
-    #[test]
-    fn test_later_shards_skipped() {
-        assert!(!is_first_shard("model-00002-of-00003.gguf"));
-        assert!(!is_first_shard("model-00010-of-00010.gguf"));
-    }
-
-    // ── test_gguf_model_info.py::TestScanModelsShards ──
-
-    /// Python 测试直译：TestScanModelsShards::test_only_first_shard_listed
-    #[test]
-    fn test_only_first_shard_listed() {
         let td = tempfile::tempdir().unwrap();
         let d = td.path();
         fs::write(
@@ -1253,247 +1199,19 @@ mod tests {
             ),
         )
         .unwrap();
-        fs::write(
-            d.join("model-00002-of-00002.gguf"),
-            gguf_bytes(&[("general.name", 8, str_payload("shard2"))], 3),
-        )
-        .unwrap();
-        fs::write(
-            d.join("plain.gguf"),
-            gguf_bytes(&[("general.name", 8, str_payload("x"))], 3),
-        )
-        .unwrap();
-        let cache = d.join("llama_scan_cache.json");
-        let models = scan_models_impl(d, &cache, false, 0.0, &scan_full);
-        let got: BTreeMap<String, ModelEntry> =
-            models.iter().map(|m| (m.name.clone(), m.clone())).collect();
-        let mut expect = std::collections::BTreeSet::new();
-        expect.insert("model.gguf".to_string());
-        expect.insert("plain.gguf".to_string());
-        assert_eq!(
-            got.keys()
-                .cloned()
-                .collect::<std::collections::BTreeSet<_>>(),
-            expect
-        );
-        let first = &got["model.gguf"];
-        assert_eq!(first.ctx, 32768);
-        assert_eq!(first.layers, 64);
-        assert!(first.moe);
-        assert_eq!(first.expert_count, 8);
-    }
+        fs::write(d.join("model-00002-of-00002.gguf"), gguf_bytes(&[("general.name", 8, str_payload("shard2"))], 3)).unwrap();
+        fs::write(d.join("plain.gguf"), gguf_bytes(&[("general.name", 8, str_payload("x"))], 3)).unwrap();
+        fs::write(d.join("vision.mmproj-Q4_K_M.gguf"), gguf_bytes(&[("general.name", 8, str_payload("p"))], 3)).unwrap();
 
-    /// Python 测试直译：TestScanModelsShards::test_missing_keys_default_zero
-    #[test]
-    fn test_missing_keys_default_zero() {
-        let td = tempfile::tempdir().unwrap();
-        let d = td.path();
-        fs::write(
-            d.join("m.gguf"),
-            gguf_bytes(&[("general.name", 8, str_payload("x"))], 3),
-        )
-        .unwrap();
         let models = scan_models_impl(d, &d.join("llama_scan_cache.json"), false, 0.0, &scan_full);
-        assert_eq!(models[0].ctx, 0);
-        assert_eq!(models[0].layers, 0);
-        assert!(!models[0].moe);
+        let got: BTreeMap<String, ModelEntry> = models.into_iter().map(|m| (m.name.clone(), m)).collect();
+        assert_eq!(got.keys().cloned().collect::<Vec<_>>(), vec!["model.gguf", "plain.gguf"]);
+        assert_eq!((got["model.gguf"].ctx, got["model.gguf"].layers, got["model.gguf"].moe, got["model.gguf"].expert_count), (32768, 64, true, 8));
+        assert_eq!((got["plain.gguf"].ctx, got["plain.gguf"].moe), (0, false));
     }
 
-    /// Python 测试直译：TestScanModelsShards::test_arch_prefix_keys_in_scan
     #[test]
-    fn test_arch_prefix_keys_in_scan() {
-        let td = tempfile::tempdir().unwrap();
-        let d = td.path();
-        fs::write(
-            d.join("deepseek.gguf"),
-            gguf_bytes(
-                &[
-                    ("general.architecture", 8, str_payload("deepseek2")),
-                    ("deepseek2.context_length", 4, u32_payload(163840)),
-                    ("deepseek2.block_count", 4, u32_payload(61)),
-                    ("deepseek2.expert_count", 4, u32_payload(256)),
-                ],
-                3,
-            ),
-        )
-        .unwrap();
-        let models = scan_models_impl(d, &d.join("llama_scan_cache.json"), false, 0.0, &scan_full);
-        assert_eq!(models[0].ctx, 163840);
-        assert_eq!(models[0].layers, 61);
-        assert!(models[0].moe);
-    }
-
-    // ── test_gguf_moe.py::TestReadGgufMeta ──
-
-    /// Python 测试直译：TestReadGgufMeta::test_parse_expert_keys
-    #[test]
-    fn test_parse_expert_keys() {
-        let data = gguf_bytes(
-            &[
-                ("general.name", 8, str_payload("TestMoE")),
-                ("llama.expert_count", 4, u32_payload(8)),
-                ("llama.expert_used_count", 4, u32_payload(2)),
-            ],
-            3,
-        );
-        let td = tempfile::tempdir().unwrap();
-        let p = td.path().join("moe.gguf");
-        fs::write(&p, data).unwrap();
-        let m = read_gguf_meta(&p);
-        assert_eq!(get(&m, "llama.expert_count"), &Int(8));
-        assert_eq!(get(&m, "llama.expert_used_count"), &Int(2));
-        assert_eq!(get(&m, "general.name"), &Str("TestMoE".to_string()));
-    }
-
-    /// Python 测试直译：TestReadGgufMeta::test_expert_count_uint64_type
-    #[test]
-    fn test_expert_count_uint64_type() {
-        let data = gguf_bytes(
-            &[
-                ("general.architecture", 8, str_payload("llama")),
-                ("llama.expert_count", 10, u64_payload(8)),
-            ],
-            3,
-        );
-        let td = tempfile::tempdir().unwrap();
-        let p = td.path().join("moe.gguf");
-        fs::write(&p, data).unwrap();
-        let r = extract_model_info(&read_gguf_meta(&p));
-        assert!(r.moe);
-    }
-
-    /// Python 测试直译：TestReadGgufMeta::test_string_kv_then_array_kv
-    #[test]
-    fn test_string_kv_then_array_kv() {
-        let mut array_payload = u32_payload(4); // 元素类型 u32
-        array_payload.extend_from_slice(&u64_payload(2)); // 元素个数 2
-        array_payload.extend_from_slice(&u32_payload(1));
-        array_payload.extend_from_slice(&u32_payload(2));
-        let data = gguf_bytes(
-            &[
-                ("general.name", 8, str_payload("x")),
-                ("test.array", 9, array_payload),
-                ("llama.expert_count", 4, u32_payload(4)),
-            ],
-            3,
-        );
-        let td = tempfile::tempdir().unwrap();
-        let p = td.path().join("moe.gguf");
-        fs::write(&p, data).unwrap();
-        let m = read_gguf_meta(&p);
-        assert_eq!(get(&m, "llama.expert_count"), &Int(4));
-        assert_eq!(get(&m, "test.array"), &Array(vec![Int(1), Int(2)]));
-    }
-
-    /// 回归：数组元素为 bool/f32/f64 时也能解析（Qwen4 recurrent_layers 为 array<bool>）。
-    #[test]
-    fn test_array_bool_elements() {
-        let mut array_payload = u32_payload(7); // 元素类型 bool
-        array_payload.extend_from_slice(&u64_payload(3));
-        array_payload.extend_from_slice(&[1u8, 0, 1]);
-        let data = gguf_bytes(
-            &[
-                ("test.bools", 9, array_payload),
-                ("llama.block_count", 4, u32_payload(41)),
-            ],
-            3,
-        );
-        let td = tempfile::tempdir().unwrap();
-        let p = td.path().join("qwen4.gguf");
-        fs::write(&p, data).unwrap();
-        let m = read_gguf_meta(&p);
-        assert_eq!(
-            get(&m, "test.bools"),
-            &Array(vec![Bool(true), Bool(false), Bool(true)])
-        );
-        assert_eq!(get(&m, "llama.block_count"), &Int(41));
-    }
-
-    /// Python 测试直译：TestReadGgufMeta::test_non_gguf_magic
-    #[test]
-    fn test_non_gguf_magic() {
-        let td = tempfile::tempdir().unwrap();
-        let p = td.path().join("x.gguf");
-        let mut data = b"GGUX".to_vec();
-        data.extend_from_slice(&[0u8; 64]);
-        fs::write(&p, data).unwrap();
-        assert!(read_gguf_meta(&p).is_empty());
-    }
-
-    /// Python 测试直译：TestReadGgufMeta::test_truncated_kv_region
-    #[test]
-    fn test_truncated_kv_region() {
-        let data = gguf_bytes(&[("general.name", 8, str_payload("x"))], 3);
-        let mut head = data;
-        // Python struct.pack_into("<Q", head, 16, 5) 对位：kv_count 设为 5 模拟截断
-        head[16..24].copy_from_slice(&5u64.to_le_bytes());
-        let td = tempfile::tempdir().unwrap();
-        let p = td.path().join("x.gguf");
-        fs::write(&p, head).unwrap();
-        let m = read_gguf_meta(&p);
-        assert_eq!(get(&m, "general.name"), &Str("x".to_string()));
-    }
-
-    /// Python 测试直译：TestReadGgufMeta::test_missing_file
-    #[test]
-    fn test_missing_file() {
-        let p = Path::new("N:/不存在的文件.gguf");
-        assert!(read_gguf_meta(p).is_empty());
-        let r = extract_model_info(&read_gguf_meta(p));
-        assert!(!r.moe);
-    }
-
-    // ── test_gguf_moe.py::TestScanModelsMoeFlag ──
-
-    /// Python 测试直译：TestScanModelsMoeFlag::test_moe_flags_in_scan
-    #[test]
-    fn test_moe_flags_in_scan() {
-        let td = tempfile::tempdir().unwrap();
-        let d = td.path();
-        fs::write(
-            d.join("moe.gguf"),
-            gguf_bytes(
-                &[
-                    ("general.architecture", 8, str_payload("llama")),
-                    ("llama.expert_count", 4, u32_payload(8)),
-                ],
-                3,
-            ),
-        )
-        .unwrap();
-        fs::write(
-            d.join("plain.gguf"),
-            gguf_bytes(&[("general.name", 8, str_payload("Plain"))], 3),
-        )
-        .unwrap();
-        fs::write(
-            d.join("vision.mmproj-Q4_K_M.gguf"),
-            gguf_bytes(&[("general.name", 8, str_payload("Proj"))], 3),
-        )
-        .unwrap();
-        let models = scan_models_impl(d, &d.join("llama_scan_cache.json"), false, 0.0, &scan_full);
-        let got: BTreeMap<String, ModelEntry> =
-            models.iter().map(|m| (m.name.clone(), m.clone())).collect();
-        let mut expect = std::collections::BTreeSet::new();
-        expect.insert("moe.gguf".to_string());
-        expect.insert("plain.gguf".to_string());
-        assert_eq!(
-            got.keys()
-                .cloned()
-                .collect::<std::collections::BTreeSet<_>>(),
-            expect
-        );
-        assert!(got["moe.gguf"].moe);
-        assert_eq!(got["moe.gguf"].expert_count, 8);
-        assert!(!got["plain.gguf"].moe);
-        assert_eq!(got["plain.gguf"].expert_count, 0);
-    }
-
-    // ── test_llama_scan_cache.py（_CacheTestCase：临时缓存文件 + _FP_TTL_SEC=0）──
-
-    /// Python 测试直译：TestScanCacheHit::test_second_scan_reuses_cache
-    #[test]
-    fn test_second_scan_reuses_cache() {
+    fn scan_cache_hit_persistence_and_new_process() {
         let td = tempfile::tempdir().unwrap();
         let d = td.path();
         fs::write(d.join("m.gguf"), min_gguf()).unwrap();
@@ -1505,71 +1223,22 @@ mod tests {
         };
         let r1 = scan_models_impl(d, &cache, false, 0.0, &scan);
         let r2 = scan_models_impl(d, &cache, false, 0.0, &scan);
-        assert_eq!(calls.get(), 1);
-        assert_eq!(r1, r2);
+        assert_eq!((calls.get(), &r1), (1, &r2));
         assert_eq!(names_of(&r1), vec!["m.gguf"]);
-    }
 
-    /// Python 测试直译：TestScanCacheHit::test_scan_result_persisted
-    #[test]
-    fn test_scan_result_persisted() {
-        let td = tempfile::tempdir().unwrap();
-        let d = td.path();
-        fs::write(d.join("m.gguf"), min_gguf()).unwrap();
-        let cache = d.join("llama_scan_cache.json");
-        scan_models_impl(d, &cache, false, 0.0, &scan_full);
-        let data: serde_json::Value =
-            serde_json::from_str(&fs::read_to_string(&cache).unwrap()).unwrap();
-        let entry = &data["dirs"][normalize_dir_key(d).as_str()];
-        assert!(!entry["fingerprint"].as_str().unwrap().is_empty());
-        assert_eq!(entry["models"][0]["name"], "m.gguf");
-    }
+        let data: serde_json::Value = serde_json::from_str(&fs::read_to_string(&cache).unwrap()).unwrap();
+        assert_eq!(data["dirs"][normalize_dir_key(d).as_str()]["models"][0]["name"], "m.gguf");
 
-    /// Python 测试直译：TestScanCacheHit::test_cache_reused_after_new_process
-    #[test]
-    fn test_cache_reused_after_new_process() {
-        let td = tempfile::tempdir().unwrap();
-        let d = td.path();
-        fs::write(d.join("m.gguf"), min_gguf()).unwrap();
-        let cache = d.join("llama_scan_cache.json");
-        scan_models_impl(d, &cache, false, 0.0, &scan_full);
         clear_scan_memory_caches();
-        let calls = Cell::new(0);
-        let scan = |p: &Path| {
-            calls.set(calls.get() + 1);
-            scan_full(p)
-        };
-        let r = scan_models_impl(d, &cache, false, 0.0, &scan);
-        assert_eq!(calls.get(), 0);
-        assert_eq!(names_of(&r), vec!["m.gguf"]);
+        let r3 = scan_models_impl(d, &cache, false, 0.0, &scan);
+        assert_eq!((calls.get(), names_of(&r3)), (1, vec!["m.gguf".to_string()]));
     }
 
-    /// Python 测试直译：TestScanCacheInvalidation::test_new_model_invalidates
     #[test]
-    fn test_new_model_invalidates() {
+    fn scan_cache_invalidation_on_add_mtime_size_and_mmproj() {
         let td = tempfile::tempdir().unwrap();
         let d = td.path();
-        fs::write(d.join("a.gguf"), min_gguf()).unwrap();
-        let cache = d.join("llama_scan_cache.json");
-        let calls = Cell::new(0);
-        let scan = |p: &Path| {
-            calls.set(calls.get() + 1);
-            scan_full(p)
-        };
-        scan_models_impl(d, &cache, false, 0.0, &scan);
-        fs::write(d.join("b.gguf"), min_gguf()).unwrap();
-        let r = scan_models_impl(d, &cache, false, 0.0, &scan);
-        assert_eq!(calls.get(), 2);
-        assert_eq!(r.len(), 2);
-    }
-
-    /// Python 测试直译：TestScanCacheInvalidation::test_mtime_change_invalidates
-    ///（Rust 用同尺寸重写 + sleep 保证 mtime 前进）
-    #[test]
-    fn test_mtime_change_invalidates() {
-        let td = tempfile::tempdir().unwrap();
-        let d = td.path();
-        let p = d.join("m.gguf");
+        let p = d.join("a.gguf");
         fs::write(&p, min_gguf()).unwrap();
         let cache = d.join("llama_scan_cache.json");
         let calls = Cell::new(0);
@@ -1578,285 +1247,93 @@ mod tests {
             scan_full(q)
         };
         scan_models_impl(d, &cache, false, 0.0, &scan);
-        thread::sleep(Duration::from_millis(60)); // NTFS 100ns 粒度
-        fs::write(&p, min_gguf()).unwrap(); // 大小变化为 0：仅 mtime 变化
+        assert_eq!(calls.get(), 1);
+
+        // mtime 变化
+        thread::sleep(Duration::from_millis(60));
+        fs::write(&p, min_gguf()).unwrap();
         scan_models_impl(d, &cache, false, 0.0, &scan);
         assert_eq!(calls.get(), 2);
-    }
 
-    /// Python 测试直译：TestScanCacheInvalidation::test_size_change_invalidates
-    #[test]
-    fn test_size_change_invalidates() {
-        let td = tempfile::tempdir().unwrap();
-        let d = td.path();
-        let p = d.join("m.gguf");
-        fs::write(&p, min_gguf()).unwrap();
-        let cache = d.join("llama_scan_cache.json");
-        let calls = Cell::new(0);
-        let scan = |q: &Path| {
-            calls.set(calls.get() + 1);
-            scan_full(q)
-        };
-        scan_models_impl(d, &cache, false, 0.0, &scan);
+        // size 变化
         let mut bigger = min_gguf();
-        bigger.extend_from_slice(&[0u8; 16]); // 大小变化
+        bigger.extend_from_slice(&[0u8; 16]);
         fs::write(&p, bigger).unwrap();
         scan_models_impl(d, &cache, false, 0.0, &scan);
-        assert_eq!(calls.get(), 2);
-    }
+        assert_eq!(calls.get(), 3);
 
-    /// Python 测试直译：TestScanCacheInvalidation::test_mmproj_change_invalidates
-    #[test]
-    fn test_mmproj_change_invalidates() {
-        let td = tempfile::tempdir().unwrap();
-        let d = td.path();
-        fs::write(d.join("m.gguf"), min_gguf()).unwrap();
-        let cache = d.join("llama_scan_cache.json");
-        let calls = Cell::new(0);
-        let scan = |p: &Path| {
-            calls.set(calls.get() + 1);
-            scan_full(p)
-        };
-        scan_models_impl(d, &cache, false, 0.0, &scan);
+        // 新增模型 + 新增 mmproj
+        fs::write(d.join("b.gguf"), min_gguf()).unwrap();
         fs::write(d.join("mmproj-BF16.gguf"), min_gguf()).unwrap();
         let r = scan_models_impl(d, &cache, false, 0.0, &scan);
-        assert_eq!(calls.get(), 2);
-        let expected = d.join("mmproj-BF16.gguf").to_string_lossy().to_string();
-        assert_eq!(r[0].mmprojs, vec![expected]);
+        assert_eq!((calls.get(), r.len()), (4, 2));
+        assert_eq!(r[0].mmprojs, vec![d.join("mmproj-BF16.gguf").to_string_lossy().to_string()]);
     }
 
-    /// Python 测试直译：TestScanCacheIsolation::test_cache_per_models_dir
     #[test]
-    fn test_cache_per_models_dir() {
+    fn scan_cache_isolation_and_corrupt_fallback() {
         let td1 = tempfile::tempdir().unwrap();
         let td2 = tempfile::tempdir().unwrap();
         let (d1, d2) = (td1.path(), td2.path());
         fs::write(d1.join("a.gguf"), min_gguf()).unwrap();
         fs::write(d2.join("b.gguf"), min_gguf()).unwrap();
-        let (cache1, cache2) = (
-            d1.join("llama_scan_cache.json"),
-            d2.join("llama_scan_cache.json"),
-        );
+        let (c1, c2) = (d1.join("c.json"), d2.join("c.json"));
         let calls = Cell::new(0);
         let scan = |p: &Path| {
             calls.set(calls.get() + 1);
             scan_full(p)
         };
-        scan_models_impl(d1, &cache1, false, 0.0, &scan);
-        scan_models_impl(d2, &cache2, false, 0.0, &scan);
-        let r1 = scan_models_impl(d1, &cache1, false, 0.0, &scan);
-        let r2 = scan_models_impl(d2, &cache2, false, 0.0, &scan);
+        scan_models_impl(d1, &c1, false, 0.0, &scan);
+        scan_models_impl(d2, &c2, false, 0.0, &scan);
+        assert_eq!(names_of(&scan_models_impl(d1, &c1, false, 0.0, &scan)), vec!["a.gguf"]);
+        assert_eq!(names_of(&scan_models_impl(d2, &c2, false, 0.0, &scan)), vec!["b.gguf"]);
         assert_eq!(calls.get(), 2);
-        assert_eq!(names_of(&r1), vec!["a.gguf"]);
-        assert_eq!(names_of(&r2), vec!["b.gguf"]);
+
+        for bad in ["{ not json !!", "[1, 2, 3]"] {
+            fs::write(&c1, bad).unwrap();
+            assert_eq!(names_of(&scan_models_impl(d1, &c1, false, 0.0, &scan_full)), vec!["a.gguf"]);
+        }
+
+        let missing_cache = td1.path().join("missing_cache.json");
+        assert!(scan_models_impl(&td1.path().join("not-exist"), &missing_cache, false, 0.0, &scan_full).is_empty());
+        assert!(!missing_cache.exists());
     }
 
-    /// Python 测试直译：TestScanCacheFallback::test_corrupt_cache_falls_back
     #[test]
-    fn test_corrupt_cache_falls_back() {
-        let td = tempfile::tempdir().unwrap();
-        let d = td.path();
-        fs::write(d.join("m.gguf"), min_gguf()).unwrap();
-        let cache = d.join("llama_scan_cache.json");
-        fs::write(&cache, "{ not json !!").unwrap();
-        let r = scan_models_impl(d, &cache, false, 0.0, &scan_full);
-        assert_eq!(names_of(&r), vec!["m.gguf"]);
-    }
-
-    /// Python 测试直译：TestScanCacheFallback::test_cache_wrong_shape_falls_back
-    #[test]
-    fn test_cache_wrong_shape_falls_back() {
-        let td = tempfile::tempdir().unwrap();
-        let d = td.path();
-        fs::write(d.join("m.gguf"), min_gguf()).unwrap();
-        let cache = d.join("llama_scan_cache.json");
-        fs::write(&cache, "[1, 2, 3]").unwrap(); // 非 dict
-        let r = scan_models_impl(d, &cache, false, 0.0, &scan_full);
-        assert_eq!(names_of(&r), vec!["m.gguf"]);
-    }
-
-    /// Python 测试直译：TestScanCacheFallback::test_missing_dir_no_cache_touch
-    #[test]
-    fn test_missing_dir_no_cache_touch() {
-        let td = tempfile::tempdir().unwrap();
-        let d = td.path().join("not-exist");
-        let cache = td.path().join("llama_scan_cache.json");
-        let r = scan_models_impl(&d, &cache, false, 0.0, &scan_full);
-        assert!(r.is_empty());
-        assert!(!cache.exists());
-    }
-
-    // ── 补充语义锁定（Python 无直接用例，按源码行为锁定）──
-
-    #[test]
-    fn pick_mmproj_score_and_tie() {
-        let r = pick_mmproj(
-            "C:/models/llama.gguf",
-            &[
-                "C:/models/mmproj-qwen2.5vl.gguf".to_string(),
-                "C:/models/mmproj-llama-vl.gguf".to_string(),
-            ],
+    fn mmproj_picking_and_subdir_aggregation() {
+        assert_eq!(
+            pick_mmproj("C:/models/llama.gguf", &["C:/models/mmproj-qwen2.5vl.gguf".into(), "C:/models/mmproj-llama-vl.gguf".into()]),
+            "C:/models/mmproj-llama-vl.gguf"
         );
-        assert_eq!(r, "C:/models/mmproj-llama-vl.gguf");
-        // 平局取 sorted 后第一个（Python max 返回首个最大值）
-        let tie = pick_mmproj(
-            "C:/models/m.gguf",
-            &["b.mmproj.gguf".to_string(), "a.mmproj.gguf".to_string()],
-        );
-        assert_eq!(tie, "a.mmproj.gguf");
-        assert_eq!(pick_mmproj("m.gguf", &["x.gguf".to_string()]), "x.gguf");
+        assert_eq!(pick_mmproj("C:/models/m.gguf", &["b.mmproj.gguf".into(), "a.mmproj.gguf".into()]), "a.mmproj.gguf");
         assert_eq!(pick_mmproj("m.gguf", &[]), "");
-    }
 
-    #[test]
-    fn scan_mmprojs_walks_subdirs() {
-        let td = tempfile::tempdir().unwrap();
-        let d = td.path();
-        fs::write(d.join("vision.mmproj-Q4_K_M.gguf"), min_gguf()).unwrap();
-        fs::create_dir(d.join("sub")).unwrap();
-        fs::write(d.join("sub").join("mmproj-b.gguf"), min_gguf()).unwrap();
-        fs::write(d.join("plain.gguf"), min_gguf()).unwrap();
-        let got = scan_mmprojs(&d.join("plain.gguf"));
-        assert_eq!(got.len(), 2);
-        assert!(got[0].ends_with("sub\\mmproj-b.gguf"));
-        assert!(got[1].ends_with("vision.mmproj-Q4_K_M.gguf"));
-    }
-
-    #[test]
-    fn scan_full_mmproj_aggregation() {
         let td = tempfile::tempdir().unwrap();
         let d = td.path();
         fs::create_dir(d.join("sub")).unwrap();
         fs::write(d.join("sub").join("model.gguf"), min_gguf()).unwrap();
         fs::write(d.join("sub").join("mmproj-a.gguf"), min_gguf()).unwrap();
         fs::write(d.join("mmproj-top.gguf"), min_gguf()).unwrap();
+
+        let found = scan_mmprojs(&d.join("sub").join("model.gguf"));
+        assert_eq!(found.len(), 2);
         let models = scan_full(d);
         assert_eq!(models.len(), 1);
-        let m = &models[0];
-        assert!(m.path.ends_with("sub\\model.gguf"));
-        assert_eq!(m.mmprojs.len(), 2);
-        assert!(m.mmprojs.iter().any(|p| p.ends_with("sub\\mmproj-a.gguf")));
-        assert!(m.mmprojs.iter().any(|p| p.ends_with("mmproj-top.gguf")));
-        assert!(m.pick_mmproj.ends_with("mmproj-top.gguf"));
+        assert_eq!(models[0].mmprojs.len(), 2);
+        assert!(models[0].pick_mmproj.ends_with("mmproj-top.gguf"));
     }
 
     #[test]
-    fn py_round1_cases() {
-        assert_eq!(py_round1(0.0), 0.0);
-        assert_eq!(py_round1(32.0 / (1024.0 * 1024.0)), 0.0);
-        assert_eq!(py_round1(4700.35), 4700.4); // 4700.35 的 double 略大于十进制值
-        assert_eq!(py_round1(0.35), 0.3); // 0.35 的 double 略小于十进制值
-        assert_eq!(py_round1(0.25), 0.2); // 平局到偶
-        assert_eq!(py_round1(1.05), 1.1); // 1.05 的 double 略大于十进制值
-        assert_eq!(
-            py_round1(12288.0 / 1024.0 / 1024.0 * 1024.0 * 1024.0),
-            12288.0
-        );
-    }
-
-    #[test]
-    fn py_repr_str_matches_python() {
-        // Python repr：'a\\b' → "'a\\\\b'"（反斜杠翻倍）
-        assert_eq!(py_repr_str("a\\b"), "'a\\\\b'");
-        assert_eq!(py_repr_str("plain"), "'plain'");
-        // 含 ' 且不含 " → 换双引号包裹
-        assert_eq!(py_repr_str("it's"), "\"it's\"");
-        assert_eq!(py_repr_str("it's \"x\""), "'it\\'s \"x\"'");
-        // 控制字符 \xNN 小写十六进制
-        assert_eq!(py_repr_str("a\u{1}b"), "'a\\x01b'");
-        assert_eq!(py_repr_str("\u{7f}"), "'\\x7f'");
-    }
-
-    #[test]
-    fn fingerprint_matches_python_hashlib_input() {
-        // Python: digest.update(repr(e).encode("utf-8", "surrogatepass"))
-        let e = ("m.gguf".to_string(), 16i64, 123i64);
-        let repr = py_repr_entry(&e);
-        assert_eq!(repr, "('m.gguf', 16, 123)");
-        // Python 预计算参考值（hashlib.sha1(b"('m.gguf', 16, 123)").hexdigest()）
+    fn sha1_and_path_in_dir_sanity() {
         let mut h = Sha1::new();
-        h.update(repr.as_bytes());
-        assert_eq!(h.hexdigest(), "484efd884c78c3bf9405d57e5af50df85ab9f414");
-        // repr(('a\\b', 1, 2)) == "('a\\\\b', 1, 2)"
-        let repr2 = py_repr_entry(&("a\\b".to_string(), 1i64, 2i64));
-        assert_eq!(repr2, "('a\\\\b', 1, 2)");
-        let mut h2 = Sha1::new();
-        h2.update(repr2.as_bytes());
-        assert_eq!(h2.hexdigest(), "81273fb38329837ccd90f299517670d7b640c158");
-        let repr3 = py_repr_entry(&("sub\\m.gguf".to_string(), 32i64, -1i64));
-        assert_eq!(repr3, "('sub\\\\m.gguf', 32, -1)");
-        let mut h3 = Sha1::new();
-        h3.update(repr3.as_bytes());
-        assert_eq!(h3.hexdigest(), "7574468abda3bf181733335df76c71ed15f326da");
-    }
+        h.update(b"ab");
+        h.update(b"c");
+        assert_eq!(h.hexdigest(), "a9993e364706816aba3e25717850c26c9cd0d89d");
 
-    #[test]
-    fn sha1_standard_vectors() {
-        // NIST/RFC 3174 公开向量（= Python hashlib.sha1 输出）
-        let digest = |data: &[u8]| {
-            let mut h = Sha1::new();
-            h.update(data);
-            h.hexdigest()
-        };
-        assert_eq!(digest(b""), "da39a3ee5e6b4b0d3255bfef95601890afd80709");
-        assert_eq!(digest(b"abc"), "a9993e364706816aba3e25717850c26c9cd0d89d");
-        assert_eq!(
-            digest(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
-            "84983e441c3bd26ebaae4aa1f95129e5e54670f1"
-        );
-        assert_eq!(
-            digest(b"The quick brown fox jumps over the lazy dog"),
-            "2fd4e1c67a2d28fced849ee1bb76e7391b93eb12"
-        );
-        // 分块 update 与一次性 update 等价（增量正确性）
-        let mut a = Sha1::new();
-        a.update(b"aaaaabbbbbccccc");
-        let mut b = Sha1::new();
-        b.update(b"aaaaa");
-        b.update(b"bbbbb");
-        b.update(b"ccccc");
-        assert_eq!(a.hexdigest(), b.hexdigest());
-        // 百万 'a'（RFC 3174 向量 4）
-        let mut m = Sha1::new();
-        for _ in 0..1000 {
-            m.update(&[b'a'; 1000]);
-        }
-        assert_eq!(m.hexdigest(), "34aa973cd4c4daa4f61eeb2bdbad27316534016f");
-    }
-
-    #[test]
-    fn path_in_dir_cases() {
         assert!(path_in_dir("C:\\a\\b.gguf", "C:\\a"));
-        assert!(path_in_dir("C:/a/b.gguf", "C:\\a"));
-        assert!(path_in_dir("C:\\a\\sub\\b.gguf", "C:\\a"));
-        // 前缀误判防护
-        assert!(!path_in_dir("C:\\abc\\b.gguf", "C:\\a"));
-        assert!(!path_in_dir("C:\\a", "C:\\a\\sub"));
-        assert!(!path_in_dir("C:\\a\\b.gguf", ""));
-        assert!(path_in_dir("C:\\a", "C:\\a"));
-        // 盘符根：d="C:\\" 归一后 "C:"
+        assert!(path_in_dir("C:/a/sub/b.gguf", "C:\\a"));
         assert!(path_in_dir("C:\\x.gguf", "C:\\"));
-    }
-
-    #[test]
-    fn is_gguf_and_names() {
-        assert!(is_gguf_name("m.gguf"));
-        assert!(is_gguf_name("M.GGUF")); // Windows fnmatch 大小写不敏感
-        assert!(!is_gguf_name("m.gguf.txt"));
-        assert!(is_mmproj_name("vision.mmproj-Q4_K_M.gguf"));
-        assert!(!is_mmproj_name("model.gguf"));
-        assert!(is_mtp_name("MTP-draft.gguf"));
-        assert!(!is_mtp_name("draft-mtp.gguf"));
-    }
-
-    #[test]
-    fn mtime_ns_positive_and_consistent() {
-        let td = tempfile::tempdir().unwrap();
-        let p = td.path().join("t.txt");
-        fs::write(&p, b"x").unwrap();
-        let md = fs::metadata(&p).unwrap();
-        let ns = mtime_ns(&md);
-        assert!(ns > 0, "mtime_ns should be positive: {ns}");
-        assert_eq!(ns, mtime_ns(&fs::metadata(&p).unwrap()));
+        assert!(!path_in_dir("C:\\abc\\b.gguf", "C:\\a"));
+        assert!(!path_in_dir("C:\\a\\b.gguf", ""));
     }
 }

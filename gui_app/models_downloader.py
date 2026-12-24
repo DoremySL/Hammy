@@ -36,8 +36,6 @@ CHUNK_SEG_SIZE = 64 * 1024 * 1024
 CHUNK_MAX_SEGS = 256                   # 段数上限
 CHUNK_TIMEOUT = 30                     # 分片连接超时(秒)
 
-_O_BINARY = getattr(os, "O_BINARY", 0)
-
 
 class HttpError(Exception):
     """HTTP 请求/解析失败（重试后仍失败）。"""
@@ -180,8 +178,6 @@ class HFSource:
     id = "hf"
     endpoint = HF_ENDPOINT
     default_revision = "main"
-    # 排序 token 直接透传 HF API
-    sorts = ("trendingScore", "lastModified", "createdAt", "downloads", "likes")
 
     def search(self, keyword: str, sort: str = "trendingScore", limit: int = 20,
                cursor: str = "") -> Tuple[List[Dict[str, Any]], Optional[str]]:
@@ -225,7 +221,7 @@ class HFSource:
 
     def file_url(self, repo_id: str, filename: str, revision: str) -> str:
         """文件下载地址。实际文件经 302 跳转到 LFS 存储 / 直链。"""
-        fname = filename.lstrip("/")
+        fname = urllib.parse.quote(filename.lstrip("/"), safe="/")
         return (f"{self.endpoint}/{urllib.parse.quote(repo_id)}/resolve/"
                 f"{urllib.parse.quote(revision)}/{fname}")
 
@@ -238,7 +234,6 @@ class MSSource:
     id = "ms"
     endpoint = MS_ENDPOINT
     default_revision = "master"
-    sorts = ("trendingScore", "downloads", "likes")
     _SORT_MAP = {"trendingScore": "Default", "downloads": "DownloadsCount",
                  "likes": "StarsCount"}
 
@@ -289,7 +284,7 @@ class MSSource:
                 for f in files if f.get("Path")]
 
     def file_url(self, repo_id: str, filename: str, revision: str) -> str:
-        fname = filename.lstrip("/")
+        fname = urllib.parse.quote(filename.lstrip("/"), safe="/")
         return (f"{self.endpoint}/models/{urllib.parse.quote(repo_id)}/resolve/"
                 f"{urllib.parse.quote(revision)}/{fname}")
 
@@ -659,31 +654,29 @@ def _download_file_chunked(url: str, dest_path: str, filename: str,
             if existing >= seg_bytes:
                 return
             try:
-                wfd = os.open(part_path, os.O_RDWR | os.O_CREAT | _O_BINARY, 0o644)
+                written = existing
+                headers = _headers()
+                headers["Range"] = f"bytes={start + existing}-{end - 1}"
+                req = urllib.request.Request(url, headers=headers)
                 try:
-                    if existing:
-                        os.lseek(wfd, existing, os.SEEK_SET)
-                    written = existing
-                    headers = _headers()
-                    headers["Range"] = f"bytes={start + existing}-{end - 1}"
-                    req = urllib.request.Request(url, headers=headers)
+                    resp = _open_with_cancel(req, timeout, cancel_event, abort)
+                except urllib.error.HTTPError as e:
+                    if e.code == 416:
+                        raise HttpError(f"分片下载失败: {filename}"
+                                        f"（段 {idx} 返回 416，文件树大小与服务器不符）") from e
+                    raise e
+                if resp is None:
+                    return
+                with resp:
+                    if resp.status == 200:
+                        raise ChunkedFallback()
+                    closer = getattr(resp, "close", None)
+                    stop_watch = (start_cancel_watcher(cancel_event, closer, abort)
+                                  if closer else None)
+                    speed_t0: Optional[float] = None
+                    speed_n0 = written
                     try:
-                        resp = _open_with_cancel(req, timeout, cancel_event, abort)
-                    except urllib.error.HTTPError as e:
-                        if e.code == 416:
-                            raise HttpError(f"分片下载失败: {filename}"
-                                            f"（段 {idx} 返回 416，文件树大小与服务器不符）") from e
-                        raise e
-                    if resp is None:
-                        return
-                    with resp:
-                        if resp.status == 200:
-                            raise ChunkedFallback()
-                        stop_watch = (start_cancel_watcher(cancel_event, resp.close)
-                                      if cancel_event else None)
-                        speed_t0: Optional[float] = None
-                        speed_n0 = written
-                        try:
+                        with open(part_path, "ab") as fp:
                             while written < seg_bytes:
                                 if abort.is_set():
                                     return
@@ -692,7 +685,7 @@ def _download_file_chunked(url: str, dest_path: str, filename: str,
                                 chunk = resp.read(min(DOWNLOAD_CHUNK, seg_bytes - written))
                                 if not chunk:
                                     raise _SegmentIncomplete("连接提前关闭")
-                                os.write(wfd, chunk)
+                                fp.write(chunk)
                                 written += len(chunk)
                                 now = time.monotonic()
                                 if speed_t0 is None:
@@ -710,12 +703,10 @@ def _download_file_chunked(url: str, dest_path: str, filename: str,
                                                  "done": progress.done,
                                                  "total": expected_size,
                                                  "pct": progress.done / expected_size})
-                        finally:
-                            if stop_watch is not None:
-                                stop_watch()
-                    return
-                finally:
-                    os.close(wfd)
+                    finally:
+                        if stop_watch is not None:
+                            stop_watch()
+                return
             except (DownloadCancelled, ChunkedFallback, HttpError):
                 raise
             except Exception as e:  # noqa
@@ -749,14 +740,22 @@ def _download_file_chunked(url: str, dest_path: str, filename: str,
                 if actual != e - s:
                     raise HttpError(f"分片校验失败: {filename}"
                                     f"（段 {i} 本地 {actual}，预期 {e - s}）")
-            with open(dest_path, "wb") as out:
-                for (s, e, i) in ranges:
-                    with open(part_paths[i], "rb") as pin:
-                        shutil.copyfileobj(pin, out)
-                    os.remove(part_paths[i])
-            if os.path.getsize(dest_path) != expected_size:
-                raise HttpError(f"分片校验失败: {filename}"
-                                f"（本地 {os.path.getsize(dest_path)}，预期 {expected_size}）")
+            tmp_merge = f"{dest_path}.merging"
+            try:
+                with open(tmp_merge, "wb") as out:
+                    for (s, e, i) in ranges:
+                        if cancel_event and cancel_event.is_set():
+                            raise DownloadCancelled()
+                        with open(part_paths[i], "rb") as pin:
+                            shutil.copyfileobj(pin, out)
+                if os.path.getsize(tmp_merge) != expected_size:
+                    raise HttpError(f"分片校验失败: {filename}"
+                                    f"（本地 {os.path.getsize(tmp_merge)}，预期 {expected_size}）")
+                os.replace(tmp_merge, dest_path)
+            except Exception:
+                _delete_quiet(tmp_merge)
+                raise
+            _delete_parts(part_paths)
             if progress_cb:
                 progress_cb({"type": "file_done", "file": filename, "size": expected_size})
             log_fn(f"  分片下载完成: {filename}（{fmt_size(expected_size)}）")
@@ -991,7 +990,12 @@ def download_files(source: str, repo_id: str, filenames: List[str], dest_root: s
     log_fn(f"开始下载 {repo_id}（{s.id}）→ {os.path.abspath(repo_dir)}"
            f"（共 {len(filenames)} 个文件）")
 
-    size_by_path = _fetch_sizes(s.id, repo_id, rev, cancel_event)
+    try:
+        size_by_path = _fetch_sizes(s.id, repo_id, rev, cancel_event)
+    except DownloadCancelled:
+        log_fn("已取消下载")
+        return {"ok": False, "downloaded": 0, "failed": [],
+                "cancelled": True, "dir": os.path.abspath(repo_dir)}
     if not size_by_path:
         log_fn("提示：未能获取文件大小信息，本次下载将跳过完整性校验")
     err = _disk_error(repo_dir, sum(size_by_path.get(f, 0) for f in filenames))

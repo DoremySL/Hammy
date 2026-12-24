@@ -6,20 +6,20 @@ import tempfile
 import unittest
 from unittest import mock
 
-from gui_app import prompts
-from gui_app import tagger
-from gui_app.prompts import (
+from gui_app import tagger, term_store
+from gui_app.term_store import (
     add_term,
     delete_terms,
     get_tagger_term,
+    import_terms,
     load_term_library,
     normalize_disabled_groups,
     normalize_term_library_items,
-    save_term_library,
     set_term_library_disabled_groups,
     set_term_library_mode,
     update_term,
 )
+from gui_app.sqlite_util import WORKSPACE_SCHEMA, connect_db
 
 
 def _strip_ids(items):
@@ -60,8 +60,11 @@ class TestDisabledGroupsRoundtrip(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         db_file = Path(tmp.name) / "workspace.db"
-        with mock.patch.object(prompts, "WORKSPACE_DB_FILE", db_file):
-            save_term_library(items, "enhanced", disabled)
+        with mock.patch.object(term_store, "WORKSPACE_DB_FILE", db_file):
+            import_terms(items)
+            set_term_library_mode("enhanced")
+            if disabled is not None:
+                set_term_library_disabled_groups(disabled)
             return load_term_library()
 
     def test_roundtrip_keeps_live_groups(self):
@@ -75,7 +78,7 @@ class TestDisabledGroupsRoundtrip(unittest.TestCase):
         self.assertEqual(loaded["disabled_groups"], ["画质"])
 
     def test_default_param_empty(self):
-        loaded = self._save_and_load([{"keyword": "a", "group": ""}], "on")
+        loaded = self._save_and_load([{"keyword": "a", "group": ""}], None)
         self.assertEqual(loaded["disabled_groups"], [])
 
 
@@ -86,9 +89,16 @@ class TestLoadTermLibraryMap(unittest.TestCase):
         db_file = Path(tmp.name) / "workspace.db"
         tagger._lib_cache = {"sig": None, "map": None}
         self.addCleanup(setattr, tagger, "_lib_cache", {"sig": None, "map": None})
+        with connect_db(db_file, WORKSPACE_SCHEMA) as conn:
+            conn.executemany(
+                "INSERT INTO term_items (keyword, description, related, group_name, sort_order) "
+                "VALUES (?, ?, ?, ?, ?)",
+                [(it.get("keyword", ""), it.get("description", ""),
+                  it.get("related", ""), it.get("group", ""), i)
+                 for i, it in enumerate(items)],
+            )
         with mock.patch("gui_app.workspace_paths.WORKSPACE_DB_FILE", db_file), \
-             mock.patch.object(prompts, "WORKSPACE_DB_FILE", db_file):
-            save_term_library(items, "off", [])
+             mock.patch.object(term_store, "WORKSPACE_DB_FILE", db_file):
             return tagger.load_term_library_map()
 
     def test_duplicate_warns_in_ui(self):
@@ -113,17 +123,20 @@ class TestSaveLoadRoundtrip(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         db_file = Path(tmp.name) / "workspace.db"
         items = [{"keyword": "海边", "description": "海边的场景"}]
-        with mock.patch.object(prompts, "WORKSPACE_DB_FILE", db_file):
-            save_term_library(items, mode)
+        with mock.patch.object(term_store, "WORKSPACE_DB_FILE", db_file):
+            import_terms(items)
+            set_term_library_mode(mode)
             loaded = load_term_library()
         return loaded
 
-    def test_roundtrip_on(self):
-        loaded = self._roundtrip("on")
-        self.assertEqual(loaded["mode"], "on")
-        self.assertEqual(_strip_ids(loaded["items"]),
-                         [{"keyword": "海边", "description": "海边的场景",
-                           "related": "", "group": ""}])
+    def test_roundtrip_modes(self):
+        for raw, expected in (("on", "on"), ("enhanced", "enhanced"),
+                              ("off", "off"), ("bogus", "off")):
+            loaded = self._roundtrip(raw)
+            self.assertEqual(loaded["mode"], expected)
+            self.assertEqual(_strip_ids(loaded["items"]),
+                             [{"keyword": "海边", "description": "海边的场景",
+                               "related": "", "group": ""}])
 
     def test_roundtrip_new_fields(self):
         tmp = tempfile.TemporaryDirectory()
@@ -131,24 +144,16 @@ class TestSaveLoadRoundtrip(unittest.TestCase):
         db_file = Path(tmp.name) / "workspace.db"
         items = [{"keyword": "4K", "description": "高分辨率",
                   "related": "2160p UHD", "group": "画质"}]
-        with mock.patch.object(prompts, "WORKSPACE_DB_FILE", db_file):
-            save_term_library(items, "enhanced")
+        with mock.patch.object(term_store, "WORKSPACE_DB_FILE", db_file):
+            import_terms(items)
+            set_term_library_mode("enhanced")
             loaded = load_term_library()
         self.assertEqual(_strip_ids(loaded["items"]), items)
-
-    def test_roundtrip_enhanced(self):
-        self.assertEqual(self._roundtrip("enhanced")["mode"], "enhanced")
-
-    def test_roundtrip_off(self):
-        self.assertEqual(self._roundtrip("off")["mode"], "off")
-
-    def test_invalid_mode_saved_as_off(self):
-        self.assertEqual(self._roundtrip("bogus")["mode"], "off")
 
     def test_missing_db_defaults_off(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        with mock.patch.object(prompts, "WORKSPACE_DB_FILE", Path(tmp.name) / "absent.db"):
+        with mock.patch.object(term_store, "WORKSPACE_DB_FILE", Path(tmp.name) / "absent.db"):
             self.assertEqual(load_term_library(),
                              {"mode": "off", "disabled_groups": [], "items": []})
 
@@ -158,7 +163,7 @@ class TestIncrementalTermCrud(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
         self.db_file = Path(self._tmp.name) / "workspace.db"
-        self._patch = mock.patch.object(prompts, "WORKSPACE_DB_FILE", self.db_file)
+        self._patch = mock.patch.object(term_store, "WORKSPACE_DB_FILE", self.db_file)
         self._patch.start()
         self.addCleanup(self._patch.stop)
 
@@ -195,9 +200,12 @@ class TestImportPresetTags(unittest.TestCase):
         (repo / "preset_terms.json").write_text(
             json.dumps(preset, ensure_ascii=False), encoding="utf-8")
         with mock.patch.object(tagger, "_repo_dir", lambda: repo), \
-             mock.patch.object(prompts, "WORKSPACE_DB_FILE", db_file):
+             mock.patch.object(term_store, "WORKSPACE_DB_FILE", db_file):
             if existing is not None:
-                save_term_library(existing["items"], existing["mode"], existing.get("disabled_groups", []))
+                import_terms(existing["items"])
+                set_term_library_mode(existing["mode"])
+                if existing.get("disabled_groups"):
+                    set_term_library_disabled_groups(existing["disabled_groups"])
             r = tagger.import_preset_terms()
             loaded = load_term_library()
         return r, loaded

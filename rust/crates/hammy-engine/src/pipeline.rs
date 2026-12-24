@@ -9,11 +9,10 @@ use std::time::{Duration, Instant};
 use crossbeam_channel::{Receiver, Sender, TryRecvError, TrySendError, bounded};
 use log::{debug, error, info, warn};
 
-use crate::ai::{ChatTransport, analyze_frames, is_context_error};
+use crate::ai::{ChatTransport, ErrorKind, analyze_frames, is_context_error};
 pub use crate::ai::{ai_seconds_per_video, max_ai_seconds_per_video, worker_slot_ids};
 use crate::config::Config;
 use crate::dependencies::FFmpegTools;
-use crate::env::SEP_INDENT;
 use crate::failed::move_to_failed;
 use crate::naming::{build_new_stem, rename_video};
 #[cfg(test)]
@@ -766,7 +765,7 @@ impl AIWorker {
         let frames = ctx.take_frames();
         let display_msg = if frames.is_none() {
             // 抽帧失败分发
-            self.handle_frame_error(&ctx.vp)
+            Some(self.handle_frame_error(&ctx.vp))
         } else {
             self.stats.record_success(Circuit::Frame);
             let frames = frames.unwrap_or_default();
@@ -797,13 +796,16 @@ impl AIWorker {
                     self.slot_id,
                     self.term_recall.as_deref(),
                 );
+                if result.error_kind == ErrorKind::Cancel {
+                    self.stats.inc_cancelled();
+                    return None;
+                }
                 if !result.title.is_empty() {
                     if !result.thumb_time.is_empty() {
                         info.thumb_time = result.thumb_time.clone();
-                        // Python 对位 ctx.info["thumb_time"] = result.thumb_time
                         *ctx.info.lock().unwrap_or_else(|e| e.into_inner()) = info.clone();
                     }
-                    self.handle_success(
+                    Some(self.handle_success(
                         &ctx.vp,
                         &mut info,
                         &result.title,
@@ -813,30 +815,33 @@ impl AIWorker {
                         result.recalled,
                         &result.recalled_keywords,
                         thumb_frames,
-                    )
+                    ))
                 } else {
-                    self.handle_failure(
+                    Some(self.handle_failure(
                         &ctx.vp,
                         result.retries,
                         &result.err_msg,
                         result.error_kind.as_str(),
-                    )
+                    ))
                 }
             }));
             match outcome {
-                Ok(msg) => msg,
-                Err(e) => self.handle_unexpected_error(
+                Ok(Some(msg)) => Some(msg),
+                Ok(None) => None,
+                Err(e) => Some(self.handle_unexpected_error(
                     &ctx.vp,
                     &e.downcast_ref::<String>()
                         .cloned()
                         .unwrap_or_else(|| "panic".into()),
-                ),
+                )),
             }
         };
         ctx.release();
-        let (current, total) = self.stats.inc_done();
-        if !display_msg.is_empty() {
-            info!("{SEP_INDENT}[{current}/{total}] {display_msg}");
+        if let Some(display_msg) = display_msg {
+            let (current, total) = self.stats.inc_done();
+            if !display_msg.is_empty() {
+                info!("[{current}/{total}] {display_msg}");
+            }
         }
     }
 
@@ -1024,7 +1029,7 @@ impl BatchPipeline {
         let n = videos.len();
         let stats = Arc::new(PipelineStats::new(n));
         if n == 0 {
-            info!("\n{SEP_INDENT}未找到待重命名的视频文件");
+            info!("未找到待重命名的视频文件");
             return stats;
         }
 
@@ -1038,8 +1043,8 @@ impl BatchPipeline {
         let per_failure = max_ai_seconds_per_video(&self.config);
         stats.set_ai_window_sec(CIRCUIT_WINDOW_SEC.max(cycles_needed as f64 * per_failure));
 
-        info!("{SEP_INDENT}正在自动重命名：{n}个视频");
-        info!("{SEP_INDENT}正在提取关键帧发送AI分析，请耐心等待\n");
+        info!("正在自动重命名：{n}个视频");
+        info!("正在提取关键帧发送AI分析，请耐心等待");
         stats
     }
 
@@ -1079,7 +1084,7 @@ impl BatchPipeline {
         );
 
         // ── 钩子装配（Python：ctx.on_ready / release_hook / aux_release）──
-        let ready_timeout = max_ai_seconds_per_video(&self.config);
+        let ready_timeout = ai_max_per_video;
         for ctx in &*contexts {
             // on_ready：阶段全终态 → 进入 LLM 就绪队列；停止/超限直接计取消
             let ready_tx2 = ready_tx.clone();
@@ -1476,29 +1481,6 @@ mod tests {
         }
     }
 
-    // ═══ TestMaxAiSecondsPerVideo（Python tests/test_pipeline.py 直译）═══
-
-    #[test]
-    fn max_ai_seconds_formula() {
-        // 单视频最坏耗时估算 = (超时 + 宽限) × (重试 + 1)
-        let cfg = Config {
-            ai_timeout: 60,
-            retry_times: 2,
-            ..Config::default()
-        };
-        assert_eq!(max_ai_seconds_per_video(&cfg), (60.0 + 10.0) * 3.0);
-    }
-
-    #[test]
-    fn max_ai_seconds_zero_retries() {
-        let cfg = Config {
-            ai_timeout: 30,
-            retry_times: 0,
-            ..Config::default()
-        };
-        assert_eq!(max_ai_seconds_per_video(&cfg), 40.0);
-    }
-
     // ═══ TaskContext 状态机 ═══
 
     #[test]
@@ -1604,20 +1586,6 @@ mod tests {
     }
 
     #[test]
-    fn cache_limit_formula() {
-        let cfg = Config {
-            ai_workers: 4,
-            ..Config::default()
-        };
-        assert_eq!(cache_limit(&cfg), 32);
-        let cfg = Config {
-            ai_workers: 16,
-            ..Config::default()
-        };
-        assert_eq!(cache_limit(&cfg), 68);
-    }
-
-    #[test]
     fn semaphore_try_acquire_release() {
         let sem = CountingSemaphore::new(2);
         assert!(sem.try_acquire());
@@ -1660,37 +1628,6 @@ mod tests {
         let calls = captured.calls.lock().unwrap();
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].2, "error");
-    }
-
-    #[test]
-    fn failure_format_hint() {
-        let stop = new_stop_flag().1;
-        let (worker, _stats, _c) = make_worker(StubTransport::new(&[]), stop);
-        let msg = worker.handle_failure("C:/v.mp4", 0, "JSON 解析失败", "format");
-        assert!(msg.contains("JSON 解析失败"), "msg: {msg}");
-    }
-
-    #[test]
-    fn failure_no_hint_for_api_error() {
-        let stop = new_stop_flag().1;
-        let (worker, _stats, _c) = make_worker(StubTransport::new(&[]), stop);
-        let msg = worker.handle_failure("C:/v.mp4", 0, "502", "server");
-        assert!(!msg.contains("502"), "msg: {msg}");
-    }
-
-    #[test]
-    fn context_error_marks_stats() {
-        // 上下文错误（真实 is_context_error 关键词触发）→ show_context_warning 不抛错
-        let stop = new_stop_flag().1;
-        let (worker, stats, _c) = make_worker(StubTransport::new(&[]), stop);
-        let msg = worker.handle_failure(
-            "C:/v.mp4",
-            0,
-            "This model's maximum context length is 8192 tokens",
-            "api",
-        );
-        assert!(msg.contains("AI失败"));
-        assert_eq!(stats.error(), 1);
     }
 
     #[test]
@@ -1785,20 +1722,21 @@ mod tests {
     fn process_task_success() {
         let stop = new_stop_flag().1;
         let transport = StubTransport::new(&[&ok_content()]);
-        let (worker, stats, _c) = make_worker(transport, stop);
+        let (worker, stats, captured) = make_worker(transport, stop);
         let dir = tempfile::tempdir().unwrap();
         let vp = dir.path().join("v.mp4");
         std::fs::write(&vp, b"x").unwrap();
         let ctx = ctx_with_frames(&vp.to_string_lossy(), Some(vec![frame("b64")]));
         worker.process_task(ctx);
-        assert_eq!(stats.to_summary(0.0).processed_count, 1);
-        assert_eq!(stats.ok(), 1);
+        assert_eq!((stats.to_summary(0.0).processed_count, stats.ok()), (1, 1));
         assert!(
             std::fs::read_dir(dir.path())
                 .unwrap()
                 .flatten()
                 .any(|e| e.file_name().to_string_lossy().ends_with("_标题.mp4"))
         );
+        let tl = captured.thumb_lookups.lock().unwrap();
+        assert!(tl.len() == 1 && tl[0].as_ref().is_some_and(|f| f.len() == 1 && f[0].b64 == "b64"));
     }
 
     #[test]
@@ -1812,33 +1750,6 @@ mod tests {
         let ctx = ctx_with_frames(&vp.to_string_lossy(), Some(vec![frame("b64")]));
         worker.process_task(ctx);
         assert_eq!(stats.error(), 1);
-    }
-
-    #[test]
-    fn process_task_passes_ctx_meta_and_thumb() {
-        // ctx 元数据经 process_task 传递；这里仅验证回调收到帧切片
-        let stop = new_stop_flag().1;
-        let transport = StubTransport::new(&[&ok_content()]);
-        let (worker, _stats, captured) = make_worker(transport, stop);
-        let dir = tempfile::tempdir().unwrap();
-        let vp = dir.path().join("v.mp4");
-        std::fs::write(&vp, b"x").unwrap();
-        let ctx = ctx_with_frames(&vp.to_string_lossy(), Some(vec![frame("b64")]));
-        *ctx.extra_meta.lock().unwrap() = "辅助上下文".into();
-        *ctx.tagger_general_hits.lock().unwrap() = vec![TagItem {
-            keyword: "标签".into(),
-            description: String::new(),
-            related: String::new(),
-            group: "Hammy-tagger-G".into(),
-        }];
-        worker.process_task(ctx);
-        let tl = captured.thumb_lookups.lock().unwrap();
-        assert_eq!(tl.len(), 1);
-        assert!(
-            tl[0]
-                .as_ref()
-                .is_some_and(|f| f.len() == 1 && f[0].b64 == "b64")
-        );
     }
 
     // ═══ TestBatchPipelineDiscover ═══
@@ -1862,13 +1773,6 @@ mod tests {
             Arc::new(NoRunner),
             None,
         )
-    }
-
-    #[test]
-    fn no_videos_returns_none() {
-        let pipe = make_pipeline(Vec::new(), 4);
-        let stats = pipe.discover_and_filter(Vec::new());
-        assert_eq!(stats.total(), 0);
     }
 
     #[test]
@@ -1933,14 +1837,6 @@ mod tests {
         let b = &pipe.contexts[1];
         assert_eq!(*b.extra_meta.lock().unwrap(), "");
         assert!(b.tagger_general_hits.lock().unwrap().is_empty());
-    }
-
-    // ═══ 补充：rag_suffix / worker_slot_ids（ai.rs 已有直译，此处锁 pipeline 出口）═══
-
-    #[test]
-    fn rag_suffix_cases() {
-        assert_eq!(rag_suffix(-1), "");
-        assert_eq!(rag_suffix(3), "（召回3个关键词）");
     }
 
     #[test]

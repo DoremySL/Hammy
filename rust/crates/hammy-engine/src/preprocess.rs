@@ -355,15 +355,12 @@ mod tests {
     }
 
     #[test]
-    fn black_frame_dropped() {
-        assert!(preprocess_frame_signature(&solid(64, 64, [0, 0, 0]), None).is_none());
-    }
-
-    #[test]
-    fn solid_color_frame_dropped() {
-        for rgb in [[255u8, 255, 255], [255, 0, 0], [128, 128, 128]] {
+    fn drops_black_solid_and_invalid() {
+        for rgb in [[0u8, 0, 0], [255, 255, 255], [255, 0, 0], [128, 128, 128]] {
             assert!(preprocess_frame_signature(&solid(64, 36, rgb), None).is_none());
         }
+        assert!(preprocess_frame_signature(b"not a jpeg", None).is_none());
+        assert!(preprocess_frame_signature(b"", None).is_none());
     }
 
     #[test]
@@ -380,12 +377,6 @@ mod tests {
         }
         let jpg = encode_rgb(&px, w, h, 95);
         assert!(preprocess_frame_signature(&jpg, None).is_some());
-    }
-
-    #[test]
-    fn bad_frame_dropped() {
-        assert!(preprocess_frame_signature(b"not a jpeg", None).is_none());
-        assert!(preprocess_frame_signature(b"", None).is_none());
     }
 
     #[test]
@@ -538,21 +529,16 @@ mod tests {
     }
 
     #[test]
-    fn thumbnail_small_passthrough_original_bytes() {
-        let jpg = solid(64, 48, [120, 130, 140]);
-        let out = thumbnail_jpeg(&jpg, 320).unwrap();
-        assert_eq!(out, jpg);
+    fn thumbnail_passthrough_and_downscale() {
+        let small = solid(64, 48, [120, 130, 140]);
+        assert_eq!(thumbnail_jpeg(&small, 320).unwrap(), small);
         assert!(thumbnail_jpeg(b"not a jpeg", 320).is_none());
-    }
 
-    #[test]
-    fn thumbnail_downscale_semantics_unchanged() {
-        let jpg = solid(640, 480, [150, 150, 150]);
-        let out = thumbnail_jpeg(&jpg, 320).unwrap();
+        let big = solid(640, 480, [150, 150, 150]);
+        let out = thumbnail_jpeg(&big, 320).unwrap();
         let mut dec = JpegDecoder::new(Cursor::new(&out[..]));
         let _ = dec.decode().unwrap();
         let meta = dec.info().unwrap();
-        assert_eq!(meta.width, 320);
-        assert_eq!(meta.height, 240);
+        assert_eq!((meta.width, meta.height), (320, 240));
     }
 }

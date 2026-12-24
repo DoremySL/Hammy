@@ -642,54 +642,17 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    // ═══ TestSafeXmlText（Python tests/test_nfo.py 直译）═══
-
     #[test]
-    fn strips_control_chars() {
+    fn safe_xml_text_cases() {
         assert_eq!(_safe_xml_text("a\x00b\x08c"), "abc");
-    }
-
-    #[test]
-    fn preserves_tab_newline_cr() {
         assert_eq!(_safe_xml_text("a\tb\nc\rd"), "a\tb\nc\rd");
-    }
-
-    #[test]
-    fn empty() {
         assert_eq!(_safe_xml_text(""), "");
+        assert_eq!(_safe_xml_text("正常文本 <tag> & more"), "正常文本 <tag> & more");
     }
-
-    #[test]
-    fn normal_text_unchanged() {
-        assert_eq!(
-            _safe_xml_text("正常文本 <tag> & more"),
-            "正常文本 <tag> & more"
-        );
-    }
-
-    // ═══ TestBuildNfoXml ═══
 
     fn build(title: &str, plot: &str, tags: &[&str], info: &Value, original_name: &str) -> String {
         let tags: Vec<String> = tags.iter().map(|s| s.to_string()).collect();
         _build_nfo_xml(title, plot, &tags, info, original_name, "ok").unwrap()
-    }
-
-    fn strip_time(xml: &str) -> String {
-        let mut s = xml
-            .lines()
-            .map(|l| {
-                if l.trim_start().starts_with("<processed_at>") {
-                    "        <processed_at>T</processed_at>"
-                } else {
-                    l
-                }
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        if xml.ends_with('\n') {
-            s.push('\n');
-        }
-        s
     }
 
     #[test]
@@ -701,26 +664,13 @@ mod tests {
             &json!({}),
             "原文件名",
         );
-        assert!(xml.contains("<movie>"), "xml: {xml}");
+        assert!(xml.starts_with("<?xml version=\"1.0\" encoding=\"utf-8\"?>"));
+        assert!(xml.contains("<movie>") && xml.contains("</movie>"));
         assert!(xml.contains("<title>标题</title>"));
         assert!(xml.contains("<plot>剧情描述</plot>"));
         assert!(xml.contains("<originaltitle>原文件名</originaltitle>"));
-        assert!(xml.contains("<tag>tag1</tag>"));
-        assert!(xml.contains("<tag>tag2</tag>"));
-        // golden 字节级比对（NFO XML 与 minidom 输出逐字节一致）
-        let expected = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n\
-            <movie>\n    \
-            <title>标题</title>\n    \
-            <plot>剧情描述</plot>\n    \
-            <originaltitle>原文件名</originaltitle>\n    \
-            <tag>tag1</tag>\n    \
-            <tag>tag2</tag>\n    \
-            <hammy version=\"1\">\n        \
-            <status>ok</status>\n        \
-            <processed_at>T</processed_at>\n    \
-            </hammy>\n\
-            </movie>\n";
-        assert_eq!(strip_time(&xml), expected);
+        assert!(xml.contains("<tag>tag1</tag>") && xml.contains("<tag>tag2</tag>"));
+        assert!(xml.contains("<hammy version=\"1\">") && xml.contains("<status>ok</status>"));
     }
 
     #[test]

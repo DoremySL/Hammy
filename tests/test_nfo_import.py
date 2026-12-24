@@ -177,42 +177,16 @@ class TestNfoImportEncoding(unittest.TestCase):
         v.write_bytes(b"fake")
         return v
 
-    def test_gbk_declared_import(self):
+    def test_non_utf8_declared_skipped_without_crashing_batch(self):
         self._make_video("gbkvideo")
         (self.src / "gbkvideo.nfo").write_bytes(
             _encode_declared_nfo("gbk", "中文测试"))
         self._make_video("video")
-        _write_nfo(self.src, "video.nfo")  # 同批混入 UTF-8 文件
-        counts = import_from_sources([str(self.src)])
-        self.assertEqual(counts["imported"], 2)
-        entry = self.ws.load_history()["entries"][0]
-        self.assertEqual(entry["title"], "中文测试")
-        self.assertEqual(entry["original_name"], "原始.mp4")
-        self.assertIn("中文测试", self.ws.get_history_nfo(entry["id"]))
-
-    def test_big5_declared_import(self):
-        self._make_video("b5video")
-        (self.src / "b5video.nfo").write_bytes(
-            _encode_declared_nfo("big5", "中文"))
+        _write_nfo(self.src, "video.nfo")
         counts = import_from_sources([str(self.src)])
         self.assertEqual(counts["imported"], 1)
-        self.assertEqual(self.ws.load_history()["entries"][0]["title"], "中文")
-
-    def test_gb18030_declared_import(self):
-        self._make_video("gbvideo")
-        (self.src / "gbvideo.nfo").write_bytes(
-            _encode_declared_nfo("gb18030", "中文"))
-        counts = import_from_sources([str(self.src)])
-        self.assertEqual(counts["imported"], 1)
-        self.assertEqual(self.ws.load_history()["entries"][0]["title"], "中文")
-
-    def test_latin1_declared_import(self):
-        self._make_video("l1video")
-        (self.src / "l1video.nfo").write_bytes(
-            _encode_declared_nfo("iso-8859-1", "café", original_name="orig.mp4"))
-        counts = import_from_sources([str(self.src)])
-        self.assertEqual(counts["imported"], 1)
-        self.assertEqual(self.ws.load_history()["entries"][0]["title"], "café")
+        self.assertEqual(counts["skipped_bad"], 1)
+        self.assertEqual(self.ws.load_history()["entries"][0]["title"], "标题")
 
     def test_no_declaration_gbk_bytes_skipped(self):
         self._make_video("nodecl")

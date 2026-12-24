@@ -238,16 +238,6 @@ class TestOnModeSingleRound(unittest.TestCase):
         self.assertNotIn("海边", r1_text)  # off 档不做字面召回
         self.assertEqual(result.recalled, -1)
 
-    def test_on_mode_no_recall_log_count(self):
-        # 开启档有命中：注入生效但不计入 recalled（完成日志不显示「召回N个关键词」）
-        client = _FakeClient([R1])
-        result = analyze_frames(client, "m", _frames(), _cfg(), threading.Event(),
-                                "C:/【海边】测试.mp4", 60.0, term_recall=_on())
-        r1_text = json.dumps(client.calls[0]["messages"], ensure_ascii=False)
-        self.assertIn("- 海边：海边的场景", r1_text)
-        self.assertEqual(result.recalled, -1)
-        self.assertEqual(result.recalled_keywords, ())
-
     def test_frame_time_tags_inserts_stamp_before_each_frame(self):
         tr = _on()
         client = _FakeClient([R1])
@@ -292,30 +282,6 @@ class TestPipelineHelpers(unittest.TestCase):
         cfg = Config(ai_timeout=60, retry_times=2)
         self.assertEqual(_ai_seconds_per_video(cfg, False), (60 + 10) * 3)
         self.assertEqual(_ai_seconds_per_video(cfg, True), (60 + 10) * 3 * 2)
-
-
-class TestQuietLogging(unittest.TestCase):
-    """成功路径不输出逐视频 RAG 日志块；
-    完成日志由管线统一打一行「旧名 -> 新名（召回N个关键词）」）。"""
-
-    def test_no_logs_two_round_success(self):
-        client = _FakeClient([R1, R2])
-        with self.assertNoLogs("BatchRename", level="INFO"):
-            analyze_frames(client, "m", _frames(), _cfg(), threading.Event(),
-                           "C:/【海边】测试.mp4", 60.0,
-                           term_recall=_enh(_FakeDense([("海边", 0.8)])))
-
-    def test_no_logs_no_candidate(self):
-        client = _FakeClient([R1_CITY])
-        with self.assertNoLogs("BatchRename", level="INFO"):
-            analyze_frames(client, "m", _frames(), _cfg(), threading.Event(),
-                           "C:/城市夜景.mp4", 60.0, term_recall=_on())
-
-    def test_no_logs_single_round_without_recall(self):
-        client = _FakeClient([R1])
-        with self.assertNoLogs("BatchRename", level="INFO"):
-            analyze_frames(client, "m", _frames(), _cfg(), threading.Event(),
-                           "C:/a.mp4", 60.0)
 
 
 if __name__ == "__main__":

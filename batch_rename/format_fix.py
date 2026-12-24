@@ -8,10 +8,9 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from .collector import _SKIP_DIRS, mpegts_packet_size
-from .dedup import DUPLICATES_DIR
+from .collector import mpegts_packet_size
 from .dependencies import ffmpeg_tools
-from .env import logger
+from .env import DUPLICATES_DIR, SKIP_DIRS, WEAK_CONTAINER_EXTS, logger
 from .video import run_subprocess_with_cancel
 from .failed import move_with_companion
 from .naming import resolve_collision
@@ -36,8 +35,8 @@ _MATROSKA_FAMILY = "matroska,webm"
 _MP4_LIKE_EXTS = (".mp4", ".mov", ".m4v", ".3gp")
 
 # 弱索引封装：处理前先转封装为有索引容器
-CONVERT_EXTS = (".ts", ".mts", ".m2ts", ".mpg", ".mpeg", ".vob", ".flv")
-_WEAK_FORMATS = frozenset({"mpegts", "mpeg", "flv"})
+CONVERT_EXTS = WEAK_CONTAINER_EXTS
+_WEAK_FORMATS = frozenset({"mpegts", "mpeg", "flv", "vob", "mpegvideo"})
 
 
 def _ensure_tools() -> None:
@@ -46,23 +45,14 @@ def _ensure_tools() -> None:
         ffmpeg_tools.locate()
 
 
-_cancel = threading.Event()  # 转换任务取消标志（request_cancel 置位）
-
-
-def request_cancel() -> None:
-    _cancel.set()
-
-
-def reset_cancel() -> None:
-    _cancel.clear()
-
-
-def _run(cmd: List[str], timeout: float) -> Optional[Tuple[int, str, str]]:
+def _run(cmd: List[str], timeout: float,
+         stop_event: Optional[threading.Event] = None) -> Optional[Tuple[int, str, str]]:
     """统一子进程运行（文本模式）；取消/超时/启动失败返回 None。"""
-    if _cancel.is_set():
+    ev = stop_event or threading.Event()
+    if ev.is_set():
         return None
     try:
-        rc, stdout, stderr = run_subprocess_with_cancel(cmd, timeout, _cancel, text=True)
+        rc, stdout, stderr = run_subprocess_with_cancel(cmd, timeout, ev, text=True)
     except OSError as e:
         logger.warning(f"格式修复: 启动子进程失败: {e}")
         return None
@@ -71,10 +61,11 @@ def _run(cmd: List[str], timeout: float) -> Optional[Tuple[int, str, str]]:
     return rc, stdout, stderr
 
 
-def _probe_json(path: str) -> Optional[Dict[str, Any]]:
+def _probe_json(path: str,
+                stop_event: Optional[threading.Event] = None) -> Optional[Dict[str, Any]]:
     r = _run([ffmpeg_tools.ffprobe, "-v", "quiet", "-print_format", "json",
               "-show_format", "-show_streams", to_long_path(path)],
-             _PROBE_TIMEOUT_SEC)
+             _PROBE_TIMEOUT_SEC, stop_event)
     if r is None or r[0] != 0 or not r[1].strip():
         return None
     try:
@@ -150,15 +141,15 @@ def _mp4_complete(path: str) -> bool:
         return False
 
 
-def _decodable(path: str) -> bool:
+def _decodable(path: str, stop_event: Optional[threading.Event] = None) -> bool:
     # null muxer 验证可解码
     r = _run([ffmpeg_tools.ffmpeg, "-v", "error", "-nostats",
               "-i", to_long_path(path), "-map", "0:v:0", "-frames:v", "1",
-              "-f", "null", "-"], _VALIDATE_TIMEOUT_SEC)
+              "-f", "null", "-"], _VALIDATE_TIMEOUT_SEC, stop_event)
     return r is not None and r[0] == 0
 
 
-def detect_video(path: str) -> Dict[str, Any]:
+def detect_video(path: str, stop_event: Optional[threading.Event] = None) -> Dict[str, Any]:
     _ensure_tools()
     p = Path(path)
     out: Dict[str, Any] = {"path": str(p), "name": p.name, "dir": str(p.parent),
@@ -169,7 +160,7 @@ def detect_video(path: str) -> Dict[str, Any]:
     except OSError:
         out["reason"] = "文件不可读"
         return out
-    data = _probe_json(path)
+    data = _probe_json(path, stop_event)
     if not data or not data.get("format"):
         if _sniff_mp4(path) and not _mp4_complete(path):
             out["reason"] = "mp4 结构不完整（疑似未下载完）"
@@ -192,7 +183,7 @@ def detect_video(path: str) -> Dict[str, Any]:
     if ext in _MP4_LIKE_EXTS and not _mp4_complete(path):
         out["reason"] = "mp4 结构不完整（疑似未下载完）"
         return out
-    if not _decodable(path):
+    if not _decodable(path, stop_event):
         out["reason"] = "无法解码（编码不受支持或内容损坏）"
         return out
     out["ok"] = True
@@ -200,16 +191,17 @@ def detect_video(path: str) -> Dict[str, Any]:
     return out
 
 
-def scan_extensionless(roots: List[str]) -> List[Dict[str, Any]]:
+def scan_extensionless(roots: List[str],
+                       stop_event: Optional[threading.Event] = None) -> List[Dict[str, Any]]:
     _ensure_tools()
     candidates: List[str] = []
     seen = set()
     for root in roots:
         for dirpath, dirnames, filenames in os.walk(str(root)):
-            if os.path.basename(dirpath).lower() in _SKIP_DIRS:
+            if os.path.basename(dirpath).lower() in SKIP_DIRS:
                 dirnames[:] = []
                 continue
-            dirnames[:] = sorted(d for d in dirnames if d.lower() not in _SKIP_DIRS)
+            dirnames[:] = sorted(d for d in dirnames if d.lower() not in SKIP_DIRS)
             for f in sorted(filenames):
                 if f.startswith("."):
                     continue
@@ -225,7 +217,7 @@ def scan_extensionless(roots: List[str]) -> List[Dict[str, Any]]:
         return []
     workers = min(8, os.cpu_count() or 4)
     with ThreadPoolExecutor(workers) as ex:
-        return list(ex.map(detect_video, candidates))
+        return list(ex.map(lambda p: detect_video(p, stop_event), candidates))
 
 
 def add_extension(path: str, ext: str) -> Tuple[Optional[str], str]:
@@ -258,7 +250,8 @@ def _ffmpeg_reason(stderr: str) -> str:
     return lines[-1][-160:] if lines else "ffmpeg 转换失败"
 
 
-def _remux(src: str, dest_dir: Path, stem: str, container: str) -> Dict[str, Any]:
+def _remux(src: str, dest_dir: Path, stem: str, container: str,
+           stop_event: Optional[threading.Event] = None) -> Dict[str, Any]:
     ext = ".mp4" if container == "mp4" else ".mkv"
     target, status = resolve_collision(dest_dir, stem, ext, to_long_path(src))
     if status != "ok":
@@ -274,14 +267,14 @@ def _remux(src: str, dest_dir: Path, stem: str, container: str) -> Dict[str, Any
             cmd += ["-movflags", "+faststart"]
         cmd += ["-f", "mp4" if container == "mp4" else "matroska",
                 to_long_path(str(tmp))]
-        r = _run(cmd, _REMUX_TIMEOUT_SEC)
-        if r is None and _cancel.is_set():
+        r = _run(cmd, _REMUX_TIMEOUT_SEC, stop_event)
+        if r is None and stop_event is not None and stop_event.is_set():
             out["reason"] = "已取消"
             return out
-        if r is None or r[0] != 0 or not tmp.exists() or tmp.stat().st_size == 0:
+        if r is None or r[0] != 0 or not path_exists(tmp) or path_stat(tmp).st_size == 0:
             out["reason"] = _ffmpeg_reason(r[2]) if r is not None else "ffmpeg 转换失败"
             return out
-        info = _probe_json(str(tmp))
+        info = _probe_json(str(tmp), stop_event)
         if not info or not any(s.get("codec_type") == "video"
                                for s in info.get("streams", [])):
             out["reason"] = "转换产物校验失败"
@@ -292,31 +285,32 @@ def _remux(src: str, dest_dir: Path, stem: str, container: str) -> Dict[str, Any
         out["ok"] = True
         return out
     finally:
-        if tmp.exists():
+        if path_exists(tmp):
             try:
-                tmp.unlink()
+                os.unlink(to_long_path(str(tmp)))
             except OSError:
                 pass
 
 
-def convert_container(path: str) -> Dict[str, Any]:
+def convert_container(path: str,
+                      stop_event: Optional[threading.Event] = None) -> Dict[str, Any]:
     """弱索引封装转 MP4（失败回退 MKV），原件归档。"""
     src = Path(path)
     out: Dict[str, Any] = {"path": path, "name": src.name,
                            "ok": False, "reason": ""}
-    if src.parent.name.lower() in _SKIP_DIRS:
+    if src.parent.name.lower() in SKIP_DIRS:
         out["reason"] = "文件位于排除目录内"
         return out
     if not path_exists(path):
         out["skipped"] = True
         out["reason"] = "文件不存在（可能已被处理）"
         return out
-    if _cancel.is_set():
+    if stop_event is not None and stop_event.is_set():
         out["skipped"] = True
         out["reason"] = "已取消"
         return out
     _ensure_tools()
-    info = _probe_json(path)
+    info = _probe_json(path, stop_event)
     if not info:
         out["skipped"] = True
         out["reason"] = "无法识别封装"
@@ -329,14 +323,14 @@ def convert_container(path: str) -> Dict[str, Any]:
         out["skipped"] = True
         out["reason"] = "无视频流，跳过"
         return out
-    mp4 = _remux(path, src.parent, src.stem, "mp4")
+    mp4 = _remux(path, src.parent, src.stem, "mp4", stop_event)
     if mp4["ok"]:
         result = mp4
     else:
-        if _cancel.is_set():
+        if stop_event is not None and stop_event.is_set():
             out["reason"] = "已取消"
             return out
-        mkv = _remux(path, src.parent, src.stem, "mkv")
+        mkv = _remux(path, src.parent, src.stem, "mkv", stop_event)
         if not mkv["ok"]:
             out["reason"] = f"{mp4['reason']}；{mkv['reason']}"
             logger.warning(f"格式修复: 弱封装转换失败 {path}: {out['reason']}")

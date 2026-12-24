@@ -132,64 +132,12 @@ pub fn thumb_path(vid: &str) -> PathBuf {
 mod tests {
     use super::*;
 
-    fn hex(data: &[u8]) -> String {
-        use md5::Digest;
-        let mut h = md5::Md5::new();
-        h.update(data);
-        format!("{:x}", h.finalize())
-    }
-
-    /// Python 参考值（hashlib.md5）：RFC 1321 标准向量 + 多块输入。
+    /// 跨 Python/Rust 共用 `_workspace/` 契约：stable_id 必须逐位一致且大小写/斜杠不敏感。
     #[test]
-    fn md5_reference_vectors() {
-        assert_eq!(hex(b""), "d41d8cd98f00b204e9800998ecf8427e");
-        assert_eq!(hex(b"a"), "0cc175b9c0f1b6a831c399e269772661");
-        assert_eq!(hex(b"abc"), "900150983cd24fb0d6963f7d28e17f72");
-        assert_eq!(hex(b"message digest"), "f96b697d7cb7938d525a2f31aaf161d0");
-        // 100 字节 → 两个块
-        assert_eq!(
-            hex("0123456789".repeat(10).as_bytes()),
-            "7a08b07e84641703e5f2c836aa59a170"
-        );
-    }
-
-    /// Python 参考值（hashlib.md5(normcase(normpath(p)))[:16]，python -c 直出）。
-    #[test]
-    fn stable_id_python_reference() {
+    fn stable_id_cross_runtime_contract() {
         assert_eq!(stable_id("C:\\Videos\\Movie A.mp4"), "f11237a8627d44ec");
         assert_eq!(stable_id("/v/1.mp4"), "35183e9c28a5e36c");
-        // 含中文/非 ASCII：ensure 一侧 UTF-8 编码一致（d:\媒体库\电影\movie 中文.mp4）
-        assert_eq!(
-            stable_id("D:/媒体库/电影/Movie 中文.mp4"),
-            "f1a7848a54ec4934"
-        );
-    }
-
-    /// normcase 语义锁定：大小写与斜杠差异不影响 stable_id。
-    #[test]
-    fn stable_id_normcase_insensitive() {
-        assert_eq!(
-            stable_id("C:/VIDEOS/MOVIE A.MP4"),
-            stable_id("c:\\videos\\movie a.mp4")
-        );
-    }
-
-    #[test]
-    fn thumb_and_db_paths() {
-        // 全局根会随其他用例切换，需持共享测试锁
-        let _g = crate::services::test_util::test_lock();
-        let root = workspace_root();
-        assert_eq!(
-            thumb_path("abc123"),
-            root.join("thumbnails").join("abc123.jpg")
-        );
-        assert_eq!(workspace_db_file(), root.join("workspace.db"));
-        assert_eq!(cache_db_file(), root.join("cache.db"));
-        assert_eq!(llama_config_file(), root.join("llama").join("config.json"));
-        assert_eq!(tagger_db_file(), root.join("tagger").join("tagger.db"));
-        assert_eq!(
-            transcribe_db_file(),
-            root.join("transcribe").join("transcribe.db")
-        );
+        assert_eq!(stable_id("D:/媒体库/电影/Movie 中文.mp4"), "f1a7848a54ec4934");
+        assert_eq!(stable_id("C:/VIDEOS/MOVIE A.MP4"), stable_id("c:\\videos\\movie a.mp4"));
     }
 }

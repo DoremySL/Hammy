@@ -26,8 +26,8 @@ from .constants import (
     THUMB_TIMEOUT,
 )
 from .env import FFMPEG_EXE, FFPROBE_EXE
-from batch_rename.env import SUBPROCESS_KWARGS, VIDEO_EXTS_AMBIGUOUS, VIDEO_EXTS_CERTAIN
-from batch_rename.utils import norm_path, path_stat, to_long_path
+from batch_rename.env import SKIP_DIRS, SUBPROCESS_KWARGS, VIDEO_EXTS_AMBIGUOUS, VIDEO_EXTS_CERTAIN
+from batch_rename.utils import norm_path, parse_hms_seconds, path_stat, to_long_path
 from batch_rename.collector import is_video_file, is_mpeg_ts
 from batch_rename.format_fix import CONVERT_EXTS
 from batch_rename.dedup import DUPLICATES_DIR
@@ -145,7 +145,7 @@ def prune_excluded_dirs(dirs: List[str]) -> None:
     for d in dirs:
         try:
             p = Path(d)
-            if not p.is_dir() or os.path.basename(d).lower() not in ("_failed", DUPLICATES_DIR):
+            if not p.is_dir() or os.path.basename(d).lower() not in SKIP_DIRS:
                 continue
             has_video = any(is_video_file(os.path.join(dp, f))
                             for dp, _, fs in os.walk(d) for f in fs)
@@ -158,24 +158,27 @@ def prune_excluded_dirs(dirs: List[str]) -> None:
 # ── 已处理识别 ──
 
 
+def _collect_done_paths(done: Set[str], status: Optional[str],
+                        orig_p: Optional[str], new_p: Optional[str]) -> None:
+    if status not in ("ok", "skipped"):
+        return
+    if new_p:
+        done.add(norm_path(new_p))
+    if status == "skipped" and orig_p:
+        done.add(norm_path(orig_p))
+
+
 def _build_history_path_index() -> Tuple[Set[str], Dict[str, Dict[str, Any]]]:
     """返回 (done_paths, by_path)。"""
     h = load_history()
-    done = set()
+    done: Set[str] = set()
     by_path: Dict[str, Dict[str, Any]] = {}
     for e in h.get("entries", []):
-        status = e.get("status")
         new_p, orig_p = e.get("new_path"), e.get("original_path")
-        # by_path 同时映射新名/原名 → 条目（供已处理视频查 id / 标题）
         for p in (new_p, orig_p):
             if p:
                 by_path[norm_path(p)] = e
-        if status in ("ok", "skipped"):
-            # done 只记 new_path：用户手动改回原名后，原名不在 done → 回到待处理重新处理
-            if new_p:
-                done.add(norm_path(new_p))
-            if status == "skipped" and orig_p:
-                done.add(norm_path(orig_p))
+        _collect_done_paths(done, e.get("status"), orig_p, new_p)
     return done, by_path
 
 
@@ -183,11 +186,7 @@ def processed_paths() -> Set[str]:
     """已处理视频路径集合（normcase）：ok 的现路径 + skipped 的原路径。"""
     done: Set[str] = set()
     for _, status, orig_p, new_p in load_history_paths():
-        if status in ("ok", "skipped"):
-            if new_p:
-                done.add(norm_path(new_p))
-            if status == "skipped" and orig_p:
-                done.add(norm_path(orig_p))
+        _collect_done_paths(done, status, orig_p, new_p)
     return done
 
 
@@ -282,7 +281,7 @@ def _ffprobe_video(path: str) -> Dict[str, Any]:
         try:
             cmd = [
                 FFPROBE_EXE, "-v", "quiet", "-print_format", "json",
-                "-show_format", "-show_streams", path,
+                "-show_format", "-show_streams", to_long_path(path),
             ]
             result = subprocess.run(
                 cmd, capture_output=True, text=True, timeout=PROBE_TIMEOUT,
@@ -318,16 +317,9 @@ def _ffprobe_video(path: str) -> Dict[str, Any]:
             return {}
 
 
-_THUMB_TIME_RE = re.compile(r"\d{1,3}:\d{2}:\d{2}")
-
-
 def _history_thumb_seconds(vid: str) -> Optional[float]:
     """history 中 AI 给出的 thumb_time（HH:MM:SS）→ 秒；无效返回 None。"""
-    raw = (get_history_by_id(vid) or {}).get("thumb_time")
-    if isinstance(raw, str) and _THUMB_TIME_RE.fullmatch(raw.strip()):
-        h, m, s = (int(x) for x in raw.strip().split(":"))
-        return h * 3600 + m * 60 + s
-    return None
+    return parse_hms_seconds((get_history_by_id(vid) or {}).get("thumb_time"))
 
 
 def invalidate_thumbnail(vid: str) -> None:
@@ -340,13 +332,37 @@ def invalidate_thumbnail(vid: str) -> None:
         pass
 
 
+def clear_thumbnail_cache() -> None:
+    """清空内存缩略图 LRU 缓存。"""
+    with _thumb_lru_lock:
+        _thumb_lru.clear()
+
+
+def _save_thumb_bytes(vid: str, data: bytes) -> str:
+    """写磁盘缩略图缓存并返回 data URL（同时入内存 LRU）。"""
+    cache = thumb_path(vid)
+    tmp = cache.with_name(f"{vid}.{threading.get_ident()}.jpg.tmp")
+    try:
+        with open(tmp, "wb") as f:
+            f.write(data)
+        os.replace(tmp, cache)
+    except OSError:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+    url = f"data:image/jpeg;base64,{base64.b64encode(data).decode()}"
+    _thumb_lru_put(vid, url)
+    return url
+
+
 def _run_frame_extract(path: str, ss: float, quality: int,
                        vf: Optional[str] = None) -> "subprocess.CompletedProcess":
     """按 seek 抽一帧（JPEG bytes）：ss 为内容相对时间。"""
     vf_args = ["-vf", vf] if vf else []
     cmd = [
         FFMPEG_EXE, "-y", "-nostats",
-        "-ss", f"{ss:.6f}", "-i", path,
+        "-ss", f"{ss:.6f}", "-i", to_long_path(path),
         "-vframes", "1", "-q:v", str(quality), *vf_args,
         "-f", "image2pipe", "-vcodec", "mjpeg", "-",
     ]
@@ -420,17 +436,7 @@ def generate_thumbnail(path: str, vid: str, max_side: int = THUMB_MAX_SIDE) -> O
                     break
         if result is not None and result.returncode == 0 and result.stdout \
                 and result.stdout[:2] == b'\xff\xd8':
-            # 原子写磁盘缓存
-            try:
-                tmp = cache.with_suffix(".jpg.tmp")
-                with open(tmp, "wb") as f:
-                    f.write(result.stdout)
-                os.replace(tmp, cache)
-            except OSError:
-                pass
-            url = f"data:image/jpeg;base64,{base64.b64encode(result.stdout).decode()}"
-            _thumb_lru_put(vid, url)
-            return url
+            return _save_thumb_bytes(vid, result.stdout)
     except Exception:
         pass
     finally:
@@ -453,16 +459,7 @@ def generate_thumbnail_from_jpeg(vid: str, jpeg: bytes,
         data = buf.getvalue()
     except Exception:
         return None
-    cache = thumb_path(vid)
-    try:
-        tmp = cache.with_suffix(".jpg.tmp")
-        with open(tmp, "wb") as f:
-            f.write(data)
-        os.replace(tmp, cache)
-    except OSError:
-        pass
-    url = f"data:image/jpeg;base64,{base64.b64encode(data).decode()}"
-    _thumb_lru_put(vid, url)
+    return _save_thumb_bytes(vid, data)
     return url
 
 
@@ -511,11 +508,6 @@ def _sniff_weak_container(path: str) -> bool:
 def _is_stream_video(path: str) -> bool:
     """弱索引封装：同时列入待处理与格式修复桶。"""
     return Path(path).suffix.lower() in CONVERT_EXTS and _sniff_weak_container(path)
-
-
-def processable_videos() -> List[str]:
-    """可处理视频：全部发现结果（弱索引封装已可直接处理）。"""
-    return list(collect_all())
 
 
 def scan_all() -> Dict[str, Any]:

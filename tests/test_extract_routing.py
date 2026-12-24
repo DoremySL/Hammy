@@ -51,7 +51,7 @@ class _DirectHarness:
         return [Frame(t, j.decode(), pi) for t, j, pi in raw_frames]
 
     def run(self, cfg=None):
-        with mock.patch.object(video_mod, "_probe_meta", self._meta), \
+        with mock.patch.object(video_mod, "probe_meta", self._meta), \
              mock.patch.object(video_mod, "_staggered_keyframe_probe", self._probe), \
              mock.patch.object(video_mod, "select_point_samples", self._select), \
              mock.patch.object(video_mod, "_extract_frames_resilient", self._extract), \
@@ -139,7 +139,7 @@ class TestPointKeyframes(unittest.TestCase):
             captured["samples"] = list(samples)
             return [(t, f"F{i}".encode(), pi) for i, (t, pi) in enumerate(samples)]
 
-        with mock.patch.object(video_mod, "_probe_meta", lambda p, s: dict(_META_MP4)), \
+        with mock.patch.object(video_mod, "probe_meta", lambda p, s: dict(_META_MP4)), \
              mock.patch.object(video_mod, "_point_key_ts", lambda *a: list(key_ts)), \
              mock.patch.object(video_mod, "_extract_frames_resilient", fake_extract), \
              mock.patch.object(video_mod, "preprocess_frames",

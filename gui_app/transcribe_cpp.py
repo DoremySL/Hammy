@@ -8,12 +8,13 @@ import threading
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from batch_rename.utils import fmt_size
+from batch_rename.utils import force_rmtree, safe_int
 from .env import APP_ROOT, PYTHON_EXE, FFMPEG_EXE, make_logger
 from .installer import (
     UV_TIMEOUT_SEC,
     RC_CANCEL, RC_TIMEOUT,
     ensure_uv_and_mirror as _ensure_uv_and_mirror,
+    make_step_download_progress,
     venv_python_path,
     run_subprocess_streaming as _run_subprocess_streaming,
     run_venv_script as _run_venv_script,
@@ -135,11 +136,7 @@ def get_inject_model() -> str:
 def _config_workers() -> int:
     """推理并发路数（配置 workers，1-4）。"""
     from .config_store import load_transcribe_config
-    w = load_transcribe_config().get("workers", 2)
-    try:
-        return max(1, min(4, int(w)))
-    except (TypeError, ValueError):
-        return 2
+    return max(1, min(4, safe_int(load_transcribe_config().get("workers"), 2)))
 
 
 def get_installed_models() -> Dict[str, bool]:
@@ -173,7 +170,7 @@ def inject_ready() -> bool:
     return VENV_DIR.is_dir() and venv_python.exists() and is_model_installed(get_inject_model())
 
 
-def _download_model(model_key: str,
+def download_model(model_key: str,
                     log_fn: Optional[Callable[[str], None]] = None,
                     progress_cb: Optional[Callable[[Dict[str, Any]], None]] = None,
                     cancel_event: Optional[threading.Event] = None,
@@ -240,7 +237,7 @@ def install_dependencies(model: str = DEFAULT_MODEL,
     # ── 步骤 2 ──
     steps.push(2)
     _log("━━ 步骤 2/4：创建虚拟环境 ━━", log_fn)
-    if not VENV_DIR.is_dir():
+    if not venv_python_path(VENV_DIR).exists():
         rc, out = _run_subprocess_streaming(
             [uv, "venv", str(VENV_DIR), "--python", PYTHON_EXE],
             UV_TIMEOUT_SEC, log_fn, stop_event,
@@ -287,29 +284,13 @@ def install_dependencies(model: str = DEFAULT_MODEL,
         meta = TRANSCRIBE_MODELS[key]
         _log(f"━━ 步骤 4/4：下载模型（{meta['title']}）━━", log_fn)
         _log(f"  ── {meta['title']}（{meta['size_label']}）──", log_fn)
-        last_pct10 = {"v": -1}
-
-        def _install_progress(ev: Dict[str, Any], slot: int = slot):
-            typ = ev.get("type")
-            if typ == "progress" and ev.get("total") and ev.get("pct") is not None:
-                pct10 = int(ev["pct"] * 100 // 5)
-                if pct10 > last_pct10["v"]:
-                    last_pct10["v"] = pct10
-                    _log(f"  {Path(ev['file']).name} {int(ev['pct'] * 100)}%"
-                         f"（{fmt_size(ev['done'])}/{fmt_size(ev['total'])}）", log_fn)
-                frac = ((ev.get("idx", 1) - 1) + ev["pct"]) / max(1, ev.get("count", 1))
-            elif typ in ("file_done", "file_skip"):
-                frac = ev.get("idx", 0) / max(1, ev.get("count", 1))
-            else:
-                return
-            steps.push(4, (slot + frac) / len(todo))
-
-        dl = _download_model(key, log_fn=log_fn, progress_cb=_install_progress,
-                             cancel_event=stop_event, cleanup_on_cancel=True)
-        r = _cancelled()
-        if r:
-            return r
-        if dl.get("cancelled"):
+        dl = download_model(
+            key, log_fn=log_fn,
+            progress_cb=make_step_download_progress(
+                steps, 4, log_fn, _log, slot=slot, slots=len(todo)),
+            cancel_event=stop_event, cleanup_on_cancel=True,
+        )
+        if dl.get("cancelled") or (stop_event is not None and stop_event.is_set()):
             return {"ok": False, "cancelled": True, "error": "模型下载已取消"}
         if not dl.get("ok"):
             return {"ok": False, "error": f"模型下载失败: {dl.get('error') or '未知错误'}"}
@@ -330,11 +311,12 @@ def remove_transcribe() -> Dict[str, Any]:
     existed = TRANSCRIBE_DIR.exists()
     if existed:
         try:
-            shutil.rmtree(TRANSCRIBE_DIR)
+            force_rmtree(TRANSCRIBE_DIR)
         except Exception as e:
             return {"ok": False, "error": f"删除失败: {e}"}
-    # 模块配置与转写结果一并删除
-    from .workspace_paths import TRANSCRIBE_CONFIG_FILE
+    from .sqlite_util import remove_db_files
+    from .workspace_paths import TRANSCRIBE_CONFIG_FILE, TRANSCRIBE_DB_FILE
+    remove_db_files(TRANSCRIBE_DB_FILE)
     shutil.rmtree(TRANSCRIBE_CONFIG_FILE.parent, ignore_errors=True)
     return {"ok": True,
             "message": "已删除 transcribe 文件夹" if existed else "目录不存在，无需删除"}
@@ -397,14 +379,29 @@ def _run_batch_script(params: Dict[str, Any], per_video: List[Dict[str, Any]],
         shutil.rmtree(work_dir, ignore_errors=True)
 
 
+def _build_worker_params(video_paths: List[str], model_key: str,
+                         model_path: Path, mode: str, **extra: Any) -> Dict[str, Any]:
+    family = TRANSCRIBE_MODELS[model_key]["family"]
+    vad = vad_model_path()
+    return {
+        "video_paths": video_paths,
+        "model_path": str(model_path),
+        "family": family,
+        "inject_win_sec": INJECT_WIN_SEC[family],
+        "workers": _config_workers(),
+        "ffmpeg": FFMPEG_EXE,
+        "venv_site_packages": str(VENV_DIR / "Lib" / "site-packages"),
+        "vad_model": str(vad) if vad else "",
+        "mode": mode,
+        **extra,
+    }
+
+
 def run_transcription_batch(video_paths: List[str],
                             on_video_done: Optional[Callable[[int, Dict[str, Any]], None]] = None,
                             on_log: Optional[Callable[[str], None]] = None,
                             stop_event=None) -> Dict[str, Any]:
-    """对多个视频一次性转写。
-
-    Returns: {"ok": bool, "per_video": [...], "error": str|None}
-    """
+    """对多个视频一次性转写。"""
     current = get_current_model()
     venv_python = venv_python_path(VENV_DIR)
     if not (VENV_DIR.is_dir() and venv_python.exists()):
@@ -416,20 +413,10 @@ def run_transcription_batch(video_paths: List[str],
     if not FFMPEG_EXE:
         return {"ok": False, "per_video": [], "error": "未找到 ffmpeg，无法提取音频"}
 
-    vad = vad_model_path()
-    params = {
-        "video_paths": video_paths,
-        "model_path": str(model_path),
-        "family": TRANSCRIBE_MODELS[current]["family"],
-        "timestamps": bool(TRANSCRIBE_MODELS[current]["timestamps"]),
-        "inject_win_sec": INJECT_WIN_SEC[TRANSCRIBE_MODELS[current]["family"]],
-        "workers": _config_workers(),
-        "ffmpeg": FFMPEG_EXE,
-        "venv_site_packages": str(VENV_DIR / "Lib" / "site-packages"),
-        # 官方 Silero VAD（缺失则整段推理）
-        "vad_model": str(vad) if vad else "",
-        "mode": "srt",
-    }
+    params = _build_worker_params(
+        video_paths, current, model_path, "srt",
+        timestamps=bool(TRANSCRIBE_MODELS[current]["timestamps"]),
+    )
 
     per_video: List[Dict[str, Any]] = []
     error, items = _run_batch_script(params, per_video, on_video_done, on_log,
@@ -445,32 +432,17 @@ def run_inject_batch(video_paths: List[str],
                      stop_event=None,
                      on_video_done: Optional[Callable[[int, Dict[str, Any]], None]] = None
                      ) -> Dict[str, Any]:
-    """注入文本批量推理，达到 max_chars 提前停止，不落盘。
-
-    on_video_done(idx, entry)：单视频完成即回调（同一子进程批内逐视频交付，
-    供重命名流水线在整批结束前拿到已完成视频的注入文本）。
-    Returns: {"ok": bool, "texts": {video_path: text}, "error": str|None}
-    """
+    """注入文本批量推理，达到 max_chars 提前停止，不落盘。"""
     if not inject_ready():
         return {"ok": False, "texts": {}, "error": "注入模型未安装或未就绪"}
     if not FFMPEG_EXE:
         return {"ok": False, "texts": {}, "error": "未找到 ffmpeg，无法提取音频"}
 
     inject_key = get_inject_model()
-    vad_path = vad_model_path()
-    params = {
-        "video_paths": video_paths,
-        "model_path": str(_model_path(inject_key)),
-        "family": TRANSCRIBE_MODELS[inject_key]["family"],
-        "workers": _config_workers(),
-        "ffmpeg": FFMPEG_EXE,
-        "venv_site_packages": str(VENV_DIR / "Lib" / "site-packages"),
-        "max_chars": int(max_chars),
-        "inject_win_sec": INJECT_WIN_SEC[TRANSCRIBE_MODELS[inject_key]["family"]],
-        # Silero VAD（缺失则脚本内整段推理，静音不跳过）
-        "vad_model": str(vad_path) if vad_path else "",
-        "mode": "text",
-    }
+    params = _build_worker_params(
+        video_paths, inject_key, _model_path(inject_key), "text",
+        max_chars=int(max_chars),
+    )
 
     per_video: List[Dict[str, Any]] = []
     error, items = _run_batch_script(params, per_video, on_video_done, on_log,
@@ -537,10 +509,13 @@ def load_transcript_map(vids: Optional[List[str]] = None) -> Dict[str, Dict[str,
             keys = [str(v) for v in vids]
             if not keys:
                 return {}
-            ph = ",".join("?" for _ in keys)
-            rows = conn.execute(
-                f"SELECT vid, language, model FROM transcripts WHERE vid IN ({ph})", keys
-            )
+            rows = []
+            for i in range(0, len(keys), 500):
+                chunk = keys[i:i + 500]
+                ph = ",".join("?" for _ in chunk)
+                rows.extend(conn.execute(
+                    f"SELECT vid, language, model FROM transcripts WHERE vid IN ({ph})", chunk
+                ))
         else:
             rows = conn.execute("SELECT vid, language, model FROM transcripts")
         return {r["vid"]: {"language": r["language"], "model": r["model"]} for r in rows}

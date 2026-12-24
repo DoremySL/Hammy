@@ -22,13 +22,12 @@ def _emit(obj) -> None:
 
 
 def _pick_model_file(model_dir: Path, device: str) -> Path:
-    """按设备优先选模型文件；缺文件时用另一变体兜底（fp32/int8 均可跑任意 EP）。"""
-    order = [MODEL_FILES.get(device, "model.onnx"), "model.onnx", "model_int8_qat.onnx"]
-    for name in order:
-        p = model_dir / name
-        if p.is_file():
-            return p
-    raise FileNotFoundError(f"{model_dir} 下没有模型文件")
+    """按设备选模型文件。"""
+    name = MODEL_FILES.get(device, "model.onnx")
+    p = model_dir / name
+    if p.is_file():
+        return p
+    raise FileNotFoundError(f"{model_dir} 下缺少模型文件: {name}")
 
 
 def _load(model_path: Path, device: str):
@@ -135,12 +134,12 @@ def main() -> None:
             mat, cached, encode_s = None, False, None
             if index_path and h and Path(index_path).is_file():
                 try:
-                    z = np.load(index_path, allow_pickle=False)
-                    if str(z["hash"]) == h and str(z["model"]) == model_key:
-                        v = z["vectors"]
-                        if v.shape[0] == len(texts):
-                            mat = v.astype("float32")
-                            cached = True
+                    with np.load(index_path, allow_pickle=False) as z:
+                        if str(z["hash"]) == h and str(z["model"]) == model_key:
+                            v = z["vectors"]
+                            if v.shape[0] == len(texts):
+                                mat = v.astype("float32")
+                                cached = True
                 except Exception:
                     mat = None
             if mat is None:
@@ -169,9 +168,9 @@ def main() -> None:
                 except Exception as e:
                     _emit({"event": "error", "message": f"索引编码失败: {e}"})
                     continue
-            state["hash"], state["mat"] = h, mat
-            state["count"] = int(mat.shape[0]) if mat is not None else 0
-            _emit({"event": "built", "count": state["count"],
+            state["mat"] = mat
+            count = int(mat.shape[0]) if mat is not None else 0
+            _emit({"event": "built", "count": count,
                    "dim": int(mat.shape[1]) if mat is not None and mat.size else dim,
                    "cached": cached, "encode_s": encode_s})
             continue

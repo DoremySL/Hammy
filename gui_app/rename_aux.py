@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional
 
 from batch_rename.env import logger
+from batch_rename.utils import norm_language
 from .workspace_paths import stable_id
 
 
@@ -14,7 +15,7 @@ def format_transcribe_block(text: str, lang: str = "", max_chars: int = 2000,
     text = (text or "").strip()
     if not text:
         return ""
-    en = str(prompt_language or "").strip().lower() == "en"
+    en = norm_language(prompt_language) == "en"
     max_chars = max(100, max_chars)
     if len(text) > max_chars:
         text = text[:max_chars] + ("… (truncated)" if en else "…（已截断）")
@@ -115,17 +116,13 @@ class TaggerInjectWorker:
         stream = None
         sent: Dict[int, Any] = {}
         lib = tagger_mod.load_term_library_map()
-        start_failed = False
         try:
-            # 引擎提前启动：模型加载与首视频抽帧重叠
             if not self.stop_event.is_set():
                 stream = self._start_engine(len(pipeline.contexts), tagger_mod)
-                start_failed = stream is None
             while not self.stop_event.is_set():
                 try:
                     ctx = q.get(timeout=0.03 if sent else 0.5)
                 except queue.Empty:
-                    # 队列空等时照常收已就绪结果，防与 aux 额度互等成环
                     if stream is not None:
                         self._drain(stream, sent, results, lib, tagger_mod)
                     if pipeline.producer_done.is_set() and q.empty():
@@ -134,21 +131,15 @@ class TaggerInjectWorker:
                 if ctx is None:
                     break
                 if stream is None:
-                    if not start_failed:
-                        stream = self._start_engine(len(pipeline.contexts), tagger_mod)
-                        start_failed = stream is None
-                    if stream is None:
-                        self._mark(ctx, results, None, "分析引擎启动失败")
-                        continue
+                    self._mark(ctx, results, None, "分析引擎启动失败")
+                    continue
                 self._handle_ctx(ctx, stream, sent, results, lib, tagger_mod)
                 if stream.broken:
                     self._drain(stream, sent, results, lib, tagger_mod)
                     self.on_log("warn", "[标签辅助] 分析引擎中断，剩余视频降级为无标签")
                     break
-            # 收尾只收已 send 的结果：引擎常驻不关 stdin，等 EOF 会挂起
             if stream is not None:
                 if self.stop_event.is_set():
-                    # 停止路径：引擎已算完的结果照常落盘
                     while sent:
                         vr = stream.try_next_result()
                         if vr is None:

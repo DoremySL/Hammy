@@ -13,7 +13,7 @@ from batch_rename.video import (select_point_samples,
                                 _parse_frame_rate, _parse_format, _parse_streams,
                                 _anchor_keyframe_indices, _frame_tau,
                                 _kf_from_csv_line, _point_positions, _point_regions,
-                                _probe_meta, _staggered_keyframe_probe,
+                                probe_meta, _staggered_keyframe_probe,
                                 _write_ffconcat_script)
 
 
@@ -201,18 +201,18 @@ class TestProbeMeta(unittest.TestCase):
              "streams": []}).encode()
         with mock.patch.object(video_mod, "run_subprocess_with_cancel",
                                return_value=(0, meta_json, b"")):
-            meta = _probe_meta("Z:\\a.mkv", threading.Event())
+            meta = probe_meta("Z:\\a.mkv", threading.Event())
         self.assertEqual(meta["duration"], 90.0)
 
     def test_nonzero_rc_returns_empty(self):
         with mock.patch.object(video_mod, "run_subprocess_with_cancel",
                                return_value=(1, b"{}", b"")):
-            self.assertEqual(_probe_meta("Z:\\a.mkv", threading.Event()), {})
+            self.assertEqual(probe_meta("Z:\\a.mkv", threading.Event()), {})
 
     def test_cancel_returns_empty(self):
         with mock.patch.object(video_mod, "run_subprocess_with_cancel",
                                return_value=(None, None, None)):
-            self.assertEqual(_probe_meta("Z:\\a.mkv", threading.Event()), {})
+            self.assertEqual(probe_meta("Z:\\a.mkv", threading.Event()), {})
 
 
 class TestStaggeredKeyframeProbe(unittest.TestCase):
@@ -303,6 +303,24 @@ class TestSlowPath(unittest.TestCase):
                 "a.ts", 100.0, Config(sampling_points=5, frames_per_point=1),
                 threading.Event(), 1)
         self.assertEqual(frames, [(10.0, j1, 0), (50.0, j2, 2), (90.0, j3, 4)])
+
+
+class TestFindToolWingetPackages(unittest.TestCase):
+    def test_packages_layout(self):
+        import os
+        import tempfile
+        from batch_rename import dependencies
+        with tempfile.TemporaryDirectory() as td:
+            bin_dir = (Path(td) / "Microsoft" / "WinGet" / "Packages"
+                       / "Gyan.FFmpeg_Microsoft.Winget.Source_8wekyb3d8bbwe"
+                       / "ffmpeg-7.1-full_build" / "bin")
+            bin_dir.mkdir(parents=True)
+            exe = bin_dir / "ffmpeg.exe"
+            exe.write_bytes(b"")
+            with mock.patch.dict(os.environ, {"LOCALAPPDATA": td}), \
+                 mock.patch("platform.system", return_value="Windows"), \
+                 mock.patch("shutil.which", return_value=None):
+                self.assertEqual(dependencies.find_tool("ffmpeg"), str(exe))
 
 
 if __name__ == "__main__":

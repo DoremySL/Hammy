@@ -65,12 +65,14 @@ impl log::Log for Multiplexer {
         {
             eprintln!("[{}] {}", record.level(), msg);
         }
-        for sub in subscribers()
+        let cbs: Vec<LogCb> = subscribers()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .iter()
-        {
-            (sub.cb)(record.level(), record.target(), &msg);
+            .map(|s| Arc::clone(&s.cb))
+            .collect();
+        for cb in cbs {
+            cb(record.level(), record.target(), &msg);
         }
     }
 

@@ -3,13 +3,10 @@ import os
 from pathlib import Path
 from typing import List, Optional
 
-from .env import VIDEO_EXTS_CERTAIN, VIDEO_EXTS_AMBIGUOUS
-from .dedup import DUPLICATES_DIR
+from .env import SKIP_DIRS, VIDEO_EXTS_CERTAIN, VIDEO_EXTS_AMBIGUOUS
 from .utils import norm_path, to_long_path
 
-
-# 跳过的特殊子目录（失败收尾 / 去重产出）
-_SKIP_DIRS = frozenset({"_failed", DUPLICATES_DIR})
+_SKIP_DIRS = SKIP_DIRS
 
 
 # ── MPEG-TS 魔数嗅探常量 ──

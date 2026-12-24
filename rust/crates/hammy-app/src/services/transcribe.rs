@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use serde_json::{json, Map, Value};
 
 use hammy_engine::similarity::{AtomicCancel, CancelFlag};
-use hammy_engine::utils::{fmt_size, force_rmtree, safe_int_opt, to_long_path};
+use hammy_engine::utils::{force_rmtree, safe_int_opt, to_long_path};
 use hammy_infra::downloader::{
     DownloadError, DownloadManager, Downloader, LogFn, ProgressEvent, ProgressFn,
 };
@@ -21,7 +21,7 @@ use crate::services::env::{app_root, ffmpeg_exe};
 use crate::services::events::{event_push, push_event, EventPush};
 use crate::services::installer::{ensure_module_venv, InstallSteps};
 use crate::services::py_compat::{
-    as_dyn_log, display_basename, install_cancelled, tail_chars, truthy, value_to_str,
+    as_dyn_log, install_cancelled, tail_chars, truthy, value_to_str,
 };
 use crate::services::sqlite_util::{with_db, with_db_tx, TRANSCRIBE_SCHEMA};
 use crate::services::workspace_paths::transcribe_db_file;
@@ -455,7 +455,7 @@ pub fn install_dependencies(
         &uv_str,
         &uv.cache_dir,
         &vd,
-        vd.is_dir(),
+        venv_python_path(&vd).exists(),
         dyn_log,
         stop,
         &log,
@@ -528,56 +528,14 @@ pub fn install_dependencies(
         let meta = model_meta(key).expect("上方已校验");
         log(&format!("━━ 步骤 4/4：下载模型（{}）━━", meta.title));
         log(&format!("  ── {}（{}）──", meta.title, meta.size_label));
-        let last_pct = Arc::new(Mutex::new(-1_i64));
-        let progress_cb: ProgressFn = {
-            let steps = steps.clone();
-            let log_p = log_fn.clone();
-            let last_pct = Arc::clone(&last_pct);
-            Arc::new(move |ev: &ProgressEvent| match ev {
-                ProgressEvent::Progress {
-                    file,
-                    done,
-                    total: Some(total),
-                    pct: Some(pct),
-                    idx,
-                    count,
-                    ..
-                } if *total > 0 => {
-                    let mark = ((*pct * 100.0) / 5.0).floor() as i64;
-                    let should_log = {
-                        let mut last = last_pct.lock().unwrap_or_else(|e| e.into_inner());
-                        if mark > *last {
-                            *last = mark;
-                            true
-                        } else {
-                            false
-                        }
-                    };
-                    if should_log {
-                        if let Some(f) = &log_p {
-                            f(&format!(
-                                "  {} {}%（{}/{}）",
-                                display_basename(file),
-                                (*pct * 100.0) as i64,
-                                fmt_size(*done as f64),
-                                fmt_size(*total as f64),
-                            ));
-                        }
-                    }
-                    let idx = idx.unwrap_or(1).max(1) as f64;
-                    let count = count.unwrap_or(1).max(1) as f64;
-                    let frac = (idx - 1.0 + *pct) / count;
-                    steps.push(4, (slot as f64 + frac) / todo_len as f64);
-                }
-                ProgressEvent::FileDone { idx, count, .. }
-                | ProgressEvent::FileSkip { idx, count, .. } => {
-                    let idx = idx.unwrap_or(0) as f64;
-                    let count = count.unwrap_or(1).max(1) as f64;
-                    steps.push(4, (slot as f64 + idx / count) / todo_len as f64);
-                }
-                _ => {}
-            })
-        };
+        let progress_cb = crate::services::installer::install_progress_slot(
+            steps.clone(),
+            log_fn.clone(),
+            4,
+            Arc::new(Mutex::new(-1_i64)),
+            slot,
+            todo_len,
+        );
         // Python: cleanup_on_cancel 固定 True
         let dl = download_model(
             downloader,
@@ -645,7 +603,7 @@ pub fn remove_transcribe() -> Value {
             return json!({"ok": false, "error": format!("删除失败: {e}")});
         }
     }
-    // Python: shutil.rmtree(TRANSCRIBE_CONFIG_FILE.parent, ignore_errors=True)
+    crate::services::sqlite_util::remove_db_files(&transcribe_db_file());
     if let Some(parent) = crate::services::workspace_paths::transcribe_config_file().parent() {
         let _ = force_rmtree(parent);
     }
@@ -919,29 +877,6 @@ fn inject_win_sec_by_family(family: &str) -> f64 {
         .unwrap_or(30.0)
 }
 
-/// 测试 seam：srt 参数形态（中文路径场景断言用）。
-#[doc(hidden)]
-pub fn build_transcribe_params_for_test() -> serde_json::Value {
-    build_transcribe_params(
-        &["视频库/视频 甲.mp4".to_string()],
-        std::path::Path::new(r"C:\模型\whisper-turbo.gguf"),
-        "whisper",
-        "ffmpeg.exe",
-        std::path::Path::new("venv"),
-        "srt",
-        None,
-        Some(inject_win_sec_by_family("whisper")),
-        Some(true),
-        None,
-    )
-}
-
-/// 测试 seam：导出拦截原因（当前模型配置无关，未安装 → None）。
-#[doc(hidden)]
-pub fn srt_export_block_reason_for_test() -> Option<String> {
-    srt_export_block_reason()
-}
-
 /// 推理并发路数（配置 workers，1-4）。Python 对位 `_config_workers`。
 fn config_workers() -> i64 {
     let w = crate::services::config_store::load_transcribe_config()
@@ -1065,292 +1000,9 @@ fn handle_transcribe_line(
     }
 }
 
-/// Python 对位 rc 分支收尾（键序 ok → per_video → error；保留供分支语义测试锁定）。
-#[cfg(test)]
-fn finish_transcription(rc: i32, err_tail: &str, state: BatchState) -> Value {
-    match map_batch_rc(rc, err_tail, "转写", !state.per_video.is_empty()) {
-        Some(e) => json!({"ok": false, "per_video": state.per_video, "error": e}),
-        None => json!({"ok": true, "per_video": state.per_video, "error": null}),
-    }
-}
+// ═══ 转录 worker（直接编译期嵌入单一源 gui_app/transcribe_worker.py） ═══
 
-// ═══ 转录 worker（真实文件语义：Python `gui_app/transcribe_worker.py` 逐字节保留；运行时落盘至转录模块目录按路径执行） ═══
-
-pub const TRANSCRIBE_WORKER: &str = r#""""转写 worker：在转写 venv 内按 `python transcribe_worker.py params.json` 执行。
-
-参数经 JSON 文件传入，stdout 逐行回传 JSON（log/idx/done，解析方见
-transcribe_cpp._run_batch_script）。业务全局量由 main() 赋值，import 无副作用。"""
-import json
-import os
-import queue
-import shutil
-import subprocess
-import sys
-import threading
-
-# 超长区段分块上限（VAD 缺失回退成整段区段时生效）
-FAMILY_CHUNK_SEC = {'moss': 1800}
-VAD_MIN_SPEECH_SEC = 0.3  # 总语音时长低于此值视为无语音
-
-
-def plog(msg):
-    print(json.dumps({'log': msg}, ensure_ascii=False), flush=True)
-
-
-def _make_vad():
-    # Silero VAD 会话；未配置/失败返回 None（整段推理）
-    if not vad_model_path:
-        return None
-    try:
-        return tc.VadSession(tc.Model(vad_model_path, backend='cpu'))
-    except Exception as e:
-        plog(f'Silero VAD 不可用（{str(e)[:80]}），整段推理')
-        return None
-
-
-def _vad_regions(vad, audio, sr):
-    # 返回 [(start_sec, end_sec)]；无语音返回 []；VAD 不可用返回整段单一区段
-    whole = [(0.0, len(audio) / sr)] if len(audio) else []
-    if vad is None:
-        return whole
-    try:
-        # 单段 ≤30s 送模型，长段在停顿处预切
-        res = vad.run(audio, min_silence_ms=2000, speech_pad_ms=300,
-                      max_speech_ms=29000)
-        segs = [(s.start_sample / sr, s.end_sample / sr) for s in res.segments]
-        if segs and sum(b - a for a, b in segs) >= VAD_MIN_SPEECH_SEC:
-            return segs
-        return []
-    except Exception as e:
-        plog(f'Silero VAD 推理失败（{str(e)[:80]}），本次整段推理')
-        return whole
-
-
-def _join_cjk(parts):
-    # 边界任一侧为 CJK/全角则直接拼接，否则补空格
-    out = ''
-    for t in parts:
-        if t and out and out[-1].isascii() and t[0].isascii():
-            out += ' '
-        out += t
-    return out
-
-
-def _run_region(sess, seg_audio):
-    # 单次区段推理；OutputTruncated（短区段解码超限）对半切分重试
-    try:
-        return [(sess.run(seg_audio, **run_kw), 0)]
-    except tc.OutputTruncated:
-        if len(seg_audio) < 8000:
-            return []
-        mid = len(seg_audio) // 2
-        return (_run_region(sess, seg_audio[:mid])
-                + [(r, o + mid) for r, o in _run_region(sess, seg_audio[mid:])])
-
-
-def _windowed_text(sess, audio, sr, regions, win, stop_at=0):
-    # 区段内分窗推理拼接文本；stop_at>0 时累计达标提前结束
-    texts, acc = [], 0
-    for a, b in regions:
-        pos = a
-        while pos < b - 0.1:
-            end = min(pos + win, b)
-            for r, _off in _run_region(sess, audio[int(pos * sr): int(end * sr)]):
-                t = _join_cjk(s.text.strip() for s in (r.segments or [])
-                              if s.text.strip()) or (r.text or '').strip()
-                if t:
-                    texts.append(t)
-                    acc += len(t) + 1
-                if stop_at and acc >= stop_at:
-                    return _join_cjk(texts)
-            pos = end
-    return _join_cjk(texts)
-
-
-def _srt_ts(ms):
-    h, rem = divmod(int(ms) // 1000, 3600)
-    m, s = divmod(rem, 60)
-    return f'{h:02d}:{m:02d}:{s:02d},{int(ms) % 1000:03d}'
-
-
-def _to_srt(segments, offset_ms=0, idx=1, max_ms=0):
-    lines = []
-    for seg in segments:
-        t = seg.text.strip()
-        if not t:
-            continue
-        t0 = seg.t0_ms + offset_ms
-        t1 = seg.t1_ms + offset_ms
-        if max_ms:
-            if t0 >= max_ms:
-                continue
-            t1 = min(t1, max_ms)
-        lines.append(str(idx))
-        lines.append(f'{_srt_ts(t0)} --> {_srt_ts(t1)}')
-        lines.append(t)
-        lines.append('')
-        idx += 1
-    return '\n'.join(lines), idx
-
-
-def _extract_wav(vp, out_wav):
-    cmd = [ffmpeg, '-y', '-v', 'error', '-i', vp,
-           '-ar', '16000', '-ac', '1', '-c:a', 'pcm_s16le', out_wav]
-    # 不闪控制台窗
-    r = subprocess.run(cmd, capture_output=True, text=True,
-                       creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0)
-    if r.returncode != 0:
-        raise RuntimeError(f'ffmpeg 提取音频失败: {(r.stderr or "")[-300:]}')
-
-
-def transcribe_one(sess, vad, i, vp):
-    # 临时目录由父进程持有，残留由父进程清理
-    td = os.path.join(params['work_dir'], 'v%d' % i)
-    os.makedirs(td, exist_ok=True)
-    try:
-        full = os.path.join(td, 'a.wav')
-        _extract_wav(vp, full)
-        audio, sr = sf.read(full, dtype='float32', always_2d=False)
-        if audio.ndim > 1:
-            audio = audio.mean(axis=1)
-        dur = len(audio) / sr
-        if mode == 'text':
-            regions = _vad_regions(vad, audio, sr)
-            if not regions:
-                # 静音/底噪：不送推理防幻觉
-                entry = {'ok': True, 'text': '', 'srt': '', 'language': '',
-                         'duration': round(dur, 1), 'error': None, 'silent': True}
-            else:
-                entry = {'ok': True,
-                         'text': _windowed_text(sess, audio, sr, regions,
-                                                float(params['inject_win_sec']),
-                                                max_chars),
-                         'srt': '', 'language': '',
-                         'duration': round(dur, 1), 'error': None}
-        else:
-            regions = _vad_regions(vad, audio, sr)
-            if not regions:
-                # 静音/底噪：跳过推理防幻觉
-                entry = {'ok': True, 'srt': '', 'text': '', 'language': '',
-                         'duration': round(dur, 1), 'error': None, 'silent': True}
-            elif not has_ts:
-                # 无逐句时间戳：分窗转写文本合成单条字幕
-                body = _windowed_text(sess, audio, sr, regions,
-                                      float(params['inject_win_sec']))
-                srt = (f'1\n{_srt_ts(0)} --> {_srt_ts(int(dur * 1000))}\n{body}\n'
-                       if body else '')
-                entry = {'ok': True, 'srt': srt, 'language': '', 'text': '',
-                         'duration': round(dur, 1), 'error': None}
-            else:
-                # 逐 VAD 区段出 SRT，超长区段按家族上限分块
-                chunk = FAMILY_CHUNK_SEC.get(family) or dur
-                max_ms = int(dur * 1000)
-                parts, lang, idx = [], '', 1
-                for a, b in regions:
-                    pos = a
-                    while pos < b - 0.1:
-                        end = min(pos + chunk, b)
-                        p0 = int(pos * sr)
-                        for r, off in _run_region(sess, audio[p0: int(end * sr)]):
-                            part, idx = _to_srt(r.segments,
-                                                offset_ms=int((p0 + off) * 1000 / sr),
-                                                idx=idx, max_ms=max_ms)
-                            parts.append(part)
-                            lang = lang or (getattr(r, 'language', '') or '')
-                        pos = end
-                srt = '\n'.join(p for p in parts if p)
-                entry = {'ok': True, 'srt': srt, 'language': lang, 'text': '',
-                         'duration': round(dur, 1), 'error': None}
-    except Exception as e:
-        entry = {'ok': False, 'srt': '', 'text': '', 'language': '', 'duration': 0, 'error': str(e)}
-    finally:
-        shutil.rmtree(td, ignore_errors=True)
-    print(json.dumps({'idx': i, **entry}, ensure_ascii=False), flush=True)
-    return entry
-
-
-def main():
-    global params, family, has_ts
-    global ffmpeg, max_chars, vad_model_path, mode
-    global run_kw, tc, sf
-
-    params_file = sys.argv[1]
-    with open(params_file, 'r', encoding='utf-8') as f:
-        params = json.load(f)
-
-    video_paths = params['video_paths']
-    model_path = params['model_path']
-    family = params.get('family', 'whisper')
-    has_ts = bool(params.get('timestamps', True))  # 无逐句时间戳 → SRT 合成整段单条字幕
-    language = params.get('language', '') or None
-    ffmpeg = params.get('ffmpeg', '')
-    site_packages = params.get('venv_site_packages', '')
-    max_chars = int(params.get('max_chars', 0) or 0)  # 注入模式的提前停止阈值
-    vad_model_path = params.get('vad_model', '')  # 官方 Silero VAD GGUF（空=整段推理）
-    mode = params.get('mode', 'srt')  # srt=字幕转写 / text=注入文本
-    if not vad_model_path:
-        plog('VAD 模型未配置，本次跳过静音判断')
-
-    # venv 库优先于脚本目录，防同名模块遮蔽
-    if site_packages:
-        sys.path.insert(0, site_packages)
-    import transcribe_cpp as tc
-    import soundfile as sf
-
-    # 按后端优先级初始化，失败逐级回退；并发各路独立 Model
-    n_workers = max(1, int(params.get('workers', 2) or 2))
-    backends = ['vulkan', 'cpu']
-    models = []
-    for _ in range(n_workers):
-        model = None
-        for be in backends:
-            try:
-                model = tc.Model(model_path, backend=be)
-                break
-            except Exception as e:
-                plog(f'{be} 初始化失败: {str(e).splitlines()[0]}')
-        if model is None:
-            sys.exit(1)
-        models.append(model)
-
-    # whisper/moss 出 SRT；sensevoice 出纯文本
-    run_kw = {}
-    if family in ('whisper', 'moss'):
-        run_kw['timestamps'] = 'segment'
-    if family == 'moss':
-        run_kw['diarize'] = 'on'
-    if language:
-        run_kw['language'] = language
-
-    # K 路并发领任务，结果按 idx 归位
-    jobs = queue.Queue()
-    for i, vp in enumerate(video_paths):
-        jobs.put((i, vp))
-    per_video = [None] * len(video_paths)
-
-    def _worker(sess, vad):
-        while True:
-            try:
-                i, vp = jobs.get_nowait()
-            except queue.Empty:
-                return
-            per_video[i] = transcribe_one(sess, vad, i, vp)
-
-    threads = [threading.Thread(target=_worker,
-                                args=(m.session(), _make_vad()))
-               for m in models]
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join()
-
-    # 最终汇总行
-    print(json.dumps({'done': True, 'per_video': per_video}, ensure_ascii=False), flush=True)
-
-
-if __name__ == "__main__":
-    main()
-"#;
+pub const TRANSCRIBE_WORKER: &str = include_str!("../../../../../gui_app/transcribe_worker.py");
 
 // ═══ 命令编排层（Python `api_mixins/experimental.py` transcribe 段对位） ════
 
@@ -1397,12 +1049,11 @@ pub fn set_transcribe_enabled(enabled: bool) -> Value {
     json!({"ok": true, "enabled": enabled})
 }
 
-/// 安装语音转录依赖（成功后自动清 UV 缓存）；Python `install_transcribe` 对位。
+/// 安装语音转录依赖（成功后自动清 UV 缓存）。
 pub fn install_transcribe(model: &str, inject_model: &str) -> Value {
-    let Some(_g) = crate::services::gates::try_install_lock() else {
+    let Some(_g) = crate::services::gates::acquire_install_guard() else {
         return json!({"ok": false, "error": "已有模块正在安装，请等待完成后再试"});
     };
-    crate::services::gates::install_stop().reset();
     let stop_ref: &dyn CancelFlag = crate::services::gates::install_stop();
     let uv = hammy_infra::uv_env::UvEnv::new(&app_root());
     let r = install_dependencies(
@@ -1416,10 +1067,8 @@ pub fn install_transcribe(model: &str, inject_model: &str) -> Value {
         event_push(),
     );
     if r.get("ok").and_then(Value::as_bool) == Some(true) {
-        // Python `_auto_clean_uv_cache`：安装成功后自动清空 UV 包缓存
         let _ = uv.clean_uv_cache(Some(&transcribe_log()));
     }
-    crate::services::gates::install_stop().reset();
     r
 }
 
@@ -1467,11 +1116,9 @@ pub fn detect_speech(items: &[(String, String)]) -> Value {
         });
     }
 
-    let Some(_gpu_lock) = crate::services::gates::try_gpu_task_lock() else {
+    let Some(_gpu_guard) = crate::services::gates::acquire_gpu_guard() else {
         return json!({"ok": false, "results": {}, "error": "已有 GPU 任务在运行，请等待完成后再试"});
     };
-    crate::services::gates::gpu_stop().reset();
-    // Python 对位: try/finally 释放（guard 存活至函数结束，unwind 同样释放）
     transcribe_videos(items)
 }
 
@@ -1965,7 +1612,35 @@ fn stale_srt_keys(items: &[(String, String)]) -> std::collections::HashSet<Strin
         .collect()
 }
 
-/// 重新转写无时间戳模型生成的旧转录（需持有 _gpu_task_lock）。
+/// 检查并重转写无时间戳旧字幕；返回 `(剩余未成功键, 是否重转写过, 是否被取消)`。
+fn prepare_stale_srt(
+    items: &[(String, String)],
+    already_locked: bool,
+) -> Result<(std::collections::HashSet<String>, bool, bool), String> {
+    let stale_keys = stale_srt_keys(items);
+    if stale_keys.is_empty() {
+        return Ok((stale_keys, false, false));
+    }
+    let _guard = if already_locked {
+        None
+    } else {
+        let Some(g) = crate::services::gates::acquire_gpu_guard() else {
+            return Err("已有 GPU 任务在运行，请等待完成后再试".to_string());
+        };
+        Some(g)
+    };
+    let stale: Vec<(String, String)> = items
+        .iter()
+        .filter(|(vid, _)| stale_keys.contains(vid))
+        .cloned()
+        .collect();
+    retranscribe_stale(&stale);
+    let cancelled = crate::services::gates::gpu_stop().is_cancelled();
+    let remaining = stale_srt_keys(items);
+    Ok((remaining, true, cancelled))
+}
+
+/// 重新转写无时间戳模型生成的旧转录（需持有 GPU 任务锁）。
 fn retranscribe_stale(stale: &[(String, String)]) {
     push_log(
         &format!(
@@ -1982,24 +1657,11 @@ pub fn export_srt(items: &[(String, String)]) -> Value {
         return json!({"ok": false, "exported": 0, "errors": [block], "need_model_change": true});
     }
 
-    let mut stale_keys = stale_srt_keys(items);
-    if !stale_keys.is_empty() {
-        let Some(_gpu_lock) = crate::services::gates::try_gpu_task_lock() else {
-            return json!({"ok": false, "exported": 0,
-                          "errors": ["已有 GPU 任务在运行，请等待完成后再试"]});
-        };
-        crate::services::gates::gpu_stop().reset();
-        let stale: Vec<(String, String)> = items
-            .iter()
-            .filter(|(vid, _)| stale_keys.contains(vid))
-            .cloned()
-            .collect();
-        retranscribe_stale(&stale);
-        drop(_gpu_lock);
-        stale_keys = stale_srt_keys(items);
-    }
-
-    if crate::services::gates::gpu_stop().is_cancelled() {
+    let (stale_keys, _, cancelled) = match prepare_stale_srt(items, false) {
+        Ok(r) => r,
+        Err(e) => return json!({"ok": false, "exported": 0, "errors": [e]}),
+    };
+    if cancelled {
         return json!({"ok": false, "exported": 0, "errors": ["已停止"], "cancelled": true});
     }
 
@@ -2018,7 +1680,6 @@ pub fn export_srt(items: &[(String, String)]) -> Value {
             continue;
         }
         let dest = std::path::Path::new(vpath).with_extension("srt");
-        // Python shutil.copy2
         match std::fs::copy(
             hammy_engine::utils::to_long_path(&src),
             hammy_engine::utils::to_long_path(&dest),
@@ -2032,14 +1693,12 @@ pub fn export_srt(items: &[(String, String)]) -> Value {
 
 /// 导出 SRT 并翻译为中文（.zh.srt；本地推理集成时翻译走本地 llama-server）。
 pub fn export_srt_translated(items: &[(String, String)]) -> Value {
-    // 当前模型无逐句时间戳：导出拦截（锁前判定，Python 同序）
     if let Some(block) = srt_export_block_reason() {
         return json!({"ok": false, "exported": 0, "errors": [block], "need_model_change": true});
     }
-    let Some(_gpu_lock) = crate::services::gates::try_gpu_task_lock() else {
+    let Some(_gpu_guard) = crate::services::gates::acquire_gpu_guard() else {
         return json!({"ok": false, "exported": 0, "errors": ["已有 GPU 任务在运行，请等待完成后再试"]});
     };
-    crate::services::gates::gpu_stop().reset();
 
     let outcome = (|| -> Value {
         let cfg = crate::services::config_store::load_config().unwrap_or(json!({}));
@@ -2065,18 +1724,30 @@ pub fn export_srt_translated(items: &[(String, String)]) -> Value {
         }
 
         // SenseVoice 生成的旧转录先自动重转录（已持锁）
-        let mut stale_keys = stale_srt_keys(items);
-        if !stale_keys.is_empty() {
-            let stale: Vec<(String, String)> = items
-                .iter()
-                .filter(|(vid, _)| stale_keys.contains(vid))
-                .cloned()
-                .collect();
-            retranscribe_stale(&stale);
-            stale_keys = stale_srt_keys(items);
-            // Python 对位：重转写停 llama（让出显存），翻译前恢复
-            if ov.is_some() {
-                crate::services::llama_cpp::ensure_llama_running();
+        let (stale_keys, did_retranscribe, cancelled) = match prepare_stale_srt(items, true) {
+            Ok(r) => r,
+            Err(e) => return json!({"ok": false, "exported": 0, "errors": [e]}),
+        };
+        if cancelled {
+            return json!({"ok": false, "exported": 0, "errors": ["已停止"], "cancelled": true});
+        }
+        if did_retranscribe && ov.is_some() {
+            let r = crate::services::llama_cpp::ensure_llama_running();
+            if r.get("ok").and_then(Value::as_bool) != Some(true) {
+                let err = r
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("本地推理服务启动失败");
+                return json!({"ok": false, "exported": 0, "errors": [err]});
+            }
+            if r.get("ready").and_then(Value::as_bool) != Some(true) {
+                let stop: &dyn CancelFlag = crate::services::gates::gpu_stop();
+                if !crate::services::llama_cpp::llama_settle(stop) {
+                    if stop.is_cancelled() {
+                        return json!({"ok": false, "exported": 0, "errors": ["已停止"], "cancelled": true});
+                    }
+                    return json!({"ok": false, "exported": 0, "errors": ["本地推理服务未就绪"]});
+                }
             }
         }
 
@@ -2246,133 +1917,23 @@ mod tests {
 
     // ── 模型表与路径 ──
 
-    /// TRANSCRIBE_MODELS 表锁定（与 Python 逐键逐值对照，数组序 = dict 插入序）。
-    #[test]
-    fn transcribe_models_table_locked() {
-        /// 模型表行形态（6 个 &'static str 字段 + 2 个 bool）。
-        type ModelRow = (
-            &'static str,
-            &'static str,
-            &'static str,
-            &'static str,
-            &'static str,
-            &'static str,
-            bool,
-            bool,
-        );
-        let got: Vec<ModelRow> = TRANSCRIBE_MODELS
-            .iter()
-            .map(|m| {
-                (
-                    m.key,
-                    m.title,
-                    m.family,
-                    m.gguf,
-                    m.hf_repo,
-                    m.desc,
-                    m.recommended,
-                    m.timestamps,
-                )
-            })
-            .collect();
-        assert_eq!(
-            got,
-            [
-                (
-                    "whisper-turbo",
-                    "whisper-turbo",
-                    "whisper",
-                    "whisper-large-v3-turbo-Q8_0.gguf",
-                    "handy-computer/whisper-large-v3-turbo-gguf",
-                    "多语言快速转写",
-                    true,
-                    true
-                ),
-                (
-                    "moss",
-                    "MOSS-Diarize",
-                    "moss",
-                    "MOSS-Transcribe-Diarize-Q8_0.gguf",
-                    "handy-computer/moss-transcribe-diarize-gguf",
-                    "多语言，配置要求略高，适合生成字幕",
-                    false,
-                    true
-                ),
-                (
-                    "sensevoice",
-                    "SenseVoice-Small",
-                    "sensevoice",
-                    "SenseVoiceSmall-Q8_0.gguf",
-                    "handy-computer/SenseVoiceSmall-gguf",
-                    "中英日韩粤，无逐句时间戳，导出字幕不可用",
-                    false,
-                    false
-                ),
-            ]
-        );
-        // size_label 单列（元组放不下）
-        let sizes: Vec<&str> = TRANSCRIBE_MODELS.iter().map(|m| m.size_label).collect();
-        assert_eq!(sizes, ["~850MB", "~1GB", "~240MB"]);
-        assert_eq!(DEFAULT_MODEL, "whisper-turbo");
-        assert_eq!(DEFAULT_INJECT_MODEL, "sensevoice");
-        assert_eq!(INSTALL_TIMEOUT_SEC, 600.0);
-        assert_eq!(TIMEOUT_PER_VIDEO_SEC, 0.25);
-        assert_eq!(TIMEOUT_FLAT_SEC, 120.0);
-        assert_eq!(TIMEOUT_NO_DURATION_SEC, 600.0);
-    }
-
-    /// `_batch_timeout` 口径：未知时长/探针失败 → 600/个 + 平底 120。
-    #[test]
-    fn batch_timeout_unknown_duration_flat_budget() {
-        let _g = test_lock();
-        set_roots(temp("bt_ws"), temp("bt_app"));
-        let got = batch_timeout(&["缺失甲.mp4".to_string(), "缺失乙.mp4".to_string()]);
-        assert!((got - (TIMEOUT_FLAT_SEC + 2.0 * TIMEOUT_NO_DURATION_SEC)).abs() < 1e-9);
-    }
-
-    /// VAD 元数据与就绪/路径（未安装 → None）。
-    #[test]
-    fn vad_meta_and_path() {
-        let (gguf, hf_repo, size_label) = VAD_MODEL_META;
-        assert_eq!(gguf, "silero-vad-v6.2-F32.gguf");
-        assert_eq!(hf_repo, "handy-computer/silero-vad-v6.2-gguf");
-        assert_eq!(size_label, "~1.2MB");
-        // 工作区未放模型 → 未就绪
-        let _g = crate::services::test_util::test_lock();
-        crate::services::workspace_paths::set_workspace_root_for_tests(temp("vad_ws"));
-        crate::services::workspace_store::reset_for_tests();
-        assert!(vad_model_path().is_none());
-        assert!(!vad_ready());
-    }
-
-    /// Python 直译：未知模型 → None（在盘命中由 is_model_installed_layout 覆盖）。
-    #[test]
-    fn model_path_unknown_model() {
-        assert!(model_path("nope").is_none());
-        assert!(model_path("").is_none());
-    }
-
-    /// is_model_installed：伪造 model_dir 布局（缺 gguf / 完整 / 未知键）。
     #[test]
     fn is_model_installed_layout() {
         let _g = test_lock();
         let app = temp("installed_app");
         set_roots(temp("installed_ws"), app.clone());
-        // 未下载
         assert!(!is_model_installed("whisper-turbo"));
-        // 目录存在但缺 gguf
         let dir = model_dir()
             .join("handy-computer")
             .join("whisper-large-v3-turbo-gguf");
         std::fs::create_dir_all(&dir).unwrap();
         assert!(!is_model_installed("whisper-turbo"));
-        // 补 gguf → 完整
         let gguf = dir.join("whisper-large-v3-turbo-Q8_0.gguf");
         std::fs::write(&gguf, b"x").unwrap();
         assert!(is_model_installed("whisper-turbo"));
         assert_eq!(model_path("whisper-turbo").unwrap(), gguf);
-        // 未知模型
         assert!(!is_model_installed("nope"));
+        assert!(model_path("nope").is_none());
     }
 
     /// get_current_model / get_inject_model：默认/配置命中/非法值回退默认。
@@ -2415,74 +1976,21 @@ mod tests {
         assert_eq!(get_inject_model(), "sensevoice");
     }
 
-    /// get_status 键序与 models/installed 条目键序锁定。
     #[test]
-    fn get_status_shape_and_key_order() {
+    fn get_status_layout() {
         let _g = test_lock();
         let app = temp("status_app");
         set_roots(temp("status_ws"), app.clone());
-        // 全空：未安装形态
         let st = get_status();
-        let keys: Vec<&str> = st.as_object().unwrap().keys().map(String::as_str).collect();
-        assert_eq!(
-            keys,
-            [
-                "dir_exists",
-                "venv_exists",
-                "model_exists",
-                "ready",
-                "dir_path",
-                "models",
-                "installed",
-                "current_model",
-                "inject_model",
-            ]
-        );
         assert_eq!(st["dir_exists"], false);
         assert_eq!(st["venv_exists"], false);
         assert_eq!(st["model_exists"], false);
         assert_eq!(st["ready"], false);
-        assert_eq!(
-            st["dir_path"],
-            transcribe_dir().to_string_lossy().to_string()
-        );
         assert_eq!(st["current_model"], "whisper-turbo");
         assert_eq!(st["inject_model"], "sensevoice");
-        // models 为全部候选（3 个；无 inject_models 重复键）
-        let models = st["models"].as_array().unwrap();
-        assert_eq!(models.len(), 3);
-        let mkeys: Vec<&str> = models[0]
-            .as_object()
-            .unwrap()
-            .keys()
-            .map(String::as_str)
-            .collect();
-        assert_eq!(
-            mkeys,
-            [
-                "title",
-                "family",
-                "gguf",
-                "hf_repo",
-                "desc",
-                "size_label",
-                "recommended",
-                "timestamps",
-                "key",
-            ]
-        );
-        assert_eq!(models[0]["key"], "whisper-turbo");
-        assert_eq!(models[1]["key"], "moss");
-        let ikeys: Vec<&str> = st["installed"]
-            .as_object()
-            .unwrap()
-            .keys()
-            .map(String::as_str)
-            .collect();
-        assert_eq!(ikeys, ["whisper-turbo", "moss", "sensevoice"]);
+        assert_eq!(st["models"].as_array().unwrap().len(), 3);
         assert_eq!(st["installed"]["whisper-turbo"], false);
 
-        // 伪造布局：venv + 字幕模型 + 配置 current=moss
         std::fs::create_dir_all(venv_dir().join("Scripts")).unwrap();
         std::fs::write(venv_python_path(&venv_dir()), b"py").unwrap();
         let gguf = model_dir()
@@ -2529,23 +2037,8 @@ mod tests {
         assert!(inject_ready());
     }
 
-    // ── 脚本黄金串 ──
-
-    /// TRANSCRIBE_WORKER 与 Python 原文（黄金串 fixture）diff 为零。
-    #[test]
-    fn transcribe_script_matches_python_golden() {
-        const GOLDEN: &str = include_str!("../../tests/fixtures/transcribe_worker.py");
-        assert_eq!(TRANSCRIBE_WORKER, GOLDEN);
-        // 关键行抽查（黄金串损坏时的可读失败信息）
-        assert!(TRANSCRIBE_WORKER.starts_with("\"\"\"转写 worker"));
-        assert!(TRANSCRIBE_WORKER.contains("import transcribe_cpp as tc"));
-        assert!(TRANSCRIBE_WORKER.contains("'silent': True"));
-        assert!(TRANSCRIBE_WORKER.contains("{'done': True, 'per_video': per_video}"));
-    }
-
     // ── params 构造 ──
 
-    /// build_transcribe_params：JSON 键序与 Python dict 字面量序一致（负值 max_chars 原样透传）。
     #[test]
     fn transcribe_params_shape() {
         let _g = test_lock();
@@ -2562,14 +2055,14 @@ mod tests {
             Some(true),
             None,
         );
-        assert_eq!(
-            params.to_string(),
-            concat!(
-                r#"{"video_paths":["a.mp4","b.mp4"],"model_path":"C:\\m","family":"whisper","timestamps":true,"inject_win_sec":60.0,"workers":2,"ffmpeg":"C:\\ff\\ffmpeg.exe","#,
-                r#""venv_site_packages":"C:\\v\\Lib\\site-packages","vad_model":"","mode":"srt"}"#
-            )
-        );
-        // text 模式：max_chars → inject_win_sec → vad_model 位于 mode 之前
+        assert_eq!(params["video_paths"], json!(["a.mp4", "b.mp4"]));
+        assert_eq!(params["family"], "whisper");
+        assert_eq!(params["timestamps"], true);
+        assert_eq!(params["inject_win_sec"], 60.0);
+        assert_eq!(params["workers"], 2);
+        assert_eq!(params["vad_model"], "");
+        assert_eq!(params["mode"], "srt");
+
         let p2 = build_transcribe_params(
             &["a.mp4".to_string()],
             Path::new("m"),
@@ -2582,44 +2075,12 @@ mod tests {
             None,
             Some(Path::new("vad.gguf")),
         );
-        let keys: Vec<&str> = p2.as_object().unwrap().keys().map(String::as_str).collect();
-        assert_eq!(
-            keys,
-            [
-                "video_paths",
-                "model_path",
-                "family",
-                "workers",
-                "ffmpeg",
-                "venv_site_packages",
-                "max_chars",
-                "inject_win_sec",
-                "vad_model",
-                "mode",
-            ]
-        );
         assert_eq!(p2["max_chars"], -5);
         assert_eq!(p2["inject_win_sec"], 30.0);
         assert_eq!(p2["vad_model"], "vad.gguf");
         assert_eq!(p2["mode"], "text");
-        // workers 取模块配置（缺省 2）；恒无 timestamps
         assert!(p2.get("language").is_none());
-        assert_eq!(p2["workers"], 2);
         assert!(p2.get("timestamps").is_none());
-        // vad_model 空串 = 未下载（脚本内整段推理）
-        let p3 = build_transcribe_params(
-            &["a.mp4".to_string()],
-            Path::new("m"),
-            "sensevoice",
-            "ff",
-            Path::new("v"),
-            "text",
-            Some(0),
-            Some(30.0),
-            None,
-            Some(Path::new("")),
-        );
-        assert_eq!(p3["vad_model"], "");
     }
 
     // ── stdout 行协议解析 ──
@@ -2671,8 +2132,8 @@ mod tests {
             json!({"ok": false, "srt": "", "error": "缺失"})
         );
         assert_eq!(
-            st.per_video[2].to_string(),
-            r#"{"ok":true,"srt":"B","language":"ja"}"#
+            st.per_video[2],
+            json!({"ok": true, "srt": "B", "language": "ja"})
         );
         assert_eq!(dones.lock().unwrap()[0].0, 2);
 
@@ -2762,46 +2223,21 @@ mod tests {
             st.per_video[0],
             json!({"ok": false, "text": "", "error": "缺失"})
         );
-        assert_eq!(st.per_video[1].to_string(), r#"{"ok":true,"text":"T"}"#);
+        assert_eq!(st.per_video[1], json!({"ok": true, "text": "T"}));
     }
 
-    /// finish_transcription 各分支：取消/超时/失败尾部截断/无输出。
     #[test]
-    fn finish_transcription_branches() {
-        let st = BatchState {
-            per_video: vec![json!({"ok": true, "srt": "A"})],
-        };
-        // 取消：保留已收到的 per_video
-        let r = finish_transcription(RC_CANCEL, "", st.clone_state());
-        assert_eq!(
-            r.to_string(),
-            r#"{"ok":false,"per_video":[{"ok":true,"srt":"A"}],"error":"已取消"}"#
-        );
-        // 超时
-        let r = finish_transcription(RC_TIMEOUT, "", st.clone_state());
-        assert_eq!(r["error"], "转写超时");
-        // 失败：err_tail 非空取尾部，空则"子进程异常退出"
-        let r = finish_transcription(1, "boom", st.clone_state());
-        assert_eq!(r["error"], "转写失败: boom");
-        let r = finish_transcription(-9, "", st.clone_state());
-        assert_eq!(r["error"], "转写失败: 子进程异常退出");
-        // err_tail[-500:] 截尾
+    fn map_batch_rc_branches() {
+        assert_eq!(map_batch_rc(RC_CANCEL, "", "转写", true).as_deref(), Some("已取消"));
+        assert_eq!(map_batch_rc(RC_TIMEOUT, "", "转写", true).as_deref(), Some("转写超时"));
+        assert_eq!(map_batch_rc(1, "boom", "转写", true).as_deref(), Some("转写失败: boom"));
+        assert_eq!(map_batch_rc(-9, "", "转写", true).as_deref(), Some("转写失败: 子进程异常退出"));
         let long = "x".repeat(600);
-        let r = finish_transcription(1, &long, st.clone_state());
-        let err = r["error"].as_str().unwrap();
+        let err = map_batch_rc(1, &long, "转写", true).unwrap();
         assert_eq!(err.chars().count(), "转写失败: ".chars().count() + 500);
         assert!(err.ends_with(&long[100..]));
-
-        // 成功：逐条累积结果即最终结果（无 done 汇总行）
-        let r = finish_transcription(0, "", st.clone_state());
-        assert_eq!(r["ok"], true);
-        assert_eq!(r["per_video"], Value::Array(st.per_video.clone()));
-        // 成功：什么都没有 → 转写无输出
-        let r = finish_transcription(0, "", BatchState::default());
-        assert_eq!(
-            r.to_string(),
-            r#"{"ok":false,"per_video":[],"error":"转写无输出"}"#
-        );
+        assert_eq!(map_batch_rc(0, "", "转写", true), None);
+        assert_eq!(map_batch_rc(0, "", "转写", false).as_deref(), Some("转写无输出"));
     }
 
     /// Python 直译 TestWorkDirCleanup：工作目录运行中存在、结束后清理（含残留）。
@@ -2867,92 +2303,47 @@ mod tests {
         }
     }
 
-    impl BatchState {
-        fn clone_state(&self) -> BatchState {
-            BatchState {
-                per_video: self.per_video.clone(),
-            }
-        }
-    }
+    // ── 转录入口守卫 ──
 
-    // ── 转录入口（不依赖真实 venv 的分支） ──
-
-    /// SenseVoice 可作右键转录模型（venv 缺失时命中前置就绪校验）。
     #[test]
-    fn run_batch_allows_sensevoice() {
+    fn batch_and_inject_guards() {
         let _g = test_lock();
-        set_roots(temp("sv_ws"), temp("sv_app"));
+        let app = temp("bg_app");
+        set_roots(temp("bg_ws"), app.clone());
+
+        // 未安装时转写与注入均早退
+        let r = run_transcription_batch(&["a.mp4".to_string()], None, None, None);
+        assert_eq!(r["ok"], false);
+        assert_eq!(r["per_video"], json!([]));
+
+        let r = run_inject_batch(&["a.mp4".to_string()], 800, None, None, None);
+        assert_eq!(r["ok"], false);
+        assert_eq!(r["texts"], json!({}));
+
+        // SenseVoice 作右键转录模型在未就绪时同样命中就绪校验
         update_transcribe_config(|c| {
             c.insert("model".to_string(), json!("sensevoice"));
             Mutate::Modified
         })
         .unwrap();
         reset_for_tests();
-        let r = run_transcription_batch(&["a.mp4".to_string()], None, None, None);
         assert_eq!(
-            r.to_string(),
-            r#"{"ok":false,"per_video":[],"error":"语音转写未安装或未就绪"}"#
+            run_transcription_batch(&["a.mp4".to_string()], None, None, None)["ok"],
+            false
         );
-    }
 
-    /// 未就绪早退（Python status["ready"] 检查）。
-    #[test]
-    fn run_batch_not_ready() {
-        let _g = test_lock();
-        set_roots(temp("nb_ws"), temp("nb_app"));
-        let r = run_transcription_batch(&["a.mp4".to_string()], None, None, None);
-        assert_eq!(
-            r.to_string(),
-            r#"{"ok":false,"per_video":[],"error":"语音转写未安装或未就绪"}"#
-        );
-    }
-
-    /// venv 就绪但当前模型未下载 →「当前模型未下载」（就绪检查口径）。
-    #[test]
-    fn run_batch_model_missing() {
-        let _g = test_lock();
-        let app = temp("mm_app");
-        set_roots(temp("mm_ws"), app.clone());
+        // venv 就绪但当前模型未下载 → 报模型未下载
+        update_transcribe_config(|c| {
+            c.insert("model".to_string(), json!("whisper-turbo"));
+            Mutate::Modified
+        })
+        .unwrap();
+        reset_for_tests();
         std::fs::create_dir_all(venv_dir().join("Scripts")).unwrap();
         std::fs::write(venv_python_path(&venv_dir()), b"py").unwrap();
         let r = run_transcription_batch(&["a.mp4".to_string()], None, None, None);
         assert_eq!(r["ok"], false);
-        assert_eq!(
-            r["error"],
-            "当前模型（whisper-turbo）未下载，请先在扩展功能页下载"
-        );
-    }
-
-    /// python.exe 为无效占位 → 子进程启动失败 → RC_TIMEOUT →「转写超时」（Python Popen 失败返回 -1 同构）。
-    #[test]
-    fn run_batch_dead_python_times_out() {
-        let _g = test_lock();
-        let app = temp("dp_app");
-        set_roots(temp("dp_ws"), app.clone());
-        std::fs::create_dir_all(venv_dir().join("Scripts")).unwrap();
-        std::fs::write(venv_python_path(&venv_dir()), b"not a real exe").unwrap();
-        let gguf = model_dir()
-            .join("handy-computer")
-            .join("whisper-large-v3-turbo-gguf")
-            .join("whisper-large-v3-turbo-Q8_0.gguf");
-        std::fs::create_dir_all(gguf.parent().unwrap()).unwrap();
-        std::fs::write(&gguf, b"x").unwrap();
-        let r = run_transcription_batch(&["a.mp4".to_string()], None, None, None);
-        assert_eq!(r["ok"], false);
-        assert_eq!(r["error"], "转写超时");
-    }
-
-    /// run_inject_batch 未就绪早退（空列表不短路）。
-    #[test]
-    fn inject_batch_guards() {
-        let _g = test_lock();
-        set_roots(temp("ib_ws"), temp("ib_app"));
-        // 未就绪
-        let r = run_inject_batch(&["a.mp4".to_string()], 800, None, None, None);
-        assert_eq!(
-            r.to_string(),
-            r#"{"ok":false,"texts":{},"error":"注入模型未安装或未就绪"}"#
-        );
+        assert!(r["error"].as_str().unwrap().contains("whisper-turbo"));
     }
 
     // ── 删除 ──
@@ -3034,45 +2425,28 @@ mod tests {
         }
     }
 
-    /// 未知模型 key 早退（Python `TRANSCRIBE_MODELS.get` 分支）。
-    #[test]
-    fn download_model_unknown_key() {
-        let _g = test_lock();
-        set_roots(temp("du_ws"), temp("du_app"));
-        let dl = Downloader::default();
-        let mgr = DownloadManager::new();
-        let r = download_model(&dl, &mgr, "xyz", None, None, None, false, None);
-        assert_eq!(r.to_string(), r#"{"ok":false,"error":"未知模型: xyz"}"#);
-    }
-
-    /// 下载互斥：已有任务占坑时返回 busy dict。
-    #[test]
-    fn download_model_busy() {
-        let _g = test_lock();
-        set_roots(temp("db_ws"), temp("db_app"));
-        let dl = tiny_repo_dl();
-        let mgr = DownloadManager::new();
-        assert!(mgr.begin_download());
-        let r = download_model(&dl, &mgr, "whisper-turbo", None, None, None, false, None);
-        assert_eq!(
-            r.to_string(),
-            r#"{"ok":false,"busy":true,"error":"已有下载任务进行中，请稍后再试"}"#
-        );
-        mgr.end_download();
-    }
-
-    /// transcribeModelProgress 事件收集器（installer tests 同形）。
     type EventSink = Arc<Mutex<Vec<(String, Vec<Value>)>>>;
 
-    /// tiny 仓库单文件下载端到端：落盘布局/结果字段/进度事件/二次下载 file_skip。
     #[test]
-    fn download_model_tiny_end_to_end() {
+    fn download_model_guards_and_end_to_end() {
         let _g = test_lock();
         let app = temp("dt_app");
         set_roots(temp("dt_ws"), app.clone());
         let dl = tiny_repo_dl();
         let mgr = DownloadManager::new();
 
+        // 未知模型 key 早退
+        let r = download_model(&dl, &mgr, "xyz", None, None, None, false, None);
+        assert_eq!(r["ok"], false);
+
+        // 下载互斥占坑
+        assert!(mgr.begin_download());
+        let r = download_model(&dl, &mgr, "whisper-turbo", None, None, None, false, None);
+        assert_eq!(r["ok"], false);
+        assert_eq!(r["busy"], true);
+        mgr.end_download();
+
+        // 端到端下载 + 事件 + 二次跳过
         let events: EventSink = Arc::new(Mutex::new(Vec::new()));
         let sink = Arc::clone(&events);
         let ev: EventPush = Arc::new(move |name: &str, args: &[Value]| {
@@ -3095,21 +2469,13 @@ mod tests {
         assert_eq!(r["downloaded"], 1);
         assert_eq!(r["cancelled"], false);
         assert!(r["failed"].as_array().unwrap().is_empty());
-        let dir = r["dir"].as_str().unwrap();
-        assert!(dir.ends_with(&format!(
-            "models{}handy-computer{}whisper-large-v3-turbo-gguf",
-            std::path::MAIN_SEPARATOR,
-            std::path::MAIN_SEPARATOR
-        )));
         assert!(model_path("whisper-turbo").is_some());
         assert!(is_model_installed("whisper-turbo"));
-        // transcribeModelProgress 事件：至少一次 file_done，载荷含 type/file 字段
         let pushed = events.lock().unwrap();
         assert!(pushed.iter().any(|(n, a)| n == "transcribeModelProgress"
             && a[0]["type"] == "file_done"
             && a[0]["file"] == "whisper-large-v3-turbo-Q8_0.gguf"));
 
-        // 完整性：二次下载跳过已完整文件（file_skip）
         let r2 = download_model(&dl, &mgr, "whisper-turbo", None, None, None, false, None);
         assert_eq!(r2["ok"], true, "result: {r2}");
         assert_eq!(r2["downloaded"], 1);

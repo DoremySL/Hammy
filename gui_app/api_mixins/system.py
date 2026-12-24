@@ -1,15 +1,15 @@
 """文件/文件夹选择对话框、资源管理器联动与 workspace 维护。"""
 from __future__ import annotations
 
-import sys
 from pathlib import Path
 from typing import Any, Dict, List
 
+from batch_rename.env import SUBPROCESS_KWARGS
 from ..workspace_service import clear_workspace_cache, prune_missing_history, workspace_stats
-from ..env import APP_ROOT, VIDEO_FILTER_WINFORMS
+from ..env import APP_ROOT, VIDEO_FILTER_WINFORMS, open_browser_url
 
 
-def _dialog_type(kind: str):
+def dialog_type(kind: str):
     """pywebview 6.x 文件对话框枚举；kind ∈ open/folder/save。"""
     import webview
     dlg = webview.FileDialog
@@ -60,73 +60,41 @@ class SystemMixin:
             return [result]
         return list(result)
 
-    def _pick_dialog(self, dialog_type, native_fallback_fn, is_folder: bool = False, **dialog_kwargs) -> list:
-        """通用文件/文件夹选择对话框。WinForms 优先，异常时 fallback 到原生对话框。"""
-        try:
-            result = self._invoke_dialog(dialog_type, allow_multiple=True, **dialog_kwargs)
-        except Exception as e:
-            sys.stderr.write(f"[api] dialog WinForms failed: {e}\n")
-            return native_fallback_fn()
+    def _pick_dialog(self, dialog_type, is_folder: bool = False, **dialog_kwargs) -> list:
+        """通用文件/文件夹选择对话框。"""
+        result = self._invoke_dialog(dialog_type, allow_multiple=True, **dialog_kwargs)
         if result:
             self._remember_dir(result, is_folder=is_folder)
         return result
 
     def pick_files(self) -> List[str]:
-        """打开文件选择对话框。优先 WinForms 封送；仅异常时才用原生对话框兜底。"""
+        """打开文件选择对话框。"""
         return self._pick_dialog(
-            _dialog_type("open"),
-            self._pick_files_native,
+            dialog_type("open"),
             file_types=(VIDEO_FILTER_WINFORMS,),
         )
 
-    def _pick_files_native(self) -> List[str]:
-        """Win32 原生文件选择后备方案（ctypes，零依赖）。"""
-        try:
-            from ..native_dialogs import pick_files as native_pick
-            return native_pick(title="选择视频文件")
-        except Exception as e:
-            sys.stderr.write(f"[api] pick_files native failed: {e}\n")
-            return []
-
     def pick_folders(self) -> List[str]:
-        """打开文件夹选择对话框。优先 WinForms 封送；仅异常时才用原生对话框兜底。"""
-        return self._pick_dialog(_dialog_type("folder"), self._pick_folders_native, is_folder=True)
-
-    def _pick_folders_native(self) -> List[str]:
-        """Win32 原生文件夹选择后备方案（ctypes，零依赖）。"""
-        try:
-            from ..native_dialogs import pick_folder as native_pick
-            folder = native_pick(title="选择文件夹")
-            return [folder] if folder else []
-        except Exception as e:
-            sys.stderr.write(f"[api] pick_folders native failed: {e}\n")
-            return []
+        """打开文件夹选择对话框。"""
+        return self._pick_dialog(dialog_type("folder"), is_folder=True)
 
     # ── 系统工具 ──
 
     def open_in_explorer(self, path: str) -> Dict[str, Any]:
         """在资源管理器中打开文件位置并选中。"""
         import subprocess
-        kw = {}
-        if sys.platform == "win32":
-            kw["creationflags"] = subprocess.CREATE_NO_WINDOW
         try:
             # 引号只包路径，整串引号会使 explorer 解析不出 /select
-            subprocess.Popen(f'explorer /select,"{path}"', **kw)
+            subprocess.Popen(f'explorer /select,"{path}"', **SUBPROCESS_KWARGS)
             return {"ok": True}
         except Exception as e:
             return {"ok": False, "error": str(e)}
 
     def open_bing_search(self, query: str) -> Dict[str, Any]:
         """系统浏览器打开 Bing 搜索（详情页标签右键菜单用）。"""
-        import webbrowser
         from urllib.parse import quote
-        try:
-            if not webbrowser.open(f"https://bing.com/search?q={quote(query)}"):
-                return {"ok": False, "error": "打开浏览器失败"}
-            return {"ok": True}
-        except Exception as e:
-            return {"ok": False, "error": f"打开浏览器失败: {e}"}
+        r = open_browser_url(f"https://bing.com/search?q={quote(query)}")
+        return {"ok": True} if r.get("ok") else r
 
     # ── 原生标题栏配色（随应用主题）──
 

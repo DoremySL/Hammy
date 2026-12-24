@@ -6,9 +6,6 @@ mod ui_loader;
 
 use hammy_app::{shell, AppState};
 
-/// 事件推送回调签名（`services::events::EventPush` 同构）。
-type EventPushFn = dyn Fn(&str, &[serde_json::Value]) + Send + Sync;
-
 /// 单实例守卫（Python `_ensure_single_instance` 逐分支对位；互斥按安装目录键控）。
 fn ensure_single_instance() {
     use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS};
@@ -85,7 +82,7 @@ fn main() {
         .setup(|app| {
             // Python 对位启动序（app.py：_check_startup_deps → _init_workspace → 构建 HTML）
             hammy_app::crash_log::rotate_previous();
-            let deps = hammy_app::services::env::check_all_startup_deps();
+            let deps = hammy_app::services::env::check_dependencies();
             if deps.get("ok").and_then(serde_json::Value::as_bool) != Some(true) {
                 let missing: Vec<String> = deps
                     .get("missing")
@@ -123,10 +120,9 @@ fn main() {
             if let Err(e) = hammy_app::services::workspace_store::clear_sources() {
                 log::warn!("[startup] 上次来源清空失败: {e}");
             }
-            // Python 对位：界面文件缺失 → 弹窗退出
             let ui_index = hammy_app::services::env::app_root()
                 .join("ui")
-                .join("index_tauri.html");
+                .join("index.html");
             if !ui_index.is_file() {
                 hammy_app::crash_log::show_msgbox(
                     &format!("界面文件未找到:\n{}", ui_index.display()),
@@ -135,9 +131,9 @@ fn main() {
                 std::process::exit(1);
             }
 
-            // 事件推送桥：services → 前端 __ui.<method>（Python js_pusher 对位，先于后台任务安装）
+            // 事件推送桥：services → 前端 __ui.<method>
             let handle = app.handle().clone();
-            let push: std::sync::Arc<EventPushFn> =
+            let push: hammy_app::services::events::EventPush =
                 std::sync::Arc::new(move |method: &str, args: &[serde_json::Value]| {
                     hammy_app::push_ui(&handle, method, args);
                 });
@@ -147,9 +143,7 @@ fn main() {
                 app,
                 "main",
                 tauri::WebviewUrl::CustomProtocol(
-                    "ui://localhost/index_tauri.html"
-                        .parse()
-                        .expect("无效的 ui 地址"),
+                    "ui://localhost/index.html".parse().expect("无效的 ui 地址"),
                 ),
             )
             .title("Hammy")

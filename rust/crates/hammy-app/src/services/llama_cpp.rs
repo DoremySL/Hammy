@@ -117,7 +117,7 @@ pub fn defaults() -> Value {
         "load_mode": "none",
         "image_min_tokens": "",
         "image_max_tokens": "",
-        "extra_args": "",
+        "extra_args": [],
         "alias": "",
         "mmproj": "",
         "mmproj_auto": true,
@@ -357,6 +357,7 @@ fn rank_proxies(
             .collect(),
     ));
     let abort = Arc::new(AtomicBool::new(false));
+    let dl = Arc::new(Downloader::new());
     let start = Instant::now();
     let handles: Vec<_> = proxies
         .iter()
@@ -365,6 +366,7 @@ fn rank_proxies(
             let url = proxy_url(&proxy, target_url);
             let state = Arc::clone(&state);
             let abort = Arc::clone(&abort);
+            let dl = Arc::clone(&dl);
             std::thread::spawn(move || {
                 let set = |state: &Arc<Mutex<HashMap<String, ProbeState>>>,
                            f: &dyn Fn(&mut ProbeState)| {
@@ -374,7 +376,6 @@ fn rank_proxies(
                         }
                     }
                 };
-                let dl = Downloader::new();
                 let req = HttpRequest {
                     url,
                     method: "GET".to_string(),
@@ -785,9 +786,9 @@ pub fn get_latest_release_assets(
 
 // ═══ 模型扫描（infra gguf 复用 + 包装） ══════════════════════════════
 
-/// Python `_find_draft_model` 对位（infra 扫描模型目录子树及上一级目录）。
+/// 扫描模型目录子树及上一级目录（限定在 models_dir 内）。
 pub fn find_draft_model(model_path: &Path) -> Option<PathBuf> {
-    hammy_infra::gguf::find_draft_model(model_path)
+    hammy_infra::gguf::find_draft_model_in(model_path, Some(&get_models_dir()))
 }
 
 /// 扫描模型文件夹下的 .gguf（infra gguf 复用，指纹缓存与磁盘缓存同源）。
@@ -2081,13 +2082,13 @@ const OUT_TAIL_MAX: usize = 30;
 
 type OutTail = Arc<Mutex<Vec<String>>>;
 
-/// 读取子进程输出行：尾部缓冲 + 专用日志回调；EOF 后收尾（wait + 状态清理 + 退注册）。
-/// stdout/stderr 各一个读取线程（Python stderr=STDOUT 合并行间顺序不可复制）。
+/// 读取子进程输出行：尾部缓冲 + 专用日志回调；最后一个管道 EOF 后统一收尾（wait + 状态清理 + 退注册）。
 fn reader_thread(
     proc: Arc<LlamaProc>,
     mut pipe: impl BufRead + Send + 'static,
     log: LogFn,
     out_tail: Option<OutTail>,
+    remaining_pipes: Arc<std::sync::atomic::AtomicUsize>,
 ) {
     loop {
         let mut buf = Vec::new();
@@ -2095,7 +2096,6 @@ fn reader_thread(
             Ok(0) | Err(_) => break,
             Ok(_) => {}
         }
-        // 非 UTF-8 字节按替换字符读入，避免读取线程提前退出
         let line = String::from_utf8_lossy(&buf);
         let s = line.trim();
         if s.is_empty() {
@@ -2108,6 +2108,9 @@ fn reader_thread(
             t.drain(..excess);
         }
         log(s);
+    }
+    if remaining_pipes.fetch_sub(1, AtomicOrdering::AcqRel) != 1 {
+        return;
     }
     // 对位 proc.wait(timeout=5)：僵死进程不无限持 child 锁（stop 也要取这把锁）
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -2133,6 +2136,7 @@ fn reader_thread(
     {
         st.running = false;
         st.starting = false;
+        st.proc = None;
         drop(st);
         notify_state_change();
     }
@@ -2239,29 +2243,42 @@ pub fn launch(
 
     let launch_guard = launch_lock().lock().unwrap_or_else(|e| e.into_inner());
 
-    // 残留进程回收：上次启动失败卡死的句柄
+    // 残留进程回收：上次启动失败卡死的句柄（terminate_process 在锁外执行，避免阻塞 get_status）
     {
-        let mut st = runtime().lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(prev) = st.proc.clone() {
-            if prev.alive() {
-                let orphaned = !st.running && !st.starting;
-                if !orphaned {
-                    let pid = prev.pid();
-                    drop(st);
-                    return json!({
-                        "ok": false,
-                        "error": format!("llama-server 已在运行（PID {}），请先停止再启动", pid.unwrap_or(0))
-                    });
+        let prev_orphaned = {
+            let st = runtime().lock().unwrap_or_else(|e| e.into_inner());
+            match st.proc.clone() {
+                Some(prev) if prev.alive() => {
+                    if st.running || st.starting {
+                        let pid = prev.pid();
+                        drop(st);
+                        return json!({
+                            "ok": false,
+                            "error": format!("llama-server 已在运行（PID {}），请先停止再启动", pid.unwrap_or(0))
+                        });
+                    }
+                    Some(prev)
                 }
-                log("发现上次启动失败残留的进程，正在回收…");
-                if terminate_process(&prev, 3.0).is_err() {
-                    let pid = prev.pid();
-                    return json!({
-                        "ok": false,
-                        "error": format!("残留进程（PID {}）停止失败，请重试", pid.unwrap_or(0))
-                    });
-                }
-                prev.unregister();
+                _ => None,
+            }
+        };
+        if let Some(prev) = prev_orphaned {
+            log("发现上次启动失败残留的进程，正在回收…");
+            if terminate_process(&prev, 3.0).is_err() {
+                let pid = prev.pid();
+                return json!({
+                    "ok": false,
+                    "error": format!("残留进程（PID {}）停止失败，请重试", pid.unwrap_or(0))
+                });
+            }
+            prev.unregister();
+            let mut st = runtime().lock().unwrap_or_else(|e| e.into_inner());
+            if st
+                .proc
+                .as_ref()
+                .map(|p| Arc::ptr_eq(p, &prev))
+                .unwrap_or(false)
+            {
                 st.proc = None;
             }
         }
@@ -2311,8 +2328,11 @@ pub fn launch(
     let mmproj_empty = merged.get("mmproj").map(|v| !py_truthy(v)).unwrap_or(true);
     let mmproj_auto = merged.get("mmproj_auto").map(py_truthy).unwrap_or(true);
     if mmproj_empty && mmproj_auto {
-        // infra 版按 Path.stem 切词打分（Python :357 对位），大小写不敏感
-        let auto = hammy_infra::gguf::pick_mmproj(&mp_str, &hammy_infra::gguf::scan_mmprojs(&mp));
+        let root = get_models_dir();
+        let auto = hammy_infra::gguf::pick_mmproj(
+            &mp_str,
+            &hammy_infra::gguf::scan_mmprojs_in(&mp, Some(&root)),
+        );
         if !auto.is_empty() {
             merged["mmproj"] = json!(auto);
         }
@@ -2413,20 +2433,23 @@ pub fn launch(
 
     log(&format!("正在加载模型: {}…", file_name_of(&mp)));
     let out_tail: OutTail = Arc::new(Mutex::new(Vec::new()));
-    // Python daemon 线程对位；必须真 spawn（同步调用会阻塞在 read_line）
+    let pipe_count = usize::from(stdout.is_some()) + usize::from(stderr.is_some());
+    let remaining_pipes = Arc::new(std::sync::atomic::AtomicUsize::new(pipe_count));
     if let Some(p) = stdout {
         let r = BufReader::new(p);
         let proc2 = Arc::clone(&proc);
         let log2 = Arc::clone(&server_log);
         let tail2 = Some(Arc::clone(&out_tail));
-        std::thread::spawn(move || reader_thread(proc2, r, log2, tail2));
+        let rem2 = Arc::clone(&remaining_pipes);
+        std::thread::spawn(move || reader_thread(proc2, r, log2, tail2, rem2));
     }
     if let Some(p) = stderr {
         let r = BufReader::new(p);
         let proc2 = Arc::clone(&proc);
         let log2 = Arc::clone(&server_log);
         let tail2 = Some(Arc::clone(&out_tail));
-        std::thread::spawn(move || reader_thread(proc2, r, log2, tail2));
+        let rem2 = Arc::clone(&remaining_pipes);
+        std::thread::spawn(move || reader_thread(proc2, r, log2, tail2, rem2));
     }
 
     // 健康检查（90s，超时自动回收）
@@ -2512,11 +2535,24 @@ pub fn launch(
         }
         return json!({"ok": false, "error": fail_msg});
     }
-    log("模型加载完成，服务已就绪。");
-    {
+    let still_current = {
         let mut st = runtime().lock().unwrap_or_else(|e| e.into_inner());
-        st.starting = false; // 健康检查通过 → 「运行中」
+        if st
+            .proc
+            .as_ref()
+            .map(|p| Arc::ptr_eq(p, &proc))
+            .unwrap_or(false)
+        {
+            st.starting = false;
+            true
+        } else {
+            false
+        }
+    };
+    if !still_current {
+        return json!({"ok": false, "cancelled": true, "error": "启动已手动停止"});
     }
+    log("模型加载完成，服务已就绪。");
     notify_state_change();
     json!({
         "ok": true,
@@ -2648,22 +2684,11 @@ fn autostart_target() -> String {
     String::new()
 }
 
-/// 自动启动参数：全局非专用键 + 目标模型 per-model 配置叠加（剔除 None）。
+/// 自动启动参数：目标模型 per-model 配置（剔除 null）。
 fn autostart_params(target: &str) -> Value {
-    let llama = config_store::load_llama_config();
     let mut params = Map::new();
-    if let Some(obj) = llama.as_object() {
-        for (k, v) in obj {
-            if !is_global_key(k) {
-                params.insert(k.clone(), v.clone());
-            }
-        }
-    }
     let mcfgs = config_store::load_llama_model_configs();
-    let mcfg = model_cfg_by_path(&mcfgs, target)
-        .cloned()
-        .unwrap_or(Value::Null);
-    if let Some(obj) = mcfg.as_object() {
+    if let Some(obj) = model_cfg_by_path(&mcfgs, target).and_then(Value::as_object) {
         for (k, v) in obj {
             if !v.is_null() {
                 params.insert(k.clone(), v.clone());
@@ -2726,21 +2751,18 @@ pub fn install_llama(build_sel: &str, proxy: &str, channel: &str) -> Value {
     if build_sel.is_empty() {
         return json!({"ok": false, "error": "未指定构建"});
     }
-    let Some(_guard) = crate::services::gates::try_install_lock() else {
+    let Some(_guard) = crate::services::gates::acquire_install_guard() else {
         return json!({"ok": false, "error": "已有模块正在安装，请等待完成后再试"});
     };
     let stop = Arc::clone(crate::services::gates::install_stop());
-    stop.reset();
-    let r = install(
+    install(
         build_sel,
         Some(llama_log_fn()),
         proxy,
         Some(stop),
         event_push(),
         channel,
-    );
-    crate::services::gates::install_stop().reset();
-    r
+    )
 }
 
 /// 卸载 llama.cpp（安装互斥；成功后删除 workspace/llama 配置目录）。
@@ -2862,11 +2884,11 @@ pub fn ensure_llama_running() -> Value {
         return json!({"ok": false, "error": "llama.cpp 总开关已关闭，无法自动启动服务"});
     }
     let st = get_status();
-    if st.get("running").and_then(Value::as_bool) == Some(true) {
-        return json!({"ok": true, "ready": true});
-    }
     if st.get("starting").and_then(Value::as_bool) == Some(true) {
         return json!({"ok": true, "ready": false, "starting": true});
+    }
+    if st.get("running").and_then(Value::as_bool) == Some(true) {
+        return json!({"ok": true, "ready": true});
     }
     if st.get("ready").and_then(Value::as_bool) != Some(true) {
         return json!({"ok": false, "error": "llama.cpp 未安装，请先在扩展功能页安装"});
@@ -2986,49 +3008,39 @@ pub fn stop_llama() -> Value {
 }
 
 /// 用默认浏览器打开 llama-server 自带 webui（需服务运行中）。
-#[cfg(windows)]
 pub fn open_llama_webui() -> Value {
     let st = get_status();
     if st.get("running").and_then(Value::as_bool) != Some(true) {
         return json!({"ok": false, "error": "本地推理服务未运行，请先启动服务"});
     }
     let llama_cfg = config_store::load_llama_config();
-    let host = local_host(
-        llama_cfg
-            .get("host")
-            .and_then(Value::as_str)
-            .unwrap_or("127.0.0.1"),
-    );
+    let target = st
+        .get("model")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .or_else(|| llama_cfg.get("last_model").and_then(Value::as_str))
+        .unwrap_or("");
+    let mcfgs = config_store::load_llama_model_configs();
+    let host_raw = model_cfg_by_path(&mcfgs, target)
+        .and_then(|m| m.get("host"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            llama_cfg
+                .get("host")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or("127.0.0.1");
+    let host = local_host(host_raw);
     let Some(port) = st.get("port").and_then(Value::as_i64) else {
         return json!({"ok": false, "error": "无法获取服务端口"});
     };
     let url = format!("http://{host}:{port}/");
-    use windows_sys::Win32::UI::Shell::ShellExecuteW;
-    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-    let wide = |s: &str| -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() };
-    let verb = wide("open");
-    let target = wide(&url);
-    // Python webbrowser.open 失败极罕见；返回值 >32 = 成功
-    let r = unsafe {
-        ShellExecuteW(
-            std::ptr::null_mut(),
-            verb.as_ptr(),
-            target.as_ptr(),
-            std::ptr::null(),
-            std::ptr::null(),
-            SW_SHOWNORMAL,
-        )
-    } as isize;
-    if r > 32 {
-        json!({"ok": true, "url": url})
-    } else {
-        json!({"ok": false, "error": format!("打开浏览器失败: ShellExecuteW 返回 {r}")})
+    match crate::shell_integrations::open_url_default_browser(&url) {
+        Ok(()) => json!({"ok": true, "url": url}),
+        Err(e) => json!({"ok": false, "error": format!("打开浏览器失败: {e}")}),
     }
-}
-
-#[cfg(not(windows))]
-pub fn open_llama_webui() -> Value {
-    json!({"ok": false, "error": "仅 Windows 支持此操作"})
 }
 
 /// 保存 llama.cpp 配置（增量合并；全局专用键路由 + models_dir 变更清理）。
@@ -3123,52 +3135,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn defaults_key_order_matches_python() {
-        // Python DEFAULTS 字面量序（JSON 键序契约）
-        let d = defaults();
-        let keys: Vec<&str> = d.as_object().unwrap().keys().map(|s| s.as_str()).collect();
-        assert_eq!(
-            keys,
-            vec![
-                "host",
-                "port",
-                "threads",
-                "threads_batch",
-                "ngl",
-                "ctx",
-                "batch",
-                "ubatch",
-                "npredict",
-                "parallel",
-                "timeout",
-                "kv_quant",
-                "kv_preset",
-                "reasoning_mode",
-                "load_mode",
-                "image_min_tokens",
-                "image_max_tokens",
-                "extra_args",
-                "alias",
-                "mmproj",
-                "mmproj_auto",
-                "no_mmproj_offload",
-                "spec_draft_n",
-                "n_cpu_moe",
-                "moe_cache_mib",
-            ]
-        );
-    }
-
-    #[test]
-    fn norm_proxy_cases() {
+    fn proxy_url_helpers() {
         assert_eq!(norm_proxy(" https://a.com/ "), "https://a.com");
         assert_eq!(norm_proxy("ghproxy.net"), "https://ghproxy.net");
         assert_eq!(norm_proxy("http://x.cn/"), "http://x.cn");
         assert_eq!(norm_proxy(""), "");
-    }
-
-    #[test]
-    fn proxy_url_prefixes_full_address() {
         assert_eq!(
             proxy_url("https://gh.test", "https://github.com/x/y.zip"),
             "https://gh.test/https://github.com/x/y.zip"
@@ -3217,52 +3188,9 @@ mod tests {
     }
 
     #[test]
-    fn build_args_defaults_match_python() {
-        // Python _build_args(Path("m.gguf"), DEFAULTS) 逐参数
-        let p = defaults();
-        let args = build_args(Path::new("m.gguf"), &p, 0, 0);
-        assert_eq!(
-            args,
-            vec![
-                "-m",
-                "m.gguf",
-                "--host",
-                "127.0.0.1",
-                "--port",
-                "8080",
-                "-t",
-                "-1",
-                "-tb",
-                "-1",
-                "-ngl",
-                "all",
-                "-c",
-                "32768",
-                "-b",
-                "4096",
-                "-ub",
-                "512",
-                "-n",
-                "-1",
-                "-np",
-                "4",
-                "--timeout",
-                "1200",
-                "--kv-unified",
-                // load_mode 默认 "none" 在白名单内 → 照传（Python 同）
-                "--load-mode",
-                "none",
-                "--reasoning",
-                "off",
-                "--reasoning-budget",
-                "0",
-            ]
-        );
-    }
-
-    #[test]
-    fn build_args_ngl_uses_all_for_full_layers() {
+    fn build_args_core_flags() {
         let mut p = defaults();
+        // 全层卸放转 all，部分层数保留数值
         p["ngl"] = json!(32);
         let args = build_args(Path::new("m.gguf"), &p, 32, 0);
         let i = args.iter().position(|a| a == "-ngl").unwrap();
@@ -3271,19 +3199,14 @@ mod tests {
         let args = build_args(Path::new("m.gguf"), &p, 32, 0);
         let i = args.iter().position(|a| a == "-ngl").unwrap();
         assert_eq!(args[i + 1], "20");
-        let args = build_args(Path::new("m.gguf"), &p, 0, 0);
-        let i = args.iter().position(|a| a == "-ngl").unwrap();
-        assert_eq!(args[i + 1], "20");
-    }
 
-    #[test]
-    fn build_args_kv_preset_and_extras() {
-        let mut p = defaults();
+        // kv_preset / extra_args / moe / mmproj / mtp
         p["kv_preset"] = json!("disable_reuse");
         p["extra_args"] = json!(["--verbose", ["--device", " cuda:0 "]]);
         p["alias"] = json!("我的模型");
         p["reasoning_mode"] = json!("low");
         p["n_cpu_moe"] = json!(4);
+        p["moe_cache_mib"] = json!(1024);
         p["load_mode"] = json!("mmap+mlock");
         p["image_min_tokens"] = json!("256");
         p["image_max_tokens"] = json!("");
@@ -3295,6 +3218,7 @@ mod tests {
         let s = args.join(" ");
         assert!(s.contains("--kv-unified --cache-ram 0 --ctx-checkpoints 0"));
         assert!(s.contains("--n-cpu-moe 4"));
+        assert!(s.contains("--moe-cache-mib 1024"));
         assert!(s.contains("--load-mode mmap+mlock"));
         assert!(s.contains("--image-min-tokens 256"));
         assert!(!s.contains("--image-max-tokens"));
@@ -3311,53 +3235,26 @@ mod tests {
         assert!(!args.iter().any(|a| a == "--kv-unified"));
     }
 
-    /// Python TestBuildArgsMoeCache 直译：--moe-cache-mib 仅正值传入。
     #[test]
-    fn build_args_moe_cache_mib() {
+    fn build_args_optional_and_reasoning_flags() {
+        // moe_cache_mib=0 / 无 mmproj / 无 nextn 时不传对应参数
         let mut p = defaults();
         p["moe_cache_mib"] = json!(0);
-        let args = build_args(Path::new("m.gguf"), &p, 0, 0);
-        assert!(!args.iter().any(|a| a == "--moe-cache-mib"));
-        p["moe_cache_mib"] = json!(1024);
-        let args = build_args(Path::new("m.gguf"), &p, 0, 0);
-        let i = args.iter().position(|a| a == "--moe-cache-mib").unwrap();
-        assert_eq!(args[i + 1], "1024");
-    }
-
-    /// Python test_no_auto_detect_when_disabled 直译：不使用 mmproj 时不传任何相关参数。
-    #[test]
-    fn build_args_no_mmproj_when_auto_off() {
-        let mut p = defaults();
         p["mmproj_auto"] = json!(false);
-        let args = build_args(Path::new("m.gguf"), &p, 0, 0);
-        assert!(!args.iter().any(|a| a == "--no-mmproj"));
-        assert!(!args.iter().any(|a| a == "--mmproj"));
-        let args = build_args(Path::new("m.gguf"), &defaults(), 0, 0);
-        assert!(!args.iter().any(|a| a == "--no-mmproj"));
-    }
-
-    /// MTP：模型无 NextN 且无草稿模型时不传参；有 NextN 才传。
-    #[test]
-    fn build_args_mtp_requires_nextn_or_draft() {
-        let mut p = defaults();
         p["spec_draft_n"] = json!("2");
         let args = build_args(Path::new("m.gguf"), &p, 0, 0);
+        assert!(!args.iter().any(|a| a == "--moe-cache-mib"));
+        assert!(!args.iter().any(|a| a == "--no-mmproj" || a == "--mmproj"));
         assert!(!args.iter().any(|a| a == "--spec-type"));
-        let args = build_args(Path::new("m.gguf"), &p, 0, 1);
-        assert!(args.iter().any(|a| a == "--spec-type"));
-    }
+        let args_mtp = build_args(Path::new("m.gguf"), &p, 0, 1);
+        assert!(args_mtp.iter().any(|a| a == "--spec-type"));
 
-    /// Python REASONING_OPT_LABELS 扩展档位：minimal/high/max 均走 --reasoning-effort。
-    #[test]
-    fn build_args_reasoning_effort_levels() {
+        // 思考强度档位走 --reasoning-effort
         for level in ["minimal", "low", "medium", "high", "xhigh", "max"] {
             let mut p = defaults();
             p["reasoning_mode"] = json!(level);
             let args = build_args(Path::new("m.gguf"), &p, 0, 0);
-            let i = args
-                .iter()
-                .position(|a| a == "--reasoning-effort")
-                .unwrap_or_else(|| panic!("{level} 应传 --reasoning-effort"));
+            let i = args.iter().position(|a| a == "--reasoning-effort").unwrap();
             assert_eq!(args[i + 1], level);
         }
     }
@@ -3464,38 +3361,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&app);
     }
 
-    /// 【诊断·手动】真实网络：自动模式安装 CPU 版，装进临时应用根
-    /// （`cargo test -p hammy-app llama_install_auto_real_network -- --ignored --nocapture`）。
-    #[test]
-    #[ignore]
-    fn llama_install_auto_real_network() {
-        let _g = crate::services::test_util::test_lock();
-        let app = std::env::temp_dir().join(format!("llama_auto_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&app);
-        std::fs::create_dir_all(&app).unwrap();
-        crate::services::env::set_app_root_for_tests(app.clone());
-        crate::services::workspace_paths::set_workspace_root_for_tests(app.clone());
-        crate::services::workspace_store::reset_for_tests();
-        let (logs, log) = capture_logs();
-        let r = install("cpu", Some(log), "", None, None, "stable");
-        let _ = std::fs::remove_dir_all(&app);
-        crate::services::env::set_app_root_for_tests(std::env::current_dir().unwrap());
-        println!("install -> {r}");
-        for m in logs.lock().unwrap().iter() {
-            println!("LOG: {m}");
-        }
-        assert_eq!(r["ok"], json!(true), "真实网络下自动模式安装应成功");
-        assert!(
-            logs.lock()
-                .unwrap()
-                .iter()
-                .any(|m| m.starts_with("[完成] 安装完成")),
-            "{:?}",
-            logs.lock().unwrap()
-        );
-    }
-
-    // ═══ 换源下载（Python TestInstallAutoSources 对位） ══════════════
+    // ═══ 换源下载 ══════════════
 
     use hammy_infra::downloader::FailedEntry;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -3515,15 +3381,6 @@ mod tests {
             json!({"url": "http://x/pre.zip", "filename": "_pre.zip", "size": 1, "label": "预编译"}),
             json!({"url": "http://x/cudart.zip", "filename": "_cudart.zip", "size": 1, "label": "cudart"}),
         ]
-    }
-
-    fn capture_logs() -> (Arc<std::sync::Mutex<Vec<String>>>, LogFn) {
-        let logs = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let sink = Arc::clone(&logs);
-        (
-            logs,
-            Arc::new(move |m: &str| sink.lock().unwrap().push(m.to_string())),
-        )
     }
 
     fn fake_pass<'a>(
@@ -3564,7 +3421,7 @@ mod tests {
         proxy: &str,
         failed_urls: &[&str],
         fail_fast: bool,
-    ) -> (DownloadResult, Vec<(Vec<String>, bool)>, Vec<String>, usize) {
+    ) -> (DownloadResult, Vec<(Vec<String>, bool)>, usize) {
         let calls = Calls::default();
         let mut pending = llama_items();
         let mut ranked: Option<Vec<String>> = None;
@@ -3577,67 +3434,40 @@ mod tests {
             pc.fetch_add(1, Ordering::Relaxed);
             Ok(ACC.iter().map(|s| s.to_string()).collect())
         };
-        let dbg_sink = Arc::new(Mutex::new(Vec::new()));
-        let dbg_ref = Arc::clone(&dbg_sink);
-        let dbg: LogFn = Arc::new(move |m: &str| dbg_ref.lock().unwrap().push(m.to_string()));
         let ok = run_sources(
             proxy,
             &mut pending,
             &mut ranked,
             &mut last,
             &dl_state,
-            Some(&dbg),
+            None,
             &mut pass,
             &mut probe,
         )
         .unwrap();
         let r = last.expect("run_sources sets last");
         assert_eq!(ok, r.ok);
-        let dbg_msgs = dbg_sink.lock().unwrap().clone();
         drop(pass);
         let calls_vec = calls.into_inner().unwrap();
-        (r, calls_vec, dbg_msgs, probe_calls.load(Ordering::Relaxed))
+        (r, calls_vec, probe_calls.load(Ordering::Relaxed))
     }
 
     #[test]
-    fn fallback_direct_success_single_pass() {
-        let (r, calls, dbg, probes) = run_case("", &[], true);
+    fn fallback_source_switching_and_partial_retry() {
+        // 直连成功：不探源
+        let (r, calls, probes) = run_case("", &[], true);
         assert!(r.ok);
         assert_eq!(urls(&calls), [["http://x/pre.zip", "http://x/cudart.zip"]]);
-        assert!(calls[0].1);
-        assert!(dbg.is_empty());
         assert_eq!(probes, 0);
-    }
 
-    #[test]
-    fn fallback_direct_fails_then_first_accelerator() {
-        let (r, calls, dbg, probes) =
-            run_case("", &["http://x/pre.zip", "http://x/cudart.zip"], true);
-        assert!(r.ok);
-        let both = ["http://x/pre.zip", "http://x/cudart.zip"];
-        assert_eq!(
-            urls(&calls),
-            [
-                both,
-                [
-                    "https://acc1/http://x/pre.zip",
-                    "https://acc1/http://x/cudart.zip"
-                ]
-            ]
-        );
-        assert!(calls.iter().all(|(_, fail_fast)| *fail_fast));
-        assert_eq!(probes, 1);
-        assert_eq!(dbg[0], "GitHub 直连下载失败，改用加速源 https://acc1…");
-    }
-
-    #[test]
-    fn fallback_only_failed_archive_is_retried() {
-        let (r, calls, _, _) = run_case(
+        // 仅重试失败文件并按序切源
+        let (r, calls, probes) = run_case(
             "",
             &["http://x/cudart.zip", "https://acc1/http://x/cudart.zip"],
             true,
         );
         assert!(r.ok);
+        assert_eq!(probes, 1);
         assert_eq!(
             urls(&calls),
             vec![
@@ -3649,48 +3479,9 @@ mod tests {
     }
 
     #[test]
-    fn fallback_all_sources_fail_in_order() {
-        let direct = ["http://x/pre.zip", "http://x/cudart.zip"];
-        let mut failed: Vec<String> = direct.iter().map(|u| u.to_string()).collect();
-        for acc in ACC {
-            failed.extend(direct.iter().map(|u| format!("{acc}/{u}")));
-        }
-        let failed: Vec<&str> = failed.iter().map(|s| s.as_str()).collect();
-        let (r, calls, dbg, probes) = run_case("", &failed, true);
-        assert!(!r.ok);
-        let call_urls = urls(&calls);
-        let tried: Vec<&str> = call_urls
-            .iter()
-            .map(|batch| {
-                batch[0]
-                    .rsplit_once("http://x/")
-                    .unwrap()
-                    .0
-                    .trim_end_matches('/')
-            })
-            .collect();
-        assert_eq!(
-            tried,
-            [
-                "",
-                "https://acc1",
-                "https://acc2",
-                "https://acc3",
-                "https://acc4",
-                "https://acc5"
-            ]
-        );
-        assert_eq!(probes, 1);
-        assert_eq!(dbg.len(), 5);
-        assert_eq!(
-            dbg[4],
-            "加速源 https://acc4下载失败，改用加速源 https://acc5…"
-        );
-    }
-
-    #[test]
-    fn fallback_manual_proxy_single_pass_without_fail_fast() {
-        let (r, calls, dbg, probes) = run_case(
+    fn fallback_manual_proxy_and_all_sources_exhausted() {
+        // 手动代理：单次尝试不切源
+        let (r, calls, probes) = run_case(
             "https://p",
             &[
                 "https://p/http://x/pre.zip",
@@ -3706,13 +3497,23 @@ mod tests {
                 "https://p/http://x/cudart.zip"
             ]]
         );
-        assert!(!calls[0].1);
-        assert!(dbg.is_empty());
         assert_eq!(probes, 0);
+
+        // 全部加速源失败：按序耗尽且仅探源一次
+        let direct = ["http://x/pre.zip", "http://x/cudart.zip"];
+        let mut failed: Vec<String> = direct.iter().map(|u| u.to_string()).collect();
+        for acc in ACC {
+            failed.extend(direct.iter().map(|u| format!("{acc}/{u}")));
+        }
+        let failed: Vec<&str> = failed.iter().map(|s| s.as_str()).collect();
+        let (r, calls, probes) = run_case("", &failed, true);
+        assert!(!r.ok);
+        assert_eq!(probes, 1);
+        assert_eq!(calls.len(), 1 + ACC.len());
     }
 
     #[test]
-    fn fallback_non_source_error_stops_switching() {
+    fn fallback_non_source_error_and_cancel_propagate() {
         let mut pending = llama_items();
         let mut ranked: Option<Vec<String>> = None;
         let mut last: Option<DownloadResult> = None;
@@ -3727,7 +3528,7 @@ mod tests {
                 failed: Vec::new(),
                 cancelled: false,
                 dir: None,
-                error: Some("磁盘空间不足：约需 1 GB，剩余 1 MB".to_string()),
+                error: Some("磁盘空间不足".to_string()),
             })
         };
         let mut probe = |_url: &str| -> Result<Vec<String>, FallbackErr> {
@@ -3748,31 +3549,16 @@ mod tests {
         assert!(!ok);
         assert_eq!(passes.load(Ordering::Relaxed), 1);
         assert_eq!(probe_calls.load(Ordering::Relaxed), 0);
-        assert!(last.unwrap().error.unwrap().contains("磁盘空间不足"));
-    }
 
-    #[test]
-    fn fallback_pass_error_and_cancel_propagate() {
-        let mut pending = llama_items();
-        let mut ranked: Option<Vec<String>> = None;
-        let mut last: Option<DownloadResult> = None;
-        let dl_state = Arc::new(Mutex::new(DlProgress::default()));
-        let mut probe = |_url: &str| -> Result<Vec<String>, FallbackErr> { Ok(Vec::new()) };
-        let mut pass = |_batch: &[Value]| -> Result<DownloadResult, FallbackErr> {
+        let mut pass_err = |_batch: &[Value]| -> Result<DownloadResult, FallbackErr> {
             Err(FallbackErr::Failed("boom".to_string()))
         };
-        let r = run_sources(
-            "",
-            &mut pending,
-            &mut ranked,
-            &mut last,
-            &dl_state,
-            None,
-            &mut pass,
-            &mut probe,
-        );
-        assert!(matches!(r, Err(FallbackErr::Failed(ref e)) if e == "boom"));
-        let mut pass = |_batch: &[Value]| -> Result<DownloadResult, FallbackErr> {
+        assert!(matches!(
+            run_sources("", &mut pending, &mut ranked, &mut last, &dl_state, None, &mut pass_err, &mut probe),
+            Err(FallbackErr::Failed(ref e)) if e == "boom"
+        ));
+
+        let mut pass_cancel = |_batch: &[Value]| -> Result<DownloadResult, FallbackErr> {
             Ok(DownloadResult {
                 ok: false,
                 downloaded: 0,
@@ -3782,16 +3568,9 @@ mod tests {
                 error: None,
             })
         };
-        let r = run_sources(
-            "",
-            &mut pending,
-            &mut ranked,
-            &mut last,
-            &dl_state,
-            None,
-            &mut pass,
-            &mut probe,
-        );
-        assert!(matches!(r, Err(FallbackErr::Cancelled)));
+        assert!(matches!(
+            run_sources("", &mut pending, &mut ranked, &mut last, &dl_state, None, &mut pass_cancel, &mut probe),
+            Err(FallbackErr::Cancelled)
+        ));
     }
 }

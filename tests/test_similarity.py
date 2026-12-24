@@ -121,42 +121,41 @@ class TestScanMode(unittest.TestCase):
 
 
 class TestInferExtras(unittest.TestCase):
-    def test_offset_normalized_to_min(self):
-        members = ["a", "b"]
-        extras = sim.infer_extras(members, [("a", "b", 2.0, 0.0)])
-        self.assertAlmostEqual(min(extras.values()), 0.0)
-        self.assertAlmostEqual(max(extras.values()) - min(extras.values()), 2.0)
+    def test_duration_diff_normalized_to_min(self):
+        metas = {"a": {"duration": 100.0}, "b": {"duration": 102.0}}
+        extras = sim.infer_extras(["a", "b"], metas)
+        self.assertEqual(extras, {"a": 0.0, "b": 2.0})
 
-    def test_chain_via_bfs(self):
-        extras = sim.infer_extras(["a", "b", "c"],
-                                  [("a", "b", 1.0, 0.0), ("b", "c", 3.0, 0.0)])
-        self.assertAlmostEqual(max(extras.values()) - min(extras.values()), 4.0)
+    def test_three_members(self):
+        metas = {"a": {"duration": 100.0}, "b": {"duration": 101.0}, "c": {"duration": 104.0}}
+        extras = sim.infer_extras(["a", "b", "c"], metas)
+        self.assertEqual(extras, {"a": 0.0, "b": 1.0, "c": 4.0})
 
-    def test_isolated_member_zero(self):
-        extras = sim.infer_extras(["a", "b"], [])
+    def test_missing_duration_zero(self):
+        extras = sim.infer_extras(["a", "b"], {})
         self.assertEqual(extras, {"a": 0.0, "b": 0.0})
 
 
 class TestClusterGroups(unittest.TestCase):
-    def _meta(self, res="1920x1080", codec="h264", size=100):
-        return {"resolution": res, "codec": codec, "size": size}
+    def _meta(self, res="1920x1080", codec="h264", size=100, duration=100.0):
+        return {"resolution": res, "codec": codec, "size": size, "duration": duration}
 
     def test_union_of_edges(self):
         metas = {k: self._meta() for k in "abc"}
-        r = sim.AlignResult(0, 5, 5, 25, 0, 0)
+        r = sim.AlignResult(0, 5, 5, 25)
         groups = sim.cluster_groups(metas, [("a", "b", r), ("b", "c", r)])
         self.assertEqual(len(groups), 1)
         self.assertEqual(sorted(groups[0]["paths"]), ["a", "b", "c"])
 
     def test_disconnected_stay_separate(self):
         metas = {k: self._meta() for k in "abcd"}
-        r = sim.AlignResult(0, 5, 5, 25, 0, 0)
+        r = sim.AlignResult(0, 5, 5, 25)
         groups = sim.cluster_groups(metas, [("a", "b", r), ("c", "d", r)])
         self.assertEqual(len(groups), 2)
 
     def test_keep_prefers_higher_resolution(self):
         metas = {"a": self._meta(res="1280x720"), "b": self._meta(res="1920x1080")}
-        r = sim.AlignResult(0, 5, 5, 25, 0, 0)
+        r = sim.AlignResult(0, 5, 5, 25)
         groups = sim.cluster_groups(metas, [("a", "b", r)])
         self.assertEqual(groups[0]["keeps"], ["b"])
         self.assertEqual(groups[0]["extras"], {"a": 0.0, "b": 0.0})
@@ -164,7 +163,7 @@ class TestClusterGroups(unittest.TestCase):
     def test_keep_prefers_processed(self):
         # 已处理成员优先保留，即使质量较低
         metas = {"a": self._meta(res="1920x1080"), "b": self._meta(res="1280x720")}
-        r = sim.AlignResult(0, 5, 5, 25, 0, 0)
+        r = sim.AlignResult(0, 5, 5, 25)
         groups = sim.cluster_groups(metas, [("a", "b", r)], {"b"})
         self.assertEqual(groups[0]["keeps"], ["b"])
 

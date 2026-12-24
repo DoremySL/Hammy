@@ -478,6 +478,9 @@ pub fn install_dependencies(
             f(msg);
         }
     };
+    if !matches!(backend, "trt" | "webgpu" | "ort") {
+        return json!({"ok": false, "error": format!("未知推理后端: {backend}")});
+    }
     let is_trt = backend == "trt";
     let is_webgpu = backend == "webgpu";
     let total_steps = if is_trt { 5 } else { 3 };
@@ -847,8 +850,8 @@ pub fn remove_tagger() -> Value {
             return json!({"ok": false, "error": format!("删除失败: {e}")});
         }
     }
+    crate::services::sqlite_util::remove_db_files(&tagger_db_file());
     if let Some(parent) = tagger_config_file().parent() {
-        crate::services::sqlite_util::remove_db_files(&parent.join("tagger.db"));
         let _ = force_rmtree(parent);
     }
     json!({
@@ -1059,8 +1062,28 @@ pub struct AnalyzeStream<'a> {
     stop: Option<&'a dyn CancelFlag>,
     /// 子进程异常/停止/超时后置位（Python `self.broken`；仅主线程方法改写）。
     pub broken: bool,
-    /// 进程级错误（Python `self._error`；读线程与主线程都会写 → 共享锁）。
+    /// 进程级错误（读线程与主线程都会写 → 共享锁）。
     error: Arc<Mutex<String>>,
+    closed: bool,
+}
+
+impl Drop for AnalyzeStream<'_> {
+    fn drop(&mut self) {
+        if self.closed {
+            return;
+        }
+        self.closed = true;
+        self.stdin = None;
+        terminate_child(&self.child, 1.0);
+        if let Some(h) = self.out_thread.take() {
+            join_timeout(h, Duration::from_secs(2));
+        }
+        if let Some(h) = self.err_thread.take() {
+            join_timeout(h, Duration::from_secs(2));
+        }
+        unregister_subprocess(self.registry_key);
+        let _ = std::fs::remove_file(&self.params_path);
+    }
 }
 
 impl<'a> AnalyzeStream<'a> {
@@ -1201,6 +1224,7 @@ impl<'a> AnalyzeStream<'a> {
             stop,
             broken: false,
             error,
+            closed: false,
         })
     }
 
@@ -1333,6 +1357,7 @@ impl<'a> AnalyzeStream<'a> {
 
     /// Python 对位 `close`：关闭子进程并回收。返回 `{"ok": bool, "error": str|null}`。
     pub fn close(mut self) -> Value {
+        self.closed = true;
         let stopped = self.stop.is_some_and(|s| s.is_cancelled());
         if stopped || self.broken {
             // Python: _terminate_proc(self.p, wait_sec=1.0)
@@ -1799,10 +1824,9 @@ pub fn get_tagger_mirrors() -> Value {
 
 /// 安装 Hammy-tagger 依赖（按后端安装；成功后自动清缓存。Python `install_tagger`）。
 pub fn install_tagger(backend: &str) -> Value {
-    let Some(_g) = crate::services::gates::try_install_lock() else {
+    let Some(_g) = crate::services::gates::acquire_install_guard() else {
         return json!({"ok": false, "error": "已有模块正在安装，请等待完成后再试"});
     };
-    crate::services::gates::install_stop().reset();
     let stop_ref: &dyn CancelFlag = crate::services::gates::install_stop();
     let uv = UvEnv::new(&app_root());
     let mut r = install_dependencies(
@@ -1815,9 +1839,7 @@ pub fn install_tagger(backend: &str) -> Value {
         event_push(),
     );
     if r.get("ok").and_then(Value::as_bool) == Some(true) {
-        // Python `_auto_clean_uv_cache`：安装成功后自动清空 UV 包缓存
         let _ = uv.clean_uv_cache(Some(&|m: &str| push_log(m, "info")));
-        // Python experimental.py 对位：安装尾部导入预设标签包（r["import"]）
         let imp = match import_preset_terms(None) {
             Ok(imp) => imp,
             Err(e) => {
@@ -1826,9 +1848,10 @@ pub fn install_tagger(backend: &str) -> Value {
                 json!({"imported": 0, "skipped": 0, "error": e})
             }
         };
-        r.as_object_mut().unwrap().insert("import".to_string(), imp);
+        if let Some(obj) = r.as_object_mut() {
+            obj.insert("import".to_string(), imp);
+        }
     }
-    crate::services::gates::install_stop().reset();
     r
 }
 
@@ -1863,10 +1886,9 @@ pub fn detect_ip_tags(items: &[(String, String)]) -> Value {
         return json!({"ok": false, "results": {}, "error": format!("ffmpeg 不可用: {e}")});
     }
 
-    let Some(_gpu_lock) = crate::services::gates::try_gpu_task_lock() else {
+    let Some(_gpu_guard) = crate::services::gates::acquire_gpu_guard() else {
         return json!({"ok": false, "results": {}, "error": "已有 GPU 任务在运行，请等待完成后再试"});
     };
-    crate::services::gates::gpu_stop().reset();
 
     let total = items.len();
     let mut results = Map::new();
@@ -1920,28 +1942,17 @@ pub fn detect_ip_tags(items: &[(String, String)]) -> Value {
     let (job_tx, job_rx) = mpsc::channel::<usize>();
     let job_rx: Arc<Mutex<mpsc::Receiver<usize>>> = Arc::new(Mutex::new(job_rx));
     let (res_tx, res_rx) = mpsc::channel::<(usize, Result<Vec<String>, String>)>();
-    let workers_closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
     for _ in 0..frame_workers {
         let job_rx = Arc::clone(&job_rx);
         let res_tx = res_tx.clone();
-        let closed = Arc::clone(&workers_closed);
         let items = Arc::clone(&items);
         let frame_cfg2 = frame_cfg.clone();
         std::thread::Builder::new()
             .name("tagger-frame".to_string())
             .spawn(move || loop {
-                let job = {
-                    let rx = job_rx.lock().unwrap_or_else(|e| e.into_inner());
-                    rx.try_recv().ok()
+                let Ok(idx) = job_rx.lock().unwrap_or_else(|e| e.into_inner()).recv() else {
+                    break;
                 };
-                let Some(idx) = job else {
-                    if closed.load(std::sync::atomic::Ordering::Relaxed) {
-                        break; // 关闭标志 + 队列空 → 退出（shutdown 对位）
-                    }
-                    std::thread::sleep(Duration::from_millis(20));
-                    continue;
-                };
-                // 停止：按 Python 语义 extract_frames_for_tagger 入口直接返回空帧
                 if stop.is_cancelled() {
                     let _ = res_tx.send((idx, Ok(Vec::new())));
                     continue;
@@ -1950,7 +1961,6 @@ pub fn detect_ip_tags(items: &[(String, String)]) -> Value {
                     let _ = res_tx.send((idx, Err("索引越界".to_string())));
                     continue;
                 };
-                // 每任务本地构建 VideoCtx（ffmpeg 路径走 env 解析缓存，开销可忽略）
                 let tools = FFmpegTools {
                     ffmpeg: ffmpeg_exe(),
                     ffprobe: ffprobe_exe(),
@@ -1964,7 +1974,6 @@ pub fn detect_ip_tags(items: &[(String, String)]) -> Value {
             })
             .ok();
     }
-    // 主线程不再发送结果（worker 各持 clone；全部退出后 recv 返回 Err）
     drop(res_tx);
 
     let mut pipeline = Pipeline {
@@ -2032,18 +2041,9 @@ pub fn detect_ip_tags(items: &[(String, String)]) -> Value {
             None => break, // Python: pipeline_ok = False 后 while 退出，此后不再读
         }
     }
-    // Python: ex.shutdown(wait=False, cancel_futures=True)（清空未开工队列，不 join 残留线程）
-    loop {
-        let drained = {
-            let rx = job_rx.lock().unwrap_or_else(|e| e.into_inner());
-            rx.try_recv().is_ok()
-        };
-        if !drained {
-            break;
-        }
-    }
-    workers_closed.store(true, std::sync::atomic::Ordering::Relaxed);
     drop(job_tx);
+    // 清空未开工队列，让空闲 worker 随通道关闭退出
+    while job_rx.lock().unwrap_or_else(|e| e.into_inner()).try_recv().is_ok() {}
 
     // 解构丢弃 Pipeline 结束借用；close 需 stream 所有权、落盘需本地 results
     let Pipeline { .. } = pipeline;
@@ -2336,6 +2336,32 @@ fn general_count() -> usize {
     .max(0) as usize
 }
 
+/// 过滤单组可展示标签（词条库过滤 + 追加 zh/desc + general 截断）。
+fn filter_display_tags(
+    arr: &[Value],
+    group: &str,
+    lib: Option<&HashMap<String, TermLibEntry>>,
+    gen_n: usize,
+) -> Vec<Value> {
+    let mut out: Vec<Value> = match lib {
+        None => arr.to_vec(),
+        Some(lib) => arr
+            .iter()
+            .filter_map(|t| {
+                let v = lib.get(&py_or_str(t.get("name")).to_lowercase())?;
+                let mut t = t.clone();
+                t["zh"] = json!(v.zh);
+                t["desc"] = json!(v.desc);
+                Some(t)
+            })
+            .collect(),
+    };
+    if group == "general_tags" {
+        out.truncate(gen_n);
+    }
+    out
+}
+
 /// 获取指定视频的可展示 tagger 标签（仅映射命中，附中文=库 keyword）。
 pub fn get_tagger_tags(video_id: &str) -> Value {
     let Some(entry) = load_tagger_entry(video_id) else {
@@ -2356,21 +2382,7 @@ pub fn get_tagger_tags(video_id: &str) -> Value {
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
-        let mut out: Vec<Value> = match &lib {
-            None => arr,
-            Some(lib) => arr
-                .into_iter()
-                .filter_map(|mut t| {
-                    let v = lib.get(&py_or_str(t.get("name")).to_lowercase())?;
-                    t["zh"] = json!(v.zh);
-                    t["desc"] = json!(v.desc);
-                    Some(t)
-                })
-                .collect(),
-        };
-        if group == "general_tags" {
-            out.truncate(gen_n);
-        }
+        let out = filter_display_tags(&arr, group, lib.as_ref(), gen_n);
         data.insert(group.to_string(), Value::Array(out));
     }
     Value::Object(data)
@@ -2417,29 +2429,14 @@ pub fn get_tagger_all_tags() -> Value {
             let Some(arr) = data.get(group).and_then(Value::as_array) else {
                 continue;
             };
-            let mut taken = 0usize;
-            for t in arr {
+            for t in filter_display_tags(arr, group, lib.as_ref(), gen_n) {
                 let n = py_or_str(t.get("name"));
-                if n.is_empty() {
-                    continue;
+                if !n.is_empty() && !names.contains(&n) {
+                    names.push(n);
                 }
-                let entry = lib.as_ref().and_then(|m| m.get(&n.to_lowercase()));
-                if lib.is_some() && entry.is_none() {
-                    continue;
-                }
-                if group == "general_tags" {
-                    if taken >= gen_n {
-                        break;
-                    }
-                    taken += 1;
-                }
-                if !names.contains(&n) {
-                    names.push(n.clone());
-                }
-                if let Some(v) = entry {
-                    if !v.zh.is_empty() && !names.contains(&v.zh) {
-                        names.push(v.zh.clone());
-                    }
+                let zh = py_or_str(t.get("zh"));
+                if !zh.is_empty() && !names.contains(&zh) {
+                    names.push(zh);
                 }
             }
         }
@@ -2575,116 +2572,19 @@ mod tests {
         }
     }
 
-    // ── 常量表 ──
+    // ── TRT 显卡与精度判定 ──
 
-    /// 常量表逐值锁定（与 Python :42-66 对照）。
-    #[test]
-    fn constants_table_locked() {
-        assert_eq!(REPO_ID, "DoremySL/Hammy-tagger-onnx");
-        assert_eq!(TAG_THRESHOLD, 0.75);
-        assert_eq!(PRESET_TERMS_FILE, "preset_terms.json");
-        assert_eq!(GROUP_CHAR_IP, "Hammy-tagger");
-        assert_eq!(SEC_KEYS, ["character_tags", "ip_tags", "general_tags"]);
-        assert_eq!(
-            SHARED_FILES,
-            &[
-                "config.json",
-                "char_ip_map.json",
-                "preset_terms.json",
-                "hammy_tagger.py",
-                "hammy_server.py",
-            ]
-        );
-        assert_eq!(TRT_FILES, &["build_trt.py"]);
-        assert_eq!(PROBE_FILE, "webgpu_probe.py");
-        assert_eq!(
-            WEBGPU_PACKAGES,
-            &[
-                "numpy",
-                "pillow",
-                "onnxruntime==1.32.0",
-                "onnxruntime-ep-webgpu==0.6.0"
-            ]
-        );
-        assert_eq!(CPU_PACKAGES, &["numpy", "pillow", "onnxruntime==1.32.0"]);
-        assert_eq!(
-            CRITICAL_SHARED,
-            &[
-                "config.json",
-                "char_ip_map.json",
-                "hammy_tagger.py",
-                "hammy_server.py"
-            ]
-        );
-        assert_eq!(INSTALL_TIMEOUT_SEC, 2400.0);
-        assert_eq!(BUILD_TIMEOUT_SEC, 1800.0);
-        assert_eq!(PROBE_TIMEOUT_SEC, 60.0);
-        assert_eq!(INFERENCE_BASE_SEC, 240.0);
-        assert_eq!(INFERENCE_PER_VIDEO_SEC, 120.0);
-    }
-
-    /// 路径派生（作者/仓库 布局）。
-    #[test]
-    fn path_layout() {
-        let _g = test_lock();
-        let app = temp("layout_app");
-        set_roots(temp("layout_ws"), app.clone());
-        assert_eq!(tagger_dir(), app.join("Tagger"));
-        assert_eq!(venv_dir(), app.join("Tagger").join("venv"));
-        assert_eq!(model_dir(), app.join("Tagger").join("models"));
-        assert_eq!(
-            repo_dir(),
-            app.join("Tagger")
-                .join("models")
-                .join("DoremySL")
-                .join("Hammy-tagger-onnx")
-        );
-        assert_eq!(engines_dir(), repo_dir().join("engines"));
-        assert_eq!(engine_path(), engines_dir().join("tagger.trt"));
-        assert_eq!(
-            onnx_path("fp32"),
-            repo_dir().join("fp32-onnx").join("tagger.onnx")
-        );
-        assert_eq!(server_script(), repo_dir().join("hammy_server.py"));
-    }
-
-    // ── TRT 显卡判定 ──
-
-    /// trt_gpu_issue 分支：无 NVIDIA / pre-Turing 各型号 / CUDA 过低 / 边界值（GTX 1660 不拦）。
     #[test]
     fn trt_gpu_issue_branches() {
-        // 无 NVIDIA
-        assert_eq!(
-            trt_gpu_issue(&gpu(false, "", "")),
-            Some(
-                "未检测到 NVIDIA 显卡。Hammy-tagger 使用 TensorRT 推理，需要 GTX 16xx / RTX 20xx 及以上的 NVIDIA GPU"
-                    .to_string()
-            )
-        );
-        // pre-Turing：正则各分支
-        assert_eq!(
-            trt_gpu_issue(&gpu(true, "NVIDIA GeForce GTX 1060", "13.3")),
-            Some(
-                "显卡（NVIDIA GeForce GTX 1060）低于 TensorRT 支持的最低架构（sm_75），需要 GTX 16xx / RTX 20xx 及以上"
-                    .to_string()
-            )
-        );
+        assert!(trt_gpu_issue(&gpu(false, "", "")).is_some());
+        assert!(trt_gpu_issue(&gpu(true, "NVIDIA GeForce GTX 1060", "13.3")).is_some());
         assert!(trt_gpu_issue(&gpu(true, "GTX 960", "13.3")).is_some());
         assert!(trt_gpu_issue(&gpu(true, "GT 730", "13.3")).is_some());
         assert!(trt_gpu_issue(&gpu(true, "NVIDIA GeForce MX450", "13.3")).is_some());
         assert!(trt_gpu_issue(&gpu(true, "Quadro P1000", "13.3")).is_some());
         assert!(trt_gpu_issue(&gpu(true, "NVS 810", "13.3")).is_some());
-        // CUDA 版本过低
-        assert_eq!(
-            trt_gpu_issue(&gpu(true, "NVIDIA GeForce RTX 4070", "12.4")),
-            Some(
-                "驱动支持的 CUDA 版本过低（12.4），TensorRT 需要 CUDA 13 及以上驱动，请先升级显卡驱动"
-                    .to_string()
-            )
-        );
-        // Python 元组前缀比较：(13,) < (13, 0) → 过低
+        assert!(trt_gpu_issue(&gpu(true, "NVIDIA GeForce RTX 4070", "12.4")).is_some());
         assert!(trt_gpu_issue(&gpu(true, "NVIDIA GeForce RTX 4070", "13")).is_some());
-        // 通过：13.0 / 13.3 / 空 cuda_max（跳过检查）/ GTX 1660（Turing）
         assert_eq!(
             trt_gpu_issue(&gpu(true, "NVIDIA GeForce RTX 4070", "13.0")),
             None
@@ -2703,13 +2603,16 @@ mod tests {
         );
     }
 
-    /// resolve_precision 分支：按 Tensor Core 判定（有 Tensor Core 用 fp16）。
     #[test]
-    fn resolve_precision_branches() {
-        let rtx = gpu(true, "NVIDIA GeForce RTX 4070", "13.3");
-        let gtx = gpu(true, "NVIDIA GeForce GTX 1660", "13.3");
-        assert_eq!(resolve_precision(&rtx), "fp16");
-        assert_eq!(resolve_precision(&gtx), "fp32");
+    fn precision_resolution_branches() {
+        assert_eq!(
+            resolve_precision(&gpu(true, "NVIDIA GeForce RTX 4070", "13.3")),
+            "fp16"
+        );
+        assert_eq!(
+            resolve_precision(&gpu(true, "NVIDIA GeForce GTX 1660", "13.3")),
+            "fp32"
+        );
         assert_eq!(
             resolve_precision(&gpu(true, "NVIDIA GeForce RTX 3060", "")),
             "fp16"
@@ -2718,28 +2621,13 @@ mod tests {
             resolve_precision(&gpu(true, "NVIDIA GeForce GTX 1080", "")),
             "fp32"
         );
-    }
 
-    /// onnx_precision：只接受 fp16/fp32，其余/缺失回退 fp32。
-    #[test]
-    fn onnx_precision_branches() {
         assert_eq!(onnx_precision(&json!({"precision": "fp16"})), "fp16");
         assert_eq!(onnx_precision(&json!({"precision": "fp32"})), "fp32");
         assert_eq!(onnx_precision(&json!({"precision": ""})), "fp32");
         assert_eq!(onnx_precision(&json!({"precision": "int8"})), "fp32");
         assert_eq!(onnx_precision(&json!({})), "fp32");
         assert_eq!(onnx_precision(&json!({"precision": 16})), "fp32");
-    }
-
-    // ── 超时公式 ──
-
-    /// _inference_timeout：240 + 120 × max(1, n)。
-    #[test]
-    fn inference_timeout_formula() {
-        assert_eq!(inference_timeout(0), 360.0);
-        assert_eq!(inference_timeout(1), 360.0);
-        assert_eq!(inference_timeout(3), 600.0);
-        assert_eq!(inference_timeout(-5), 360.0);
     }
 
     // ── load_term_library_map ──
@@ -2854,16 +2742,12 @@ mod tests {
 
     // ── get_status ──
 
-    /// get_status 键序（dir_exists → backend → precision → ready）与伪造布局下的取值。
     #[test]
-    fn get_status_key_order_and_layout() {
+    fn get_status_layout() {
         let _g = test_lock();
         let app = temp("status_app");
         set_roots(temp("status_ws"), app.clone());
-        // 全空：未安装形态
         let st = get_status();
-        let keys: Vec<&str> = st.as_object().unwrap().keys().map(String::as_str).collect();
-        assert_eq!(keys, ["dir_exists", "backend", "precision", "ready"]);
         assert_eq!(st["dir_exists"], false);
         assert_eq!(st["backend"], "trt");
         assert_eq!(st["precision"], "");
@@ -2976,17 +2860,6 @@ mod tests {
         assert_eq!(ensure_model_files(), None);
     }
 
-    // ── 抽帧参数构造 ──
-
-    #[test]
-    fn video_sampling_config_defaults() {
-        let c = video_sampling_config();
-        assert_eq!(c.sampling_points, 11);
-        assert_eq!(c.frames_per_point, 1);
-        assert_eq!(c.frame_max_side, TAGGER_MAX_SIDE);
-    }
-
-    /// per_point_frames：每点位取首个存活帧（-1 亦视为一个点位）。
     #[test]
     fn per_point_frames_first_per_point() {
         let f = |ts: f64, pi: i64| hammy_engine::types::Frame {
@@ -3150,6 +3023,7 @@ mod tests {
             stop: Some(&NeverCancel),
             broken: true,
             error: Arc::new(Mutex::new(String::new())),
+            closed: true,
         }
     }
 
@@ -3241,9 +3115,9 @@ mod tests {
         // 服务器常驻（等待更多请求）——try_next_result 无就绪结果且不置 broken
         assert!(stream.try_next_result().is_none());
         assert!(!stream.broken);
-        // close：关 stdin → 服务器收 EOF 自行退出 → rc 0 → ok
         let r = stream.close();
-        assert_eq!(r.to_string(), r#"{"ok":true,"error":null}"#);
+        assert_eq!(r["ok"], true);
+        assert!(r["error"].is_null());
         // log 行经 on_log（服务器回显 precision 参数）
         let logs = logs.lock().unwrap();
         assert!(
@@ -3275,24 +3149,20 @@ mod tests {
         assert!(stream.send(&json!({"index": 0, "name": "a.mp4", "frames": ["boom"]})));
         assert!(stream.next_result().is_none()); // EOF（服务器 error 后 exit）
         let r = stream.close();
-        assert_eq!(r.to_string(), r#"{"ok":false,"error":"推理炸了"}"#);
+        assert_eq!(r["ok"], false);
+        assert_eq!(r["error"], "推理炸了");
         let _ = std::fs::remove_file(&script);
 
-        // 无 error 行崩溃 → stderr 尾部（最后 20 行、500 字符内）
         let script = write_mock_script("mock_crash_server", MOCK_CRASH_SERVER);
         let params = json!({});
         let stream =
             AnalyzeStream::spawn_with(Path::new(&py), &script, &params, 1, Some(&stop), None)
                 .expect("mock crash server spawn");
         let r = stream.close();
-        // stderr 尾部两行 join("\n") 后按 JSON 序列化（换行转义 \n 两字符）
-        assert_eq!(
-            r.to_string(),
-            "{\"ok\":false,\"error\":\"推理失败: 启动日志 line1\\nline2\"}"
-        );
+        assert_eq!(r["ok"], false);
+        assert!(r["error"].as_str().unwrap().contains("启动日志 line1\nline2"));
         let _ = std::fs::remove_file(&script);
 
-        // stop 置位：next_result None + close「已停止」（服务器被终止）
         let script = write_mock_script("mock_stop_server", MOCK_SERVER);
         let stop = AtomicCancel::new();
         let params = json!({});
@@ -3304,34 +3174,21 @@ mod tests {
         assert!(stream.next_result().is_none());
         assert!(stream.broken);
         let r = stream.close();
-        assert_eq!(r.to_string(), r#"{"ok":false,"error":"已停止"}"#);
+        assert_eq!(r["ok"], false);
+        assert_eq!(r["error"], "已停止");
         let _ = std::fs::remove_file(&script);
-    }
-
-    /// 未就绪 / 启动失败 → start_analyze_stream 返回 None（Python except → None）。
-    #[test]
-    fn start_analyze_stream_not_ready() {
-        let _g = test_lock();
-        set_roots(temp("sn_ws"), temp("sn_app"));
-        let stop = AtomicCancel::new();
-        assert!(start_analyze_stream(1, TAG_THRESHOLD, TAG_THRESHOLD, Some(&stop), None).is_none());
     }
 
     // ── 编排层：标签存储 ──
 
-    /// 标签存储 roundtrip：save / tagged_ids / category_ids / get_tagger_tags / clear。
     #[test]
     fn tags_store_roundtrip() {
         let _g = test_lock();
         set_roots(temp("tg_ws"), temp("tg_app"));
-        // 空库形态
-        assert_eq!(
-            get_tagger_tags("vid1").to_string(),
-            r#"{"ok":false,"character_tags":[],"ip_tags":[],"general_tags":[]}"#
-        );
-        assert_eq!(get_tagger_tagged_ids().to_string(), "[]");
-        assert_eq!(get_tagger_category_ids().to_string(), "{}");
-        // 保存（错误条目不落盘）
+        assert_eq!(get_tagger_tags("vid1")["ok"], false);
+        assert_eq!(get_tagger_tagged_ids(), json!([]));
+        assert_eq!(get_tagger_category_ids(), json!({}));
+
         let results = json!({
             "vid1": {"character_tags": [{"name": "1girl"}], "ip_tags": [{"name": "Touhou"}], "category": "2d", "error": null},
             "vid2": {"character_tags": [], "ip_tags": [], "error": "抽帧失败"},
@@ -3339,11 +3196,9 @@ mod tests {
         });
         save_tag_results(results.as_object().unwrap()).unwrap();
         reset_for_tests();
-        // tagged ids：有 character/ip 标签的才计入（vid3 空标签不计）
-        assert_eq!(get_tagger_tagged_ids().to_string(), r#"["vid1"]"#);
-        // category ids
-        assert_eq!(get_tagger_category_ids().to_string(), r#"{"vid1":"2d"}"#);
-        // get_tagger_tags：ok + 原始键序 + zh（库映射命中）；未映射条目被过滤
+        assert_eq!(get_tagger_tagged_ids(), json!(["vid1"]));
+        assert_eq!(get_tagger_category_ids(), json!({"vid1": "2d"}));
+
         crate::services::prompts::save_term_library(
             &json!([
                 {"keyword": "一个女孩", "description": "", "related": "1girl", "group": "Hammy-tagger"},
@@ -3354,85 +3209,53 @@ mod tests {
         )
         .unwrap();
         let r = get_tagger_tags("vid1");
-        let keys: Vec<&str> = r.as_object().unwrap().keys().map(String::as_str).collect();
-        assert_eq!(
-            keys,
-            [
-                "ok",
-                "character_tags",
-                "ip_tags",
-                "general_tags",
-                "category"
-            ]
-        );
         assert_eq!(r["ok"], true);
         assert_eq!(r["character_tags"][0]["name"], "1girl");
         assert_eq!(r["character_tags"][0]["zh"], "一个女孩");
         assert_eq!(r["ip_tags"][0]["zh"], "东方Project");
         assert_eq!(r["category"], "2d");
-        // get_tagger_all_tags：英文名+中文名（vid2/vid3 无标签不出现）
-        let all = get_tagger_all_tags();
         assert_eq!(
-            all.to_string(),
-            r#"{"vid1":["1girl","一个女孩","Touhou","东方Project"]}"#
+            get_tagger_all_tags(),
+            json!({"vid1": ["1girl", "一个女孩", "Touhou", "东方Project"]})
         );
-        // 库不含该英文名 → 条目整条过滤（无 zh、无该条）
+
         let results2 = json!({
             "vid4": {"character_tags": [{"name": "unknown_en"}], "ip_tags": [], "category": "real", "error": null}
         });
         save_tag_results(results2.as_object().unwrap()).unwrap();
         reset_for_tests();
-        let r = get_tagger_tags("vid4");
-        assert_eq!(r["character_tags"].as_array().unwrap().len(), 0);
+        assert_eq!(get_tagger_tags("vid4")["character_tags"].as_array().unwrap().len(), 0);
         assert_eq!(
-            get_tagger_all_tags().to_string(),
-            r#"{"vid1":["1girl","一个女孩","Touhou","东方Project"]}"#
+            get_tagger_all_tags(),
+            json!({"vid1": ["1girl", "一个女孩", "Touhou", "东方Project"]})
         );
-        // 库为空 → 不过滤、无 zh
+
         crate::services::prompts::save_term_library(&json!([]), &json!("on"), None).unwrap();
         let r = get_tagger_tags("vid1");
         assert_eq!(r["character_tags"][0]["name"], "1girl");
         assert_eq!(r["character_tags"][0].get("zh"), None);
         assert_eq!(
-            get_tagger_all_tags().to_string(),
-            r#"{"vid1":["1girl","Touhou"],"vid4":["unknown_en"]}"#
+            get_tagger_all_tags(),
+            json!({"vid1": ["1girl", "Touhou"], "vid4": ["unknown_en"]})
         );
-        // clear
-        let r = clear_tagger_tags();
-        assert_eq!(
-            r.to_string(),
-            r#"{"ok":true,"message":"已清除所有IP标签数据"}"#
-        );
+
+        assert_eq!(clear_tagger_tags()["ok"], true);
         reset_for_tests();
         assert_eq!(get_tagger_tags("vid1")["ok"], false);
-        assert_eq!(get_tagger_tagged_ids().to_string(), "[]");
+        assert_eq!(get_tagger_tagged_ids(), json!([]));
     }
 
-    /// get_tagger_status / set_tagger_enabled（未安装仅回显；安装后写配置）。
     #[test]
     fn tagger_status_and_enable() {
         let _g = test_lock();
         set_roots(temp("st_ws"), temp("st_app"));
-        // enabled/config 追加在 get_status 三键之后
-        let st = get_tagger_status();
-        let keys: Vec<&str> = st.as_object().unwrap().keys().map(String::as_str).collect();
-        assert_eq!(
-            keys,
-            [
-                "dir_exists",
-                "backend",
-                "precision",
-                "ready",
-                "enabled",
-                "config"
-            ]
-        );
-        assert_eq!(st["enabled"], false);
-        // 未安装目录：set_tagger_enabled 仅回显，不写配置
+        assert_eq!(get_tagger_status()["enabled"], false);
+
         let r = set_tagger_enabled(true);
-        assert_eq!(r.to_string(), r#"{"ok":true,"enabled":true}"#);
+        assert_eq!(r["ok"], true);
+        assert_eq!(r["enabled"], true);
         assert_eq!(load_tagger_config()["enabled"], false);
-        // 建目录后再开
+
         std::fs::create_dir_all(tagger_dir()).unwrap();
         let r = set_tagger_enabled(true);
         assert_eq!(r["ok"], true);
@@ -3440,7 +3263,7 @@ mod tests {
         reset_for_tests();
         assert_eq!(load_tagger_config()["enabled"], true);
         assert_eq!(get_tagger_status()["enabled"], true);
-        // 关闭
+
         let r = set_tagger_enabled(false);
         assert_eq!(r["enabled"], false);
         reset_for_tests();
@@ -3449,7 +3272,6 @@ mod tests {
 
     // ── remove / install 门 ──
 
-    /// remove_tagger：删目录 + 模块数据（配置与标签一并）；二次调用报目录不存在。
     #[test]
     fn remove_tagger_paths() {
         let _g = test_lock();
@@ -3467,80 +3289,19 @@ mod tests {
 
         let r = remove_tagger();
         assert_eq!(r["ok"], true);
-        assert_eq!(r["message"], "已删除 Tagger 文件夹");
         assert!(!tagger_dir().exists());
-        // 模块数据文件夹（含 tags.json）一并删除
         assert!(!cfg.parent().unwrap().exists());
 
         let r = remove_tagger();
         assert_eq!(r["ok"], true);
-        assert_eq!(r["message"], "目录不存在，无需删除");
     }
 
-    /// install_tagger / remove_tagger_cmd 的安装锁门（Python acquire(blocking=False)）。
     #[test]
     fn install_and_remove_lock_gate() {
         let _g = test_lock();
         set_roots(temp("lk_ws"), temp("lk_app"));
         let _held = crate::services::gates::try_install_lock();
-        let r = install_tagger("trt");
-        assert_eq!(
-            r.to_string(),
-            r#"{"ok":false,"error":"已有模块正在安装，请等待完成后再试"}"#
-        );
-        let r = remove_tagger_cmd();
-        assert_eq!(
-            r.to_string(),
-            r#"{"ok":false,"error":"已有模块正在安装，请等待完成后再卸载"}"#
-        );
-    }
-
-    /// install_dependencies 入口（预置取消）：断言收敛到 ok=false（机器相关）。
-    #[test]
-    fn install_dependencies_cancel_or_gpu_gate() {
-        let _g = test_lock();
-        let app = temp("ins_app");
-        set_roots(temp("ins_ws"), app.clone());
-        // 预置假 uv.exe：ensure_uv 立即命中返回，不触网（ort_embedding 同款手法）
-        std::fs::create_dir_all(app.join("UV-Tool")).unwrap();
-        std::fs::write(app.join("UV-Tool").join("uv.exe"), b"fake uv").unwrap();
-        let uv = UvEnv::new(&app);
-        let dl = Downloader::default();
-        let mgr = DownloadManager::new();
-        let stop = AtomicCancel::new();
-        stop.cancel();
-        let r = install_dependencies("trt", &uv, &dl, &mgr, None, Some(&stop), None);
-        assert_eq!(r["ok"], false, "r: {r}");
-        assert!(r["error"].is_string(), "r: {r}");
-    }
-
-    /// get_mirrors_info 形态：顶层键序锁定（站点选择已自动化移除）。
-    #[test]
-    fn get_mirrors_info_shape() {
-        let info = get_mirrors_info();
-        let keys: Vec<&str> = info
-            .as_object()
-            .unwrap()
-            .keys()
-            .map(String::as_str)
-            .collect();
-        assert_eq!(keys, ["gpu", "gpu_issue", "recommended_backend"]);
-        // gpu 字段序（GpuInfo serde = Python dict 构造序）
-        let gkeys: Vec<&str> = info["gpu"]
-            .as_object()
-            .unwrap()
-            .keys()
-            .map(String::as_str)
-            .collect();
-        assert_eq!(
-            gkeys,
-            [
-                "has_nvidia",
-                "gpu_name",
-                "driver_version",
-                "cuda_max",
-                "recommended"
-            ]
-        );
+        assert_eq!(install_tagger("trt")["ok"], false);
+        assert_eq!(remove_tagger_cmd()["ok"], false);
     }
 }

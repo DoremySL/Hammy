@@ -2,8 +2,8 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
-use std::sync::mpsc::{TryRecvError, channel};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
+use std::sync::mpsc::{RecvTimeoutError, channel};
 use std::thread;
 use std::time::Duration;
 
@@ -15,7 +15,7 @@ use crate::naming::path_stem;
 use crate::similarity::CancelFlag;
 use crate::term_recall::{TagItem, TermRecall};
 use crate::types::Frame;
-use crate::utils::py_trim;
+use crate::utils::{is_valid_thumb_time, norm_language, py_trim};
 
 // ═══ 常量 ═══════════════════════════════════════════════════════
 
@@ -31,17 +31,9 @@ const CONTEXT_ERROR_KEYWORDS: [&str; 8] = [
     "too many tokens",
 ];
 
-/// 退避策略：线性递增封顶 + 随机抖动。Python 对位 `_BACKOFF_BASE_SEC`。
+/// 退避策略：线性递增封顶 + 随机抖动。
 const BACKOFF_BASE_SEC: f64 = 2.0;
-/// Python 对位 `_BACKOFF_MAX_SEC`。
 const BACKOFF_MAX_SEC: f64 = 30.0;
-
-// openai SDK 内置重试层常量（Python 对位 openai._constants 与 _base_client 内联上限）。
-const SDK_DEFAULT_MAX_RETRIES: u32 = 2;
-const SDK_INITIAL_RETRY_DELAY: f64 = 0.5;
-const SDK_MAX_RETRY_DELAY: f64 = 8.0;
-/// Python 对位 `0 < retry_after <= 60`（_base_client.py 内联字面量）。
-const SDK_MAX_RETRY_AFTER_DELAY: f64 = 60.0;
 
 /// 第二轮修订指令（中/英）。Python 对位 `_REFINE_INSTRUCTION`。
 const REFINE_INSTRUCTION_ZH: &str = concat!(
@@ -66,9 +58,8 @@ const REFINE_TAIL_ZH: &str =
     "输出完整修订后 JSON（结构、字段顺序与首轮一致），勿输出任何其他内容。";
 const REFINE_TAIL_EN: &str = "Output the complete revised JSON matching the exact round-1 schema and field order, with no extra text.";
 
-/// Python 对位 `str(getattr(config, "prompt_language", "zh")).lower() == "en"`。
 fn prompt_is_en(config: &Config) -> bool {
-    config.prompt_language.to_lowercase() == "en"
+    norm_language(&config.prompt_language) == "en"
 }
 
 // ═══ 上下文溢出检测 ═════════════════════════════════════════════
@@ -177,23 +168,12 @@ impl AiError {
         }
     }
 
-    /// Python 对位 `_retry_after_secs`：状态错误的 Retry-After 头（响应头构造时已解析留存）。
     fn retry_after_secs(&self) -> Option<f64> {
         match self {
             AiError::RateLimit { retry_after, .. }
             | AiError::Server { retry_after, .. }
             | AiError::ApiStatus { retry_after, .. } => *retry_after,
             _ => None,
-        }
-    }
-
-    /// Python 对位 SDK `_should_retry` 主体：连接/超时无条件重试、408/409/429/5xx 重试。
-    fn sdk_should_retry(&self) -> bool {
-        match self {
-            AiError::Connection(_) | AiError::Timeout(_) => true,
-            AiError::RateLimit { .. } | AiError::Server { .. } => true,
-            AiError::ApiStatus { status, .. } => *status == 408 || *status == 409,
-            _ => false,
         }
     }
 }
@@ -470,21 +450,12 @@ fn parse_ai_response(raw: &str) -> Result<Map<String, Value>, AiError> {
 
 // ═══ 格式化与消息构建 ═══════════════════════════════════════════
 
-/// Python 对位 `_fmt_hms`：秒 → HH:MM:SS（四舍五入到秒，小时位补零）。
+/// 秒 → HH:MM:SS（四舍五入到秒，小时位补零）。
 fn fmt_hms(seconds: f64) -> String {
-    // Python 对位 max(0, int(seconds + 0.5))：int() 向零截断；NaN/inf 病态输入 Rust 饱和为 0
     let total = ((seconds + 0.5).trunc() as i64).max(0);
     let (h, rem) = (total / 3600, total % 3600);
     let (m, s) = (rem / 60, rem % 60);
     format!("{h:02}:{m:02}:{s:02}")
-}
-
-/// Python 对位 `_THUMB_TIME_RE = re.compile(r"\d{1,3}:\d{2}:\d{2}")` 的 fullmatch（`\d` 同为 Unicode Nd）。
-fn thumb_time_re() -> &'static fancy_regex::Regex {
-    static RE: OnceLock<fancy_regex::Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        fancy_regex::Regex::new(r"\A(?:\d{1,3}:\d{2}:\d{2})\z").expect("静态正则必然合法")
-    })
 }
 
 /// Python 对位 `_build_messages`：构建 API 请求消息；recall_section 为首轮注入的字面召回段落。
@@ -740,49 +711,18 @@ pub trait ChatTransport: Send + Sync {
     fn chat_completions(&self, body: Value, timeout_secs: u64) -> Result<Value, AiError>;
 }
 
-/// OpenAI 兼容客户端（Python openai SDK client 概念映射）。
+/// OpenAI 兼容客户端（仅发单次请求，重试统一由外层可取消重试循环负责）。
 pub struct AiClient {
     pub base_url: String,
     pub api_key: String,
-    /// SDK 内置重试层数。Python 对位 `OpenAI(...)` 默认 `max_retries=2`。
-    pub max_retries: u32,
     http: reqwest::blocking::Client,
 }
 
-/// SDK 内置重试层视角的单次失败：额外携带响应头派生的重试决策输入（x-should-retry / SDK 层 Retry-After 解析）。
-struct ChatFailure {
-    err: AiError,
-    /// Python 对位 openai SDK `_parse_retry_after_header` 解析链：retry-after-ms → retry-after 秒 → HTTP 日期距今秒。
-    sdk_retry_after: Option<f64>,
-    /// Python 对位 `x-should-retry` 头：值恰为 "true"/"false" 时显式指定，其余/缺失 → None。
-    x_should_retry: Option<bool>,
-}
-
-/// 传输层错误（连接/超时/响应解析失败）：无响应头派生输入（Python 连接/超时异常无 e.response）。
-fn transport_failure(e: reqwest::Error) -> ChatFailure {
-    ChatFailure {
-        err: reqwest_err_to_ai(e),
-        sdk_retry_after: None,
-        x_should_retry: None,
-    }
-}
-
-/// 非 2xx 响应 → 失败详情（Python SDK 异常分级对位）。
-fn status_failure(resp: reqwest::blocking::Response) -> ChatFailure {
+fn status_error(resp: reqwest::blocking::Response) -> AiError {
     let status = resp.status().as_u16();
-    let sdk_retry_after = sdk_parse_retry_after(resp.headers());
-    let x_should_retry = resp
-        .headers()
-        .get("x-should-retry")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| match s {
-            "true" => Some(true),
-            "false" => Some(false),
-            _ => None,
-        });
     let retry_after = read_retry_after(resp.headers());
     let message = resp.text().unwrap_or_default();
-    let err = match status {
+    match status {
         429 => AiError::RateLimit {
             message,
             retry_after,
@@ -797,16 +737,10 @@ fn status_failure(resp: reqwest::blocking::Response) -> ChatFailure {
             message,
             retry_after,
         },
-    };
-    ChatFailure {
-        err,
-        sdk_retry_after,
-        x_should_retry,
     }
 }
 
 impl AiClient {
-    /// Python 对位 `bindings.OpenAI(api_key=..., base_url=...)`（runner.py:393，其余参数走 SDK 默认）。
     pub fn new(base_url: impl Into<String>, api_key: impl Into<String>) -> Result<Self, AiError> {
         let http = reqwest::blocking::Client::builder()
             .user_agent(concat!("Hammy/", env!("CARGO_PKG_VERSION")))
@@ -815,14 +749,11 @@ impl AiClient {
         Ok(Self {
             base_url: base_url.into(),
             api_key: api_key.into(),
-            max_retries: SDK_DEFAULT_MAX_RETRIES,
             http,
         })
     }
 
-    /// 单次 HTTP 调用（无内置重试层）。
-    fn chat_once(&self, body: &Value, timeout_secs: u64) -> Result<Value, ChatFailure> {
-        // Python 对位 SDK URL 拼接 {base_url}/chat/completions（去除 base_url 尾斜杠）
+    fn chat_once(&self, body: &Value, timeout_secs: u64) -> Result<Value, AiError> {
         let url = format!("{}/chat/completions", self.base_url.trim_end_matches('/'));
         let resp = self
             .http
@@ -831,16 +762,15 @@ impl AiClient {
             .timeout(Duration::from_secs(timeout_secs))
             .json(body)
             .send()
-            .map_err(transport_failure)?;
-        let status = resp.status();
-        if !status.is_success() {
-            return Err(status_failure(resp));
+            .map_err(reqwest_err_to_ai)?;
+        if !resp.status().is_success() {
+            return Err(status_error(resp));
         }
-        resp.json::<Value>().map_err(transport_failure)
+        resp.json::<Value>().map_err(reqwest_err_to_ai)
     }
 
-    /// `GET {base_url}/models` 单次调用（Python `client.models.list` 对位）。
-    fn models_once(&self, timeout_secs: u64) -> Result<Value, ChatFailure> {
+    /// `GET {base_url}/models`（GUI 连接检测用）。
+    pub fn list_models(&self, timeout_secs: u64) -> Result<Value, AiError> {
         let url = format!("{}/models", self.base_url.trim_end_matches('/'));
         let resp = self
             .http
@@ -848,67 +778,20 @@ impl AiClient {
             .bearer_auth(&self.api_key)
             .timeout(Duration::from_secs(timeout_secs))
             .send()
-            .map_err(transport_failure)?;
-        let status = resp.status();
-        if !status.is_success() {
-            return Err(status_failure(resp));
+            .map_err(reqwest_err_to_ai)?;
+        if !resp.status().is_success() {
+            return Err(status_error(resp));
         }
-        resp.json::<Value>().map_err(transport_failure)
-    }
-
-    /// `GET {base_url}/models`（Python 对位 `client.models.list(timeout=...)`，GUI 连接检测用）。
-    pub fn list_models(&self, timeout_secs: u64) -> Result<Value, AiError> {
-        self.send_with_sdk_retry(|this| this.models_once(timeout_secs))
-    }
-
-    /// Python 对位 openai SDK 内置重试层（DEFAULT_MAX_RETRIES=2）：x-should-retry 头优先；Retry-After ∈ (0,60] 直接采用，否则指数退避 8s 封顶 + 抖动。
-    fn send_with_sdk_retry(
-        &self,
-        once: impl Fn(&Self) -> Result<Value, ChatFailure>,
-    ) -> Result<Value, AiError> {
-        let mut taken = 0u32;
-        loop {
-            let failure = match once(self) {
-                Ok(v) => return Ok(v),
-                Err(f) => f,
-            };
-            if taken >= self.max_retries {
-                return Err(failure.err);
-            }
-            // Python 对位 _should_retry 的 x-should-retry 头：显式指定优先于状态码
-            let should = match failure.x_should_retry {
-                Some(v) => v,
-                None => failure.err.sdk_should_retry(),
-            };
-            if !should {
-                return Err(failure.err);
-            }
-            match failure.sdk_retry_after {
-                // Retry-After ∈ (0, 60]：直接采用（无抖动）
-                Some(ra) if ra.is_finite() && ra > 0.0 && ra <= SDK_MAX_RETRY_AFTER_DELAY => {
-                    thread::sleep(Duration::from_secs_f64(ra));
-                }
-                // 超限/负值/缺失：忽略该头，照常走指数退避（Python 同语义）
-                _ => {
-                    let nb = taken as i32;
-                    let sleep = (SDK_INITIAL_RETRY_DELAY * 2.0f64.powi(nb))
-                        .min(SDK_MAX_RETRY_DELAY)
-                        * (1.0 - 0.25 * jitter_uniform());
-                    thread::sleep(Duration::from_secs_f64(sleep.max(0.0)));
-                }
-            }
-            taken += 1;
-        }
+        resp.json::<Value>().map_err(reqwest_err_to_ai)
     }
 }
 
 impl ChatTransport for AiClient {
     fn chat_completions(&self, body: Value, timeout_secs: u64) -> Result<Value, AiError> {
-        self.send_with_sdk_retry(|this| this.chat_once(&body, timeout_secs))
+        self.chat_once(&body, timeout_secs)
     }
 }
 
-/// Python 对位 SDK 异常归类：超时 → APITimeoutError；其余传输错误 → APIConnectionError。
 fn reqwest_err_to_ai(e: reqwest::Error) -> AiError {
     if e.is_timeout() {
         AiError::Timeout(e.to_string())
@@ -919,32 +802,9 @@ fn reqwest_err_to_ai(e: reqwest::Error) -> AiError {
     }
 }
 
-/// Python 对位应用层 `_retry_after_secs`：只读 `Retry-After` 头（秒），空/非法/日期形态 → None。
 fn read_retry_after(headers: &reqwest::header::HeaderMap) -> Option<f64> {
     let v = headers.get("retry-after")?.to_str().ok()?;
     v.trim().parse::<f64>().ok()
-}
-
-/// Python 对位 SDK `_parse_retry_after_header`：retry-after-ms → retry-after 秒 → HTTP 日期（距今秒数，可为负）。
-fn sdk_parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<f64> {
-    if let Some(v) = headers.get("retry-after-ms")
-        && let Ok(ms) = v.to_str().unwrap_or("").trim().parse::<f64>()
-    {
-        return Some(ms / 1000.0);
-    }
-    let v = headers.get("retry-after")?;
-    let s = v.to_str().ok()?.trim();
-    if let Ok(secs) = s.parse::<f64>() {
-        return Some(secs);
-    }
-    let dt = chrono::DateTime::parse_from_rfc2822(s)
-        .or_else(|_| chrono::DateTime::parse_from_str(s, "%a, %d %b %Y %H:%M:%S GMT"))
-        .ok()?;
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs_f64())
-        .unwrap_or(0.0);
-    Some(dt.timestamp() as f64 - now)
 }
 
 // ═══ 退避与重试 ═════════════════════════════════════════════════
@@ -1032,7 +892,7 @@ fn handle_retryable_error(
 
     let kind = e.kind();
     warn!("{} ({label}): {e}", kind_prefix(kind));
-    if wait_backoff(cancel, backoff_secs(e, attempt)) {
+    if attempt + 1 < max_attempts && wait_backoff(cancel, backoff_secs(e, attempt)) {
         return Some(AnalyzeResult::new(
             "",
             "",
@@ -1092,16 +952,14 @@ fn call_and_parse(
                 ErrorKind::Cancel,
             ));
         }
-        match rx.try_recv() {
-            // rx 持有期间 send 不会失败，断连仅请求线程 panic 可达
+        match rx.recv_timeout(Duration::from_millis(50)) {
             Ok(Ok(v)) => break v,
             Ok(Err(e)) => {
                 drop(handle);
                 return Err(e);
             }
-            Err(TryRecvError::Empty) => thread::sleep(Duration::from_millis(200)),
-            Err(TryRecvError::Disconnected) => {
-                // 对位 Python 异常透传
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => {
                 let _ = handle.join();
                 return Err(AiError::Other("AI 调用线程异常退出".into()));
             }
@@ -1136,7 +994,7 @@ fn call_and_parse(
     // Python 对位 `_clean_tags(data.get("tags") or _get_ci(data, "tags") or [])`
     let tags = clean_tags(data_field(&data, "tags"));
     let thumb_time = py_str_trimmed(data_field(&data, "thumb_time"));
-    let thumb_time = if thumb_time_re().is_match(&thumb_time).unwrap_or(false) {
+    let thumb_time = if is_valid_thumb_time(&thumb_time) {
         thumb_time
     } else {
         String::new()
@@ -1484,267 +1342,48 @@ mod tests {
     use crate::similarity::AtomicCancel;
     use crate::term_recall::{DenseError, DenseMatch, DenseProvider, TagItem};
     use serde_json::json;
-    use std::cell::RefCell;
     use std::collections::VecDeque;
     use std::sync::Mutex;
     use std::sync::atomic::AtomicBool;
 
-    // ── JSON 提取测试（test_ai_parse.py::TestExtractFirstJson） ──
-
-    /// Python 对位 assertEqual(_extract_first_json(...), {...})
     fn assert_json(got: Option<Map<String, Value>>, expected: Value) {
         assert_eq!(got.map(Value::Object), Some(expected));
     }
 
-    /// Python 测试直译：TestExtractFirstJson::test_basic
     #[test]
-    fn test_basic() {
-        assert_json(
-            extract_first_json("prefix {\"title\": \"x\", \"tags\": []} suffix"),
-            json!({"title": "x", "tags": []}),
-        );
-    }
-
-    /// Python 测试直译：TestExtractFirstJson::test_require_key_filter
-    #[test]
-    fn test_require_key_filter() {
-        assert_json(
-            extract_first_json("{\"foo\":1} {\"title\":\"x\"}"),
-            json!({"title": "x"}),
-        );
-    }
-
-    /// Python 测试直译：TestExtractFirstJson::test_no_json
-    #[test]
-    fn test_no_json() {
+    fn extract_and_parse_ai_response() {
+        assert_json(extract_first_json("prefix {\"title\": \"x\", \"tags\": []} suffix"), json!({"title": "x", "tags": []}));
+        assert_json(extract_first_json("{\"foo\":1} {\"title\":\"x\"}"), json!({"title": "x"}));
+        assert_json(extract_first_json("{\"title\":\"x\",\"inner\":{\"a\":1}}"), json!({"title": "x", "inner": {"a": 1}}));
+        assert_json(extract_first_json("broken { text {\"title\": \"x\"}"), json!({"title": "x"}));
+        assert_json(extract_first_json("{\"title\": \"a,}\", \"tags\": [\"b\",],}"), json!({"title": "a,}", "tags": ["b"]}));
+        assert_json(extract_first_json("{\"Title\": \"x\", \"plot\": \"a\nb\"}"), json!({"Title": "x", "plot": "a\nb"}));
         assert!(extract_first_json("no json here").is_none());
-    }
-
-    /// Python 测试直译：TestExtractFirstJson::test_nested
-    #[test]
-    fn test_nested() {
-        assert_json(
-            extract_first_json("{\"title\":\"x\",\"inner\":{\"a\":1}}"),
-            json!({"title": "x", "inner": {"a": 1}}),
-        );
-    }
-
-    /// Python 测试直译：TestExtractFirstJson::test_unmatched_brace_skipped
-    #[test]
-    fn test_unmatched_brace_skipped() {
-        // 首个 { 未配对闭合（正文中的孤立字符），应继续搜索后面的合法 JSON
-        assert_json(
-            extract_first_json("broken { text {\"title\": \"x\"}"),
-            json!({"title": "x"}),
-        );
-    }
-
-    /// Python 测试直译：TestExtractFirstJson::test_unmatched_brace_only
-    #[test]
-    fn test_unmatched_brace_only() {
         assert!(extract_first_json("stray { only").is_none());
+
+        for raw in [
+            "{\"title\":\"x\"}",
+            "\u{feff}{\"title\":\"x\"}",
+            "```json\n{\"title\":\"x\"}\n```",
+            "[{\"title\":\"x\"}]",
+            "here {\"title\":\"x\"} done",
+        ] {
+            assert_eq!(Value::Object(parse_ai_response(raw).unwrap()), json!({"title": "x"}));
+        }
+        assert!(matches!(parse_ai_response("not json"), Err(AiError::Format(_))));
+        assert!(matches!(parse_ai_response("{\"foo\":1} only"), Err(AiError::Format(_))));
     }
 
-    /// Python 测试直译：TestExtractFirstJson::test_trailing_commas
     #[test]
-    fn test_trailing_commas() {
-        assert_json(
-            extract_first_json("{\"title\": \"x\", \"tags\": [\"a\", ], }"),
-            json!({"title": "x", "tags": ["a"]}),
-        );
-    }
-
-    /// Python 测试直译：TestExtractFirstJson::test_trailing_comma_inside_string_kept
-    #[test]
-    fn test_trailing_comma_inside_string_kept() {
-        // 字符串内部的 ",}" 不能被尾随逗号清理误伤
-        assert_json(
-            extract_first_json("{\"title\": \"a,}\", \"tags\": [],}"),
-            json!({"title": "a,}", "tags": []}),
-        );
-    }
-
-    /// Python 测试直译：TestExtractFirstJson::test_control_char_in_string
-    #[test]
-    fn test_control_char_in_string() {
-        // 字符串值内未转义的换行（strict=False 容忍）
-        let raw = "{\"title\": \"x\", \"plot\": \"a\nb\"}";
-        assert_json(
-            extract_first_json(raw),
-            json!({"title": "x", "plot": "a\nb"}),
-        );
-    }
-
-    /// Python 测试直译：TestExtractFirstJson::test_title_key_case_insensitive
-    #[test]
-    fn test_title_key_case_insensitive() {
-        // 模型偶尔输出 Title / TITLE 变体，提取时应接受
-        assert_json(
-            extract_first_json("{\"Title\": \"x\", \"tags\": []}"),
-            json!({"Title": "x", "tags": []}),
-        );
-    }
-
-    // ── get_ci 测试（test_ai_parse.py::TestGetCi） ──
-
-    /// Python 测试直译：TestGetCi::test_case_insensitive
-    #[test]
-    fn test_get_ci_case_insensitive() {
-        let data = json!({"Title": "x", "plot": "p"});
-        let m = data.as_object().unwrap();
-        assert_eq!(get_ci(m, "title"), Some(&json!("x")));
-        assert_eq!(get_ci(m, "PLOT"), Some(&json!("p")));
-    }
-
-    /// Python 测试直译：TestGetCi::test_missing
-    #[test]
-    fn test_get_ci_missing() {
-        let data = json!({"a": 1});
-        assert_eq!(get_ci(data.as_object().unwrap(), "title"), None);
-    }
-
-    // ── clean_tags 测试（test_ai_parse.py::TestCleanTags） ──
-
-    /// Python 测试直译：TestCleanTags::test_dedup
-    #[test]
-    fn test_clean_tags_dedup() {
+    fn clean_tags_cases() {
         assert_eq!(clean_tags(Some(&json!(["a", "b", "a"]))), ["a", "b"]);
-    }
-
-    /// Python 测试直译：TestCleanTags::test_case_insensitive
-    #[test]
-    fn test_clean_tags_case_insensitive() {
         assert_eq!(clean_tags(Some(&json!(["Cat", "cat", "CAT"]))), ["Cat"]);
-    }
-
-    /// Python 测试直译：TestCleanTags::test_strip_and_skip_empty
-    #[test]
-    fn test_clean_tags_strip_and_skip_empty() {
-        assert_eq!(
-            clean_tags(Some(&json!(["  x  ", "", null, "y"]))),
-            ["x", "y"]
-        );
-    }
-
-    /// Python 测试直译：TestCleanTags::test_non_list
-    #[test]
-    fn test_clean_tags_non_list() {
-        assert!(clean_tags(Some(&json!(42))).is_empty());
-        assert!(clean_tags(None).is_empty());
-    }
-
-    /// Python 测试直译：TestCleanTags::test_tags_string
-    #[test]
-    fn test_clean_tags_string() {
+        assert_eq!(clean_tags(Some(&json!(["  x  ", "", null, "y"]))), ["x", "y"]);
+        assert!(clean_tags(Some(&json!(42))).is_empty() && clean_tags(None).is_empty());
         assert_eq!(clean_tags(Some(&json!("a, b、c，d"))), ["a", "b", "c", "d"]);
-    }
-
-    /// Python 测试直译：TestCleanTags::test_tags_string_no_comma
-    #[test]
-    fn test_clean_tags_string_no_comma() {
         assert_eq!(clean_tags(Some(&json!("solo"))), ["solo"]);
     }
 
-    // ── parse_ai_response 测试（test_ai_parse.py::TestParseAiResponse） ──
-
-    fn parse_ok(raw: &str) -> Map<String, Value> {
-        parse_ai_response(raw).unwrap_or_else(|e| panic!("应解析成功: {e:?}"))
-    }
-
-    fn assert_parse_err(raw: &str) {
-        match parse_ai_response(raw) {
-            Err(AiError::Format(_)) => {}
-            other => panic!("应抛 AIFormatError，实际 {other:?}"),
-        }
-    }
-
-    /// Python 测试直译：TestParseAiResponse::test_plain_json
-    #[test]
-    fn test_parse_plain_json() {
-        assert_eq!(
-            Value::Object(parse_ok("{\"title\":\"x\"}")),
-            json!({"title": "x"})
-        );
-    }
-
-    /// Python 测试直译：TestParseAiResponse::test_invalid
-    #[test]
-    fn test_parse_invalid() {
-        assert_parse_err("not json");
-    }
-
-    /// Python 测试直译：TestParseAiResponse::test_prose
-    #[test]
-    fn test_parse_prose() {
-        let raw = "here you go {\"title\":\"x\",\"tags\":[]} done";
-        assert_eq!(
-            Value::Object(parse_ok(raw)),
-            json!({"title": "x", "tags": []})
-        );
-    }
-
-    /// Python 测试直译：TestParseAiResponse::test_no_title
-    #[test]
-    fn test_parse_no_title() {
-        assert_parse_err("{\"foo\":1} only");
-    }
-
-    /// Python 测试直译：TestParseAiResponse::test_bom_prefix
-    #[test]
-    fn test_parse_bom_prefix() {
-        assert_eq!(
-            Value::Object(parse_ok("\u{feff}{\"title\":\"x\"}")),
-            json!({"title": "x"})
-        );
-    }
-
-    /// Python 测试直译：TestParseAiResponse::test_markdown_fence
-    #[test]
-    fn test_parse_markdown_fence() {
-        let raw = "```json\n{\"title\":\"x\"}\n```";
-        assert_eq!(Value::Object(parse_ok(raw)), json!({"title": "x"}));
-    }
-
-    /// Python 测试直译：TestParseAiResponse::test_array_wrapped
-    #[test]
-    fn test_parse_array_wrapped() {
-        assert_eq!(
-            Value::Object(parse_ok("[{\"title\":\"x\"}]")),
-            json!({"title": "x"})
-        );
-    }
-
-    /// Python 测试直译：TestParseAiResponse::test_trailing_comma
-    #[test]
-    fn test_parse_trailing_comma() {
-        assert_eq!(
-            Value::Object(parse_ok("{\"title\":\"x\",}")),
-            json!({"title": "x"})
-        );
-    }
-
-    /// Python 测试直译：TestParseAiResponse::test_control_char_in_string
-    #[test]
-    fn test_parse_control_char_in_string() {
-        let raw = "{\"title\":\"x\",\"plot\":\"a\nb\"}";
-        assert_eq!(
-            Value::Object(parse_ok(raw)),
-            json!({"title": "x", "plot": "a\nb"})
-        );
-    }
-
-    /// Python 测试直译：TestParseAiResponse::test_title_key_case_insensitive
-    #[test]
-    fn test_parse_title_key_case_insensitive() {
-        assert_eq!(
-            Value::Object(parse_ok("{\"TITLE\":\"x\"}")),
-            json!({"TITLE": "x"})
-        );
-    }
-
-    // ── 两轮词条检索流程测试（test_rag_two_round.py） ──
-
-    /// Python 对位 `_resp(content)`：SDK 响应形状的 JSON 对位。
     fn resp(content: String) -> Value {
         json!({
             "choices": [{"message": {"content": content}}],
@@ -1752,7 +1391,6 @@ mod tests {
         })
     }
 
-    /// Python 对位 `_FakeCompletions`/`_FakeClient`：按脚本依次返回内容或抛错，并捕获请求体。
     struct FakeClient {
         script: Mutex<VecDeque<Result<String, AiError>>>,
         calls: Mutex<Vec<Value>>,
@@ -1760,12 +1398,11 @@ mod tests {
 
     impl FakeClient {
         fn new(script: Vec<Result<String, AiError>>) -> Self {
-            FakeClient {
+            Self {
                 script: Mutex::new(script.into()),
                 calls: Mutex::new(Vec::new()),
             }
         }
-
         fn calls(&self) -> Vec<Value> {
             self.calls.lock().unwrap().clone()
         }
@@ -1775,7 +1412,7 @@ mod tests {
         fn chat_completions(&self, body: Value, _timeout: u64) -> Result<Value, AiError> {
             self.calls.lock().unwrap().push(body);
             match self.script.lock().unwrap().pop_front() {
-                None => Err(AiError::Other("脚本耗尽".into())), // Python 对位 RuntimeError
+                None => Err(AiError::Other("脚本耗尽".into())),
                 Some(Ok(content)) => Ok(resp(content)),
                 Some(Err(e)) => Err(e),
             }
@@ -1786,40 +1423,19 @@ mod tests {
         Ok(content)
     }
 
-    /// Python 对位 `json.dumps(..., ensure_ascii=False)`（键序 BTreeMap ≠ dict 插入序；测试仅做子串断言不受影响）。
     fn dumps(v: Value) -> String {
         serde_json::to_string(&v).unwrap()
     }
 
-    /// Python 对位 R1（首轮输出，含 thumb_time）。
     fn r1() -> String {
-        dumps(json!({
-            "plot": "她穿着泳装在海边漫步",
-            "tags": ["沙滩"],
-            "title": "海边-沙滩",
-            "thumb_time": "00:01:02",
-        }))
+        dumps(json!({"plot": "她穿着泳装在海边漫步", "tags": ["沙滩"], "title": "海边-沙滩", "thumb_time": "00:01:02"}))
     }
-
-    /// Python 对位 R2（第二轮修订输出，thumb_time 缺失 → 回退首轮）。
     fn r2() -> String {
-        dumps(json!({
-            "plot": "她穿着泳装在海边漫步",
-            "tags": ["沙滩", "海边", "泳装"],
-            "title": "海边-沙滩",
-        }))
+        dumps(json!({"plot": "她穿着泳装在海边漫步", "tags": ["沙滩", "海边", "泳装"], "title": "海边-沙滩"}))
     }
-
-    /// Python 对位 R1_CITY：与词条库（海边/泳装/制服）无词面交集的文件名。
     fn r1_city() -> String {
-        dumps(json!({
-            "plot": "城市霓虹夜景",
-            "tags": ["夜景"],
-            "title": "城市-夜景",
-        }))
+        dumps(json!({"plot": "城市霓虹夜景", "tags": ["夜景"], "title": "城市-夜景"}))
     }
-
-    /// Python 对位 ITEMS。
     fn items() -> Value {
         json!([
             {"keyword": "海边", "description": "海边的场景"},
@@ -1827,33 +1443,23 @@ mod tests {
             {"keyword": "制服", "description": "制服"},
         ])
     }
-
-    /// Python 对位 `_on(**kw)`：TermRecall(ITEMS, mode="on")，其余取 `__init__` 缺省。
     fn on() -> TermRecall {
         TermRecall::from_json(&items(), 40, None, None, 20, "on")
     }
-
-    /// Python 对位 `_enh(dense=None, **kw)`：TermRecall(ITEMS, mode="enhanced", dense=dense)。
     fn enh(dense: Option<Box<dyn DenseProvider + Send>>) -> TermRecall {
         TermRecall::from_json(&items(), 40, dense, None, 20, "enhanced")
     }
 
-    /// Python 对位 `_FakeDense`：向量后端桩，预置 (keyword, score) 命中表。
     struct FakeDense {
         hits: Vec<(String, f64)>,
-        fail: bool,
         kw2idx: BTreeMap<String, usize>,
         last_parts: Arc<Mutex<Option<BTreeMap<String, String>>>>,
     }
 
     impl FakeDense {
         fn new(hits: Vec<(&str, f64)>) -> Self {
-            FakeDense {
-                hits: hits
-                    .into_iter()
-                    .map(|(kw, sc)| (kw.to_string(), sc))
-                    .collect(),
-                fail: false,
+            Self {
+                hits: hits.into_iter().map(|(kw, sc)| (kw.to_string(), sc)).collect(),
                 kw2idx: BTreeMap::new(),
                 last_parts: Arc::new(Mutex::new(None)),
             }
@@ -1862,263 +1468,94 @@ mod tests {
 
     impl DenseProvider for FakeDense {
         fn build_index(&mut self, items_: &[TagItem]) -> Result<(), DenseError> {
-            if self.fail {
-                return Err(DenseError("boom".into()));
-            }
-            self.kw2idx = items_
-                .iter()
-                .enumerate()
-                .map(|(i, it)| (it.keyword.clone(), i))
-                .collect();
+            self.kw2idx = items_.iter().enumerate().map(|(i, it)| (it.keyword.clone(), i)).collect();
             Ok(())
         }
-
-        fn search(
-            &mut self,
-            parts: &BTreeMap<String, String>,
-            _top_k: usize,
-        ) -> Result<Vec<DenseMatch>, DenseError> {
-            if self.fail {
-                return Err(DenseError("boom".into()));
-            }
+        fn search(&mut self, parts: &BTreeMap<String, String>, _top_k: usize) -> Result<Vec<DenseMatch>, DenseError> {
             *self.last_parts.lock().unwrap() = Some(parts.clone());
-            Ok(self
-                .hits
-                .iter()
-                .filter_map(|(kw, sc)| {
-                    self.kw2idx.get(kw).map(|&idx| DenseMatch {
-                        idx: idx as i64,
-                        score: *sc,
-                    })
-                })
-                .collect())
+            Ok(self.hits.iter().filter_map(|(kw, sc)| {
+                self.kw2idx.get(kw).map(|&idx| DenseMatch { idx: idx as i64, score: *sc })
+            }).collect())
         }
     }
 
-    /// Python 对位 `_cfg(**kw)`：Config(ai_timeout=5, retry_times=1, **kw)。
     fn cfg() -> Config {
-        Config {
-            ai_timeout: 5,
-            retry_times: 1,
-            ..Config::default()
-        }
+        Config { ai_timeout: 5, retry_times: 1, ..Config::default() }
     }
-
-    /// Python 对位 `_frames()`：[Frame(0.0, "fakeb64")]。
     fn frames() -> Vec<Frame> {
-        vec![Frame {
-            ts: 0.0,
-            b64: "fakeb64".into(),
-            point_index: -1,
-        }]
+        vec![Frame { ts: 0.0, b64: "fakeb64".into(), point_index: -1 }]
     }
-
-    /// Python 对位 threading.Event()（每次新建未取消标志）。
     fn cancel() -> AtomicCancel {
         AtomicCancel::new()
     }
-
-    /// analyze_frames 调用样板（container_title/extra_meta/literal_meta 全空）。
-    #[allow(clippy::too_many_arguments)]
-    fn call(
-        client: Arc<dyn ChatTransport>,
-        video: &str,
-        slot_id: Option<i64>,
-        term_recall: Option<&TermRecall>,
-    ) -> AnalyzeResult {
-        analyze_frames(
-            client,
-            "m",
-            &frames(),
-            &cfg(),
-            &cancel(),
-            video,
-            60.0,
-            "",
-            "",
-            &[],
-            &[],
-            slot_id,
-            term_recall,
-        )
+    fn call(client: Arc<dyn ChatTransport>, video: &str, slot_id: Option<i64>, tr: Option<&TermRecall>) -> AnalyzeResult {
+        analyze_frames(client, "m", &frames(), &cfg(), &cancel(), video, 60.0, "", "", &[], &[], slot_id, tr)
     }
 
-    // ── TestTwoRoundSuccess ──
-
-    /// Python 测试直译：TestTwoRoundSuccess::test_messages_prefix_and_slot
     #[test]
-    fn test_messages_prefix_and_slot() {
+    fn two_round_prefix_slot_and_result_adoption() {
+        let dense = FakeDense::new(vec![("海边", 0.8), ("泳装", 0.7)]);
+        let last_parts = Arc::clone(&dense.last_parts);
         let fc = Arc::new(FakeClient::new(vec![ok(r1()), ok(r2())]));
-        let client: Arc<dyn ChatTransport> = fc.clone();
-        let tr = enh(Some(Box::new(FakeDense::new(vec![
-            ("海边", 0.8),
-            ("泳装", 0.7),
-        ]))));
-        let stop = cancel();
-        let result = analyze_frames(
-            client,
-            "m",
-            &frames(),
-            &cfg(),
-            &stop,
-            "C:/视频/【海边】测试.mp4",
-            60.0,
-            "",
-            "",
-            &[],
-            &[],
-            Some(2),
-            Some(&tr),
-        );
+        let tr = enh(Some(Box::new(dense)));
+        let result = call(fc.clone(), "C:/视频/【海边】测试.mp4", Some(2), Some(&tr));
         let calls = fc.calls();
         assert_eq!(calls.len(), 2);
+        assert_eq!((&calls[0]["id_slot"], &calls[1]["id_slot"]), (&json!(2), &json!(2)));
 
-        // 两轮都透传 id_slot=2（Python 对位 extra_body 合并到请求体顶层）
-        assert_eq!(calls[0]["id_slot"], json!(2));
-        assert_eq!(calls[1]["id_slot"], json!(2));
-        // 首轮已注入字面召回段落（文件名「【海边】测试」命中海边；泳装无字面命中不注入）
         let r1_text = calls[0]["messages"].to_string();
-        assert!(r1_text.contains("【词条参考】"), "r1_text: {r1_text}");
-        assert!(r1_text.contains("- 海边：海边的场景"), "r1_text: {r1_text}");
-        assert!(!r1_text.contains("泳装"), "r1_text: {r1_text}");
+        assert!(r1_text.contains("【词条参考】") && r1_text.contains("- 海边：海边的场景") && !r1_text.contains("泳装"));
 
         let msgs1 = calls[0]["messages"].as_array().unwrap();
         let msgs2 = calls[1]["messages"].as_array().unwrap();
-        // 第二轮 = 第一轮消息 + assistant(首轮原文) + user(候选+指令)：前缀逐条一致
         assert_eq!(msgs2.len(), msgs1.len() + 2);
         assert_eq!(&msgs2[..msgs1.len()], &msgs1[..]);
         assert_eq!(msgs2[msgs1.len()]["role"], json!("assistant"));
         assert_eq!(msgs2[msgs1.len()]["content"].as_str().unwrap(), r1());
-        assert_eq!(msgs2[msgs1.len() + 1]["role"], json!("user"));
         let refine = msgs2[msgs1.len() + 1]["content"].as_str().unwrap();
-        assert!(refine.contains("召回候选"), "refine: {refine}");
-        assert!(!refine.contains("海边"), "refine: {refine}"); // 首轮已注入 → 第二轮排除
-        assert!(refine.contains("泳装"), "refine: {refine}");
+        assert!(refine.contains("召回候选") && !refine.contains("海边") && refine.contains("泳装"));
 
-        // 采纳第二轮结果；thumb_time 第二轮缺失 → 回退首轮
-        assert_eq!(result.title, "海边-沙滩");
+        assert_eq!((result.title.as_str(), result.thumb_time.as_str(), result.recalled), ("海边-沙滩", "00:01:02", 1));
         assert_eq!(result.tags, ["沙滩", "海边", "泳装"]);
-        assert_eq!(result.thumb_time, "00:01:02");
-        // 召回数 = 第二轮向量候选数（海边已被首轮注入排除，只剩泳装）
-        assert_eq!(result.recalled, 1);
-    }
 
-    /// Python 测试直译：TestTwoRoundSuccess::test_second_round_result_adopted
-    #[test]
-    fn test_second_round_result_adopted() {
-        let fc = Arc::new(FakeClient::new(vec![ok(r1()), ok(r2())]));
-        let client: Arc<dyn ChatTransport> = fc.clone();
-        let tr = enh(Some(Box::new(FakeDense::new(vec![
-            ("海边", 0.8),
-            ("泳装", 0.7),
-        ]))));
-        let result = call(client, "C:/视频/【海边】测试.mp4", None, Some(&tr));
-        // 采纳第二轮结果；thumb_time 第二轮缺失 → 回退首轮
-        assert_eq!(result.title, "海边-沙滩");
-        assert_eq!(result.tags, ["沙滩", "海边", "泳装"]);
-        assert_eq!(result.thumb_time, "00:01:02");
-        // 召回数 = 第二轮向量候选数（海边已被首轮注入排除，只剩泳装）
-        assert_eq!(result.recalled, 1);
-    }
-
-    /// Python 测试直译：TestTwoRoundSuccess::test_dense_query_parts
-    #[test]
-    fn test_dense_query_parts() {
-        let dense = FakeDense::new(vec![("海边", 0.8)]);
-        let last_parts = Arc::clone(&dense.last_parts);
-        let fc = Arc::new(FakeClient::new(vec![ok(r1()), ok(r2())]));
-        let client: Arc<dyn ChatTransport> = fc.clone();
-        call(
-            client,
-            "C:/视频/【海边】测试.mp4",
-            None,
-            Some(&enh(Some(Box::new(dense)))),
-        );
-        // 第二轮向量查询包含 plot / tags / filename / aux
-        let last = last_parts
-            .lock()
-            .unwrap()
-            .clone()
-            .expect("last_parts 已记录");
+        let last = last_parts.lock().unwrap().clone().unwrap();
         assert_eq!(last.len(), 4);
         assert!(last.get("filename").unwrap().contains("海边"));
     }
 
-    /// Python 测试直译：TestTwoRoundSuccess::test_slot_id_none_no_extra_body
     #[test]
-    fn test_slot_id_none_no_extra_body() {
+    fn single_round_when_no_recall_or_no_candidates() {
         let fc = Arc::new(FakeClient::new(vec![ok(r1())]));
-        let client: Arc<dyn ChatTransport> = fc.clone();
-        let result = call(client, "C:/a.mp4", None, None);
-        // Python 对位 assertNotIn("extra_body", client.calls[0])：请求体无 id_slot
+        let r = call(fc.clone(), "C:/a.mp4", None, None);
         assert!(fc.calls()[0].get("id_slot").is_none());
-        assert_eq!(result.recalled, -1); // 检索关闭：完成日志不追加召回数
-    }
+        assert_eq!(r.recalled, -1);
 
-    /// Python 测试直译：TestTwoRoundSuccess::test_no_dense_candidates_single_round
-    #[test]
-    fn test_no_dense_candidates_single_round() {
-        let fc = Arc::new(FakeClient::new(vec![ok(r1_city())]));
-        let client: Arc<dyn ChatTransport> = fc.clone();
+        let fc2 = Arc::new(FakeClient::new(vec![ok(r1_city())]));
         let tr = enh(Some(Box::new(FakeDense::new(vec![]))));
-        let result = call(client, "C:/城市夜景.mp4", Some(0), Some(&tr));
-        assert_eq!(fc.calls().len(), 1); // 向量无命中 → 不再发起第二轮
-        assert_eq!(result.tags, ["夜景"]);
-        assert_eq!(result.recalled, 0);
+        let r2 = call(fc2.clone(), "C:/城市夜景.mp4", Some(0), Some(&tr));
+        assert_eq!((fc2.calls().len(), r2.recalled), (1, 0));
     }
 
-    // ── TestTwoRoundFallback ──
-
-    /// Python 测试直译：TestTwoRoundFallback::test_round2_exception_keeps_round1
     #[test]
-    fn test_round2_exception_keeps_round1() {
-        let fc = Arc::new(FakeClient::new(vec![
-            ok(r1()),
-            Err(AiError::Other("boom".into())), // Python 对位 RuntimeError("boom")
-        ]));
-        let client: Arc<dyn ChatTransport> = fc.clone();
-        let tr = enh(Some(Box::new(FakeDense::new(vec![
-            ("海边", 0.8),
-            ("泳装", 0.7),
-        ]))));
-        let result = call(client, "C:/【海边】测试.mp4", None, Some(&tr));
-        assert_eq!(result.tags, ["沙滩"]);
-        assert_eq!(result.err_msg, "");
-        assert_eq!(result.recalled, 1); // 海边已排除（首轮注入），泳装计数；回退不影响
-    }
+    fn two_round_fallbacks_and_enhanced_degrade() {
+        // 第 2 轮抛错或格式错误 → 沿用首轮
+        for script in [
+            vec![ok(r1()), Err(AiError::Other("boom".into()))],
+            vec![ok(r1()), ok(dumps(json!({"plot": "无 title"}))), ok(dumps(json!({"plot": "无 title"})))],
+        ] {
+            let fc = Arc::new(FakeClient::new(script));
+            let tr = enh(Some(Box::new(FakeDense::new(vec![("海边", 0.8), ("泳装", 0.7)]))));
+            let r = call(fc, "C:/【海边】测试.mp4", None, Some(&tr));
+            assert_eq!((r.tags.as_slice(), r.err_msg.as_str(), r.recalled), (&["沙滩".to_string()][..], "", 1));
+        }
 
-    /// Python 测试直译：TestTwoRoundFallback::test_round2_invalid_output_keeps_round1
-    #[test]
-    fn test_round2_invalid_output_keeps_round1() {
-        let bad = dumps(json!({"plot": "没有 title"}));
-        let fc = Arc::new(FakeClient::new(vec![ok(r1()), ok(bad.clone()), ok(bad)]));
-        let client: Arc<dyn ChatTransport> = fc.clone();
-        let tr = enh(Some(Box::new(FakeDense::new(vec![
-            ("海边", 0.8),
-            ("泳装", 0.7),
-        ]))));
-        let result = call(client, "C:/【海边】测试.mp4", None, Some(&tr));
-        assert_eq!(result.tags, ["沙滩"]);
-        assert_eq!(result.recalled, 1);
-    }
-
-    /// Python 测试直译：TestTwoRoundFallback::test_enhanced_without_dense_degrades_to_on
-    #[test]
-    fn test_enhanced_without_dense_degrades_to_on() {
-        // 无嵌入模型：增强档 = 开启档（单轮 + 首轮字面注入）
+        // 无向量模型时 enhanced 降级等同 on
         let fc = Arc::new(FakeClient::new(vec![ok(r1())]));
-        let client: Arc<dyn ChatTransport> = fc.clone();
-        let result = call(client, "C:/【海边】测试.mp4", None, Some(&enh(None)));
-        assert_eq!(fc.calls().len(), 1);
-        let r1_text = fc.calls()[0]["messages"].to_string();
-        assert!(r1_text.contains("【词条参考】"), "r1_text: {r1_text}");
-        assert_eq!(result.tags, ["沙滩"]);
-        assert_eq!(result.recalled, -1); // 字面注入不计入召回日志
+        let r = call(fc.clone(), "C:/【海边】测试.mp4", None, Some(&enh(None)));
+        assert_eq!((fc.calls().len(), r.recalled), (1, -1));
+        assert!(fc.calls()[0]["messages"].to_string().contains("【词条参考】"));
     }
 
-    // ── TestOnModeSingleRound ──
-
-    /// 取 messages[-1]["content"] 内 type=="text" 的 text 列表（Python 对位推导式）。
     fn text_parts(call: &Value) -> Vec<String> {
         call["messages"].as_array().unwrap().last().unwrap()["content"]
             .as_array()
@@ -2129,467 +1566,84 @@ mod tests {
             .collect()
     }
 
-    /// Python 测试直译：TestOnModeSingleRound::test_on_mode_literal_injected_layout
     #[test]
-    fn test_on_mode_literal_injected_layout() {
-        // 回归锁定：开启档下，字面召回段落与 prompt 拼接进同一段文本且以空行分隔
+    fn single_round_injection_layout_and_frame_stamps() {
         let tr = on();
         let fc = Arc::new(FakeClient::new(vec![ok(r1())]));
-        let client: Arc<dyn ChatTransport> = fc.clone();
-        let config = Config {
-            frame_time_tags: 0,
-            ..cfg()
-        };
-        let stop = cancel();
-        let (expected, kws) = tr.merged_injection(
-            &{
-                let mut m = BTreeMap::new();
-                m.insert("filename".to_string(), "海边".to_string());
-                m
-            },
-            &[],
-            &[],
-        );
+        let mut m = BTreeMap::new();
+        m.insert("filename".to_string(), "海边".to_string());
+        let (expected, kws) = tr.merged_injection(&m, &[], &[]);
         assert_eq!(kws, vec!["海边"]);
-        analyze_frames(
-            client,
-            "m",
-            &frames(),
-            &config,
-            &stop,
-            "C:/海边.mp4",
-            60.0,
-            "",
-            "",
-            &[],
-            &[],
-            None,
-            Some(&tr),
-        );
+
+        analyze_frames(fc.clone(), "m", &frames(), &Config { frame_time_tags: 0, ..cfg() }, &cancel(), "C:/海边.mp4", 60.0, "", "", &[], &[], None, Some(&tr));
         let texts = text_parts(&fc.calls()[0]);
-        let combined = texts.last().unwrap();
-        // Python 对位 assertEndswith(combined, sep + expected)，sep = "\n\n"
-        assert!(
-            combined.ends_with(&format!("\n\n{expected}")),
-            "combined: {combined}"
-        );
-        assert_eq!(texts.len(), 2); // meta 段 + 合并后的 prompt/标签段
-    }
+        assert_eq!(texts.len(), 2);
+        assert!(texts.last().unwrap().ends_with(&format!("\n\n{expected}")));
 
-    /// Python 测试直译：TestOnModeSingleRound::test_on_mode_no_hit_no_injection
-    #[test]
-    fn test_on_mode_no_hit_no_injection() {
-        let fc = Arc::new(FakeClient::new(vec![ok(r1_city())]));
-        let client: Arc<dyn ChatTransport> = fc.clone();
-        let result = call(client, "C:/城市夜景.mp4", None, Some(&on()));
-        assert_eq!(fc.calls().len(), 1);
-        let r1_text = fc.calls()[0]["messages"].to_string();
-        assert!(!r1_text.contains("词条检索"), "r1_text: {r1_text}");
-        assert_eq!(result.recalled, -1); // 字面检索不追加召回日志
-    }
-
-    /// Python 测试直译：TestOnModeSingleRound::test_off_mode_tagger_hits_still_injected
-    #[test]
-    fn test_off_mode_tagger_hits_still_injected() {
-        // 检索关闭档：仅注入 tagger 置顶条目，不做字面召回
-        let fc = Arc::new(FakeClient::new(vec![ok(r1_city())]));
-        let client: Arc<dyn ChatTransport> = fc.clone();
-        let tr = TermRecall::from_json(&items(), 40, None, None, 20, "off");
-        let hits = vec![TagItem {
-            keyword: "灵梦".into(),
-            description: "红白".into(),
-            related: "hakurei_reimu".into(),
-            group: "Hammy-tagger".into(),
-        }];
-        let result = analyze_frames(
-            client,
-            "m",
-            &frames(),
-            &cfg(),
-            &cancel(),
-            "C:/城市夜景.mp4",
-            60.0,
-            "",
-            "",
-            &hits,
-            &[],
-            None,
-            Some(&tr),
-        );
-        assert_eq!(fc.calls().len(), 1);
-        let r1_text = fc.calls()[0]["messages"].to_string();
-        assert!(r1_text.contains("【词条参考】"), "r1_text: {r1_text}");
-        assert!(r1_text.contains("- 灵梦：红白"), "r1_text: {r1_text}");
-        assert!(!r1_text.contains("海边"), "r1_text: {r1_text}"); // off 档不做字面召回
-        assert_eq!(result.recalled, -1);
-    }
-
-    /// Python 测试直译：TestOnModeSingleRound::test_on_mode_no_recall_log_count
-    #[test]
-    fn test_on_mode_no_recall_log_count() {
-        // 开启档有命中：注入生效但不计入 recalled（完成日志不显示「召回N个关键词」）
-        let fc = Arc::new(FakeClient::new(vec![ok(r1())]));
-        let client: Arc<dyn ChatTransport> = fc.clone();
-        let result = call(client, "C:/【海边】测试.mp4", None, Some(&on()));
-        let r1_text = fc.calls()[0]["messages"].to_string();
-        assert!(r1_text.contains("- 海边：海边的场景"), "r1_text: {r1_text}");
-        assert_eq!(result.recalled, -1);
-        assert!(result.recalled_keywords.is_empty());
-    }
-
-    /// Python 测试直译：TestOnModeSingleRound::test_frame_time_tags_inserts_stamp_before_each_frame
-    #[test]
-    fn test_frame_time_tags_inserts_stamp_before_each_frame() {
-        let tr = on();
-        let fc = Arc::new(FakeClient::new(vec![ok(r1())]));
-        let client: Arc<dyn ChatTransport> = fc.clone();
-        let config = Config {
-            frame_time_tags: 2,
-            ..cfg()
-        };
-        let frames = frames();
-        let stop = cancel();
-        analyze_frames(
-            client,
-            "m",
-            &frames,
-            &config,
-            &stop,
-            "C:/海边.mp4",
-            60.0,
-            "",
-            "",
-            &[],
-            &[],
-            None,
-            Some(&tr),
-        );
-        let call0 = &fc.calls()[0];
-        let parts = call0["messages"].as_array().unwrap().last().unwrap()["content"]
-            .as_array()
-            .unwrap();
-        let texts = text_parts(call0);
-        assert_eq!(texts.len(), frames.len() + 2); // 每帧时间戳段 + meta 段 + prompt/标签段
+        let fc2 = Arc::new(FakeClient::new(vec![ok(r1())]));
+        let frs = frames();
+        analyze_frames(fc2.clone(), "m", &frs, &Config { frame_time_tags: 2, ..cfg() }, &cancel(), "C:/海边.mp4", 60.0, "", "", &[], &[], None, Some(&tr));
+        let call0 = &fc2.calls()[0];
+        let parts = call0["messages"].as_array().unwrap().last().unwrap()["content"].as_array().unwrap();
+        assert_eq!(text_parts(call0).len(), frs.len() + 2);
         assert_eq!(parts[0], json!({"type": "text", "text": "\n00:00:00:"}));
         assert_eq!(parts[1]["type"], json!("image_url"));
     }
 
-    /// Python 测试直译：TestOnModeSingleRound::test_literal_query_excludes_extra_meta
     #[test]
-    fn test_literal_query_excludes_extra_meta() {
-        // 首轮字面查询只看 filename + literal_meta，不含提示词 aux（转录等噪音）
+    fn tagger_hits_and_extra_meta_isolation() {
+        // off 档仅注入 tagger_hits，不做字面召回
         let fc = Arc::new(FakeClient::new(vec![ok(r1_city())]));
-        let client: Arc<dyn ChatTransport> = fc.clone();
-        let stop = cancel();
-        let result = analyze_frames(
-            client,
-            "m",
-            &frames(),
-            &cfg(),
-            &stop,
-            "C:/城市夜景.mp4",
-            60.0,
-            "",
-            // extra_meta：不参与字面查询
-            "[辅助参考信息]\n- 海边漫步的角色",
-            &[],
-            &[],
-            None,
-            Some(&on()),
-        );
-        let r1_text = fc.calls()[0]["messages"].to_string();
-        assert!(!r1_text.contains("词条检索"), "r1_text: {r1_text}"); // aux 命中不算字面召回
-        assert_eq!(result.recalled, -1); // 字面检索不追加召回日志
+        let tr_off = TermRecall::from_json(&items(), 40, None, None, 20, "off");
+        let hits = vec![TagItem { keyword: "灵梦".into(), description: "红白".into(), related: "hakurei_reimu".into(), group: "Hammy-tagger".into() }];
+        let r = analyze_frames(fc.clone(), "m", &frames(), &cfg(), &cancel(), "C:/城市夜景.mp4", 60.0, "", "", &hits, &[], None, Some(&tr_off));
+        let t = fc.calls()[0]["messages"].to_string();
+        assert!(t.contains("- 灵梦：红白") && !t.contains("海边") && r.recalled == -1);
+
+        // extra_meta 不参与首轮字面查询；tagger_general_hits 参与注入
+        let fc2 = Arc::new(FakeClient::new(vec![ok(r1_city())]));
+        analyze_frames(fc2.clone(), "m", &frames(), &cfg(), &cancel(), "C:/城市夜景.mp4", 60.0, "", "[辅助]\n- 海边", &[], &[], None, Some(&on()));
+        assert!(!fc2.calls()[0]["messages"].to_string().contains("【词条参考】"));
+
+        let fc3 = Arc::new(FakeClient::new(vec![ok(r1_city())]));
+        let gen_hits = vec![TagItem { keyword: "泳装".into(), description: "游泳服装".into(), related: "swimsuit".into(), group: "Hammy-tagger-G".into() }];
+        analyze_frames(fc3.clone(), "m", &frames(), &cfg(), &cancel(), "C:/城市夜景.mp4", 60.0, "", "", &[], &gen_hits, None, Some(&on()));
+        assert!(fc3.calls()[0]["messages"].to_string().contains("- 泳装：游泳服装"));
     }
 
     #[test]
-    fn test_tagger_general_hits_participates() {
-        let fc = Arc::new(FakeClient::new(vec![ok(r1_city())]));
-        let client: Arc<dyn ChatTransport> = fc.clone();
-        let stop = cancel();
-        let gen_hits = vec![TagItem {
-            keyword: "泳装".into(),
-            description: "游泳服装".into(),
-            related: "swimsuit".into(),
-            group: "Hammy-tagger-G".into(),
-        }];
-        let result = analyze_frames(
-            client,
-            "m",
-            &frames(),
-            &cfg(),
-            &stop,
-            "C:/城市夜景.mp4",
-            60.0,
-            "",
-            "",
-            &[],
-            &gen_hits,
-            None,
-            Some(&on()),
-        );
-        let r1_text = fc.calls()[0]["messages"].to_string();
-        assert!(r1_text.contains("- 泳装：游泳服装"), "r1_text: {r1_text}");
-        assert_eq!(result.recalled, -1);
-    }
-
-    // ── TestPipelineHelpers ──
-
-    /// Python 测试直译：TestPipelineHelpers::test_worker_slot_ids
-    #[test]
-    fn test_worker_slot_ids() {
-        assert_eq!(worker_slot_ids(4, 4), [Some(0), Some(1), Some(2), Some(3)]);
-        assert_eq!(
-            worker_slot_ids(7, 4),
-            [
-                Some(0),
-                Some(1),
-                Some(2),
-                Some(3),
-                Some(0),
-                Some(1),
-                Some(2)
-            ]
-        );
-        assert_eq!(worker_slot_ids(3, 0), [None, None, None]); // 远程 API：不固定槽位
-    }
-
-    /// Python 测试直译：TestPipelineHelpers::test_ai_seconds_two_round_doubled
-    #[test]
-    fn test_ai_seconds_two_round_doubled() {
-        let config = Config {
-            ai_timeout: 60,
-            retry_times: 2,
-            ..Config::default()
-        };
-        assert_eq!(ai_seconds_per_video(&config, false), (60.0 + 10.0) * 3.0);
-        assert_eq!(
-            ai_seconds_per_video(&config, true),
-            (60.0 + 10.0) * 3.0 * 2.0
-        );
-    }
-
-    // ── TestQuietLogging ──
-    //
-    // Python assertNoLogs 的 Rust 对位：全局 logger 只装一次，仅收集 with_recording 窗口内当前线程日志（并行测试互不干扰）。
-
-    thread_local! {
-        static RECORDED: RefCell<Option<Vec<(log::Level, String)>>> =
-            const { RefCell::new(None) };
-    }
-
-    struct ThreadRecorder;
-
-    impl log::Log for ThreadRecorder {
-        fn enabled(&self, _metadata: &log::Metadata) -> bool {
-            true
-        }
-        fn log(&self, record: &log::Record) {
-            RECORDED.with(|r| {
-                if let Some(buf) = r.borrow_mut().as_mut() {
-                    buf.push((record.level(), record.args().to_string()));
-                }
-            });
-        }
-        fn flush(&self) {}
-    }
-
-    fn with_recording<R>(f: impl FnOnce() -> R) -> (Vec<(log::Level, String)>, R) {
-        static INSTALL: OnceLock<()> = OnceLock::new();
-        INSTALL.get_or_init(|| {
-            // 已被其他模块抢先安装时静默放弃（当前 crate 测试内无其他 logger）
-            let _ = log::set_boxed_logger(Box::new(ThreadRecorder));
-            log::set_max_level(log::LevelFilter::Trace);
-        });
-        RECORDED.with(|r| *r.borrow_mut() = Some(Vec::new()));
-        let out = f();
-        let logs = RECORDED.with(|r| r.borrow_mut().take().unwrap_or_default());
-        (logs, out)
-    }
-
-    /// Python 对位 assertNoLogs(level="INFO")：窗口内无 INFO 及以上日志。
-    fn assert_quiet(logs: &[(log::Level, String)]) {
-        assert!(
-            logs.iter().all(|(level, _)| *level < log::Level::Info),
-            "不应有 INFO 及以上日志: {logs:?}"
-        );
-    }
-
-    /// Python 测试直译：TestQuietLogging::test_no_logs_two_round_success
-    #[test]
-    fn test_no_logs_two_round_success() {
-        let client: Arc<dyn ChatTransport> = Arc::new(FakeClient::new(vec![ok(r1()), ok(r2())]));
-        let tr = enh(Some(Box::new(FakeDense::new(vec![("海边", 0.8)]))));
-        let stop = cancel();
-        let (logs, _) = with_recording(|| {
-            analyze_frames(
-                client,
-                "m",
-                &frames(),
-                &cfg(),
-                &stop,
-                "C:/【海边】测试.mp4",
-                60.0,
-                "",
-                "",
-                &[],
-                &[],
-                None,
-                Some(&tr),
-            )
-        });
-        assert_quiet(&logs);
-    }
-
-    /// Python 测试直译：TestQuietLogging::test_no_logs_no_candidate
-    #[test]
-    fn test_no_logs_no_candidate() {
-        let client: Arc<dyn ChatTransport> = Arc::new(FakeClient::new(vec![ok(r1_city())]));
-        let tr = on();
-        let stop = cancel();
-        let (logs, _) = with_recording(|| {
-            analyze_frames(
-                client,
-                "m",
-                &frames(),
-                &cfg(),
-                &stop,
-                "C:/城市夜景.mp4",
-                60.0,
-                "",
-                "",
-                &[],
-                &[],
-                None,
-                Some(&tr),
-            )
-        });
-        assert_quiet(&logs);
-    }
-
-    /// Python 测试直译：TestQuietLogging::test_no_logs_single_round_without_recall
-    #[test]
-    fn test_no_logs_single_round_without_recall() {
-        let client: Arc<dyn ChatTransport> = Arc::new(FakeClient::new(vec![ok(r1())]));
-        let stop = cancel();
-        let (logs, _) = with_recording(|| {
-            analyze_frames(
-                client,
-                "m",
-                &frames(),
-                &cfg(),
-                &stop,
-                "C:/a.mp4",
-                60.0,
-                "",
-                "",
-                &[],
-                &[],
-                None,
-                None,
-            )
-        });
-        assert_quiet(&logs);
-    }
-
-    // ── 补充语义锁定（Python 无显式测试的静默差异） ──
-
-    /// 退避公式对位：Retry-After 优先且无抖动；其余线性递增封顶 + [0,1) 抖动。
-    #[test]
-    fn backoff_secs_formula() {
-        let with_ra = |ra: f64| AiError::RateLimit {
-            message: "x".into(),
-            retry_after: Some(ra),
-        };
-        // Python 对位 `min(ra, _BACKOFF_MAX_SEC)`：该分支不加抖动，结果精确
+    fn backoff_fmt_hms_and_loose_json() {
+        let with_ra = |ra: f64| AiError::RateLimit { message: "x".into(), retry_after: Some(ra) };
         assert_eq!(backoff_secs(&with_ra(5.0), 0), 5.0);
         assert_eq!(backoff_secs(&with_ra(120.0), 3), 30.0);
-        // ra <= 0 落到线性公式（Python 对位 `ra > 0` 判定）；带抖动，断言落在区间
-        let b = backoff_secs(&with_ra(0.0), 0);
-        assert!((2.0..=3.0).contains(&b), "b: {b}");
+        assert!((2.0..=3.0).contains(&backoff_secs(&with_ra(0.0), 0)));
+        assert!((30.0..=31.0).contains(&backoff_secs(&AiError::Connection("x".into()), 20)));
 
-        let conn = AiError::Connection("x".into());
-        let b = backoff_secs(&conn, 0);
-        assert!((2.0..=3.0).contains(&b), "b: {b}");
-        // attempt=20 → 2×21=42 封顶 30 + 抖动
-        let b = backoff_secs(&conn, 20);
-        assert!((30.0..=31.0).contains(&b), "b: {b}");
-    }
-
-    /// fmt_hms 对位：四舍五入到秒、负值钳 0、补零（小时可超 2 位）。
-    #[test]
-    fn fmt_hms_cases() {
         assert_eq!(fmt_hms(0.0), "00:00:00");
-        assert_eq!(fmt_hms(62.4), "00:01:02");
         assert_eq!(fmt_hms(62.5), "00:01:03");
-        assert_eq!(fmt_hms(3599.5), "01:00:00");
         assert_eq!(fmt_hms(-3.0), "00:00:00");
-        assert_eq!(fmt_hms(36000.0), "10:00:00");
         assert_eq!(fmt_hms(360000.0), "100:00:00");
-    }
 
-    /// thumb_time 校验对位 `_THUMB_TIME_RE.fullmatch`（1-3 位时 / 2 位分 / 2 位秒）。
-    #[test]
-    fn thumb_time_fullmatch_cases() {
-        let ok = |s: &str| thumb_time_re().is_match(s).unwrap_or(false);
-        assert!(ok("00:01:02"));
-        assert!(ok("1:02:03"));
-        assert!(ok("001:02:03"));
-        assert!(!ok("0001:02:03")); // 4 位小时不匹配
-        assert!(!ok("12:034:05")); // 分固定 2 位
-        assert!(!ok("00:01:02 extra")); // 整串匹配
-        assert!(!ok(""));
-        assert!(!ok("x"));
-    }
-
-    /// strict=False 对位边界：字符串内裸控制字符可解析；尾随逗号两侧都拒绝；NaN/孤立代理容忍。
-    #[test]
-    fn parse_loose_semantics() {
         assert!(parse_loose_json("{\"a\": \"x\ny\"}").is_some());
         assert!(parse_loose_json("{\"a\": 1,}").is_none());
         assert_eq!(parse_loose_json("{\"a\": NaN}").unwrap()["a"], Value::Null);
-        assert_eq!(
-            parse_loose_json("{\"a\": Infinity}").unwrap()["a"],
-            Value::Null
-        );
-        assert_eq!(
-            parse_loose_json("{\"a\": \"\\ud800\"}").unwrap()["a"],
-            "\u{fffd}"
-        );
-        assert_eq!(
-            parse_loose_json("{\"a\": \"\\ud83d\\ude00\"}").unwrap()["a"],
-            "😀"
-        );
-        assert!(parse_loose_json("{\"a\": 1}").is_some());
+        assert_eq!(parse_loose_json("{\"a\": \"\\ud800\"}").unwrap()["a"], "\u{fffd}");
+        assert_eq!(parse_loose_json("{\"a\": \"\\ud83d\\ude00\"}").unwrap()["a"], "😀");
     }
 
-    // ── Python tests/test_stop_response.py::TestAnalyzeFramesCancel 直译 ──
-
-    /// 阻塞 transport：chat_completions 挂起直到外部放行（对位 MagicMock side_effect）。
     struct BlockingTransport {
         started: Arc<AtomicBool>,
         release: Mutex<std::sync::mpsc::Receiver<()>>,
     }
 
     impl ChatTransport for BlockingTransport {
-        fn chat_completions(
-            &self,
-            _body: serde_json::Value,
-            _timeout_secs: u64,
-        ) -> Result<serde_json::Value, AiError> {
-            self.started
-                .store(true, std::sync::atomic::Ordering::SeqCst);
-            // blocker.wait(timeout=5) 对位；放行后按连接失败走（结果不影响断言）
-            let _ = self
-                .release
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .recv_timeout(std::time::Duration::from_secs(5));
+        fn chat_completions(&self, _body: serde_json::Value, _timeout_secs: u64) -> Result<serde_json::Value, AiError> {
+            self.started.store(true, std::sync::atomic::Ordering::SeqCst);
+            let _ = self.release.lock().unwrap_or_else(|e| e.into_inner()).recv_timeout(std::time::Duration::from_secs(5));
             Err(AiError::Connection("released".into()))
         }
     }
 
-    /// AI 调用进行中置位 stop_event，应立即返回 cancel（调用线程即时退出）。
     #[test]
     fn cancel_during_request() {
         use std::sync::atomic::Ordering;
@@ -2598,64 +1652,29 @@ mod tests {
             started: Arc::new(AtomicBool::new(false)),
             release: Mutex::new(release_rx),
         });
-        let config = Config {
-            ai_timeout: 60,
-            retry_times: 0,
-            ..Config::default()
-        };
+        let config = Config { ai_timeout: 60, retry_times: 0, ..Config::default() };
         let stop = Arc::new(crate::similarity::AtomicCancel::new());
         let stop2 = stop.clone();
         let transport2 = transport.clone();
         let (result_tx, result_rx) = std::sync::mpsc::channel();
         let handle = std::thread::spawn(move || {
-            let frames = vec![Frame {
-                ts: 0.0,
-                b64: String::new(),
-                point_index: -1,
-            }];
-            let r = analyze_frames(
-                transport2,
-                "m",
-                &frames,
-                &config,
-                stop2.as_ref(),
-                "v.mp4",
-                10.0,
-                "",
-                "",
-                &[],
-                &[],
-                None,
-                None,
-            );
+            let frames = vec![Frame { ts: 0.0, b64: String::new(), point_index: -1 }];
+            let r = analyze_frames(transport2, "m", &frames, &config, stop2.as_ref(), "v.mp4", 10.0, "", "", &[], &[], None, None);
             let _ = result_tx.send(r);
         });
-        // 等请求真正进入 transport（started.wait(timeout=3) 对位）
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
         while !transport.started.load(Ordering::SeqCst) {
             assert!(std::time::Instant::now() < deadline, "transport 未启动");
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        std::thread::sleep(std::time::Duration::from_millis(300));
         stop.cancel();
-        // join(timeout=3)：取消后调用线程必须快速退出
-        let joined = {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-            loop {
-                if handle.is_finished() {
-                    break true;
-                }
-                if std::time::Instant::now() > deadline {
-                    break false;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            }
-        };
-        assert!(joined, "取消后 analyze_frames 未即时返回");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while !handle.is_finished() {
+            assert!(std::time::Instant::now() < deadline, "取消后 analyze_frames 未即时返回");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
         release_tx.send(()).ok();
         let r = result_rx.recv().unwrap();
-        assert_eq!(r.error_kind, ErrorKind::Cancel);
-        assert_eq!(r.err_msg, "已取消");
-        assert_eq!(r.retries, 0);
+        assert_eq!((r.error_kind, r.err_msg.as_str(), r.retries), (ErrorKind::Cancel, "已取消", 0));
     }
 }

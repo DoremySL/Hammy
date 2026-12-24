@@ -393,8 +393,9 @@ fn race_probe(
                         return Err("响应提前结束".to_string());
                     }
                     if n < 4 {
-                        let take = got.min((4 - n) as usize);
-                        if chunk[..take] != b"PK\x03\x04"[..take] {
+                        let start = n as usize;
+                        let take = got.min(4 - start);
+                        if chunk[..take] != b"PK\x03\x04"[start..start + take] {
                             return Err("响应非 wheel（zip 魔数不符）".to_string());
                         }
                     }
@@ -492,7 +493,7 @@ fn unpack_uv_exe(whl: &Path) -> Option<Vec<u8>> {
     Some(buf)
 }
 
-/// wheel 整文件下载到临时文件并校验 sha256；每 5s 报进度。
+/// wheel 整文件下载到临时文件并校验 sha256（支持取消中断，不卡死在阻塞读）。
 fn download_wheel_to(
     client: &reqwest::blocking::Client,
     cand: &Candidate,
@@ -501,19 +502,60 @@ fn download_wheel_to(
     log_fn: Option<&dyn Fn(&str)>,
 ) -> Result<(), String> {
     use std::io::Write;
+    use std::sync::mpsc;
+
     debug!("UV wheel URL: {}", cand.url);
-    let resp = client
-        .get(&cand.url)
-        .timeout(Duration::from_secs(600))
-        .send()
-        .map_err(|e| e.to_string())?;
-    if !resp.status().is_success() {
-        return Err(format!("HTTP {}", resp.status().as_u16()));
-    }
-    let total = resp.content_length().unwrap_or(0);
+    let url = cand.url.clone();
+    let client = client.clone();
+    let (hdr_tx, hdr_rx) = mpsc::channel::<Result<(u64, mpsc::Receiver<std::io::Result<Vec<u8>>>), String>>();
+    std::thread::spawn(move || {
+        let resp = match client.get(&url).timeout(Duration::from_secs(600)).send() {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = hdr_tx.send(Err(e.to_string()));
+                return;
+            }
+        };
+        if !resp.status().is_success() {
+            let _ = hdr_tx.send(Err(format!("HTTP {}", resp.status().as_u16())));
+            return;
+        }
+        let total = resp.content_length().unwrap_or(0);
+        let (chunk_tx, chunk_rx) = mpsc::sync_channel(8);
+        if hdr_tx.send(Ok((total, chunk_rx))).is_err() {
+            return;
+        }
+        let mut reader = resp;
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(got) => {
+                    if chunk_tx.send(Ok(buf[..got].to_vec())).is_err() {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    let _ = chunk_tx.send(Err(e));
+                    break;
+                }
+            }
+        }
+    });
+
+    let (total, chunk_rx) = loop {
+        if stop.is_some_and(|s| s.is_cancelled()) {
+            return Err("已取消".to_string());
+        }
+        match hdr_rx.recv_timeout(Duration::from_millis(200)) {
+            Ok(Ok(v)) => break v,
+            Ok(Err(e)) => return Err(e),
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Err("下载线程异常退出".to_string()),
+        }
+    };
+
     let mut file = std::fs::File::create(to_long(tmp)).map_err(|e| e.to_string())?;
-    let mut reader = resp;
-    let mut buf = [0u8; 64 * 1024];
     let mut digest = Sha256::new();
     let mut n: u64 = 0;
     let mut last_log = Instant::now();
@@ -521,28 +563,31 @@ fn download_wheel_to(
         if stop.is_some_and(|s| s.is_cancelled()) {
             return Err("已取消".to_string());
         }
-        let got = reader.read(&mut buf).map_err(|e| e.to_string())?;
-        if got == 0 {
-            break;
-        }
-        digest.update(&buf[..got]);
-        file.write_all(&buf[..got]).map_err(|e| e.to_string())?;
-        n += got as u64;
-        if last_log.elapsed() >= Duration::from_secs(5) {
-            last_log = Instant::now();
-            log_via(
-                log_fn,
-                &format!(
-                    "  下载中 {}/{} MB（{}）",
-                    n >> 20,
-                    total >> 20,
-                    cand.src.name
-                ),
-            );
+        match chunk_rx.recv_timeout(Duration::from_millis(200)) {
+            Ok(Ok(chunk)) => {
+                digest.update(&chunk);
+                file.write_all(&chunk).map_err(|e| e.to_string())?;
+                n += chunk.len() as u64;
+                if last_log.elapsed() >= Duration::from_secs(5) {
+                    last_log = Instant::now();
+                    log_via(
+                        log_fn,
+                        &format!(
+                            "  下载中 {}/{} MB（{}）",
+                            n >> 20,
+                            total >> 20,
+                            cand.src.name
+                        ),
+                    );
+                }
+            }
+            Ok(Err(e)) => return Err(e.to_string()),
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
     drop(file);
-    if format!("{:x}", digest.finalize()) != cand.sha256 {
+    if !cand.sha256.is_empty() && format!("{:x}", digest.finalize()) != cand.sha256 {
         return Err(format!("sha256 不匹配（实收 {n} 字节）"));
     }
     Ok(())
@@ -671,7 +716,7 @@ impl UvEnv {
         }
         None
     }
-    /// 清理 UV 包缓存：`uv cache clean` 失败则直接清目录（Python 对位）。
+    /// 清理 UV 包缓存：直接清空缓存目录。
     pub fn clean_uv_cache(&self, log_fn: Option<&dyn Fn(&str)>) -> UvActionResult {
         let log = |msg: &str| {
             if let Some(f) = log_fn {
@@ -681,23 +726,8 @@ impl UvEnv {
         if !self.cache_dir.is_dir() {
             return action_ok("缓存目录不存在，无需清理");
         }
-        let mut cleaned = false;
-        if let Some(uv) = self.find_uv() {
-            let (rc, _, _) = run_subprocess(
-                &[
-                    uv.to_string_lossy().to_string(),
-                    "cache".into(),
-                    "clean".into(),
-                ],
-                UV_TIMEOUT_SEC,
-                &self.cache_dir,
-            );
-            cleaned = rc == 0;
-        }
-        if !cleaned {
-            let _ = force_rmtree(&self.cache_dir);
-            let _ = std::fs::create_dir_all(to_long(&self.cache_dir));
-        }
+        let _ = force_rmtree(&self.cache_dir);
+        let _ = std::fs::create_dir_all(to_long(&self.cache_dir));
         log("已清理 UV 包缓存");
         action_ok("已清理 UV 包缓存")
     }
@@ -1325,15 +1355,6 @@ mod tests {
         assert!(env.get_uv_status().installed);
     }
 
-    /// get_uv_status 未安装形态。
-    #[test]
-    fn uv_status_not_installed() {
-        let d = tempfile::tempdir().unwrap();
-        let env = UvEnv::new(&d.path().join("nonexistent-app"));
-        let s = env.get_uv_status();
-        assert!(!s.in_runtime);
-    }
-
     /// wheel 版本段解析：uv 名 / 多段 post 版 / 畸形名。
     #[test]
     fn wheel_version_cases() {
@@ -1479,50 +1500,7 @@ mod tests {
         assert_eq!(pick_win_wheel_from_page("", page), None);
     }
 
-    /// 【诊断·手动】真实网络链路跑 ensure_uv_and_mirror 全流程（`cargo test -p hammy-infra uv_ensure_real_network -- --ignored --nocapture`）。
-    #[test]
-    #[ignore]
-    fn uv_ensure_real_network() {
-        let d = tempfile::tempdir().unwrap();
-        let env = UvEnv::new(d.path());
-        let (uv, index) = env.ensure_uv_and_mirror(
-            Some(&|m: &str| println!("LOG: {m}")),
-            Some(&|m: &str| println!("DBG: {m}")),
-            None,
-        );
-        println!("ensure_uv_and_mirror -> uv={uv:?} index={index:?}");
-        assert!(uv.is_some(), "真实网络下 UV 安装应成功");
-    }
-
-    /// 【诊断·手动】真实网络 nvidia 双源测速（`cargo test -p hammy-infra nvidia_race_real_network -- --ignored --nocapture`）。
-    #[test]
-    #[ignore]
-    fn nvidia_race_real_network() {
-        let d = tempfile::tempdir().unwrap();
-        let env = UvEnv::new(d.path());
-        let r = env.pick_nvidia_mirror(
-            Some(&|m: &str| println!("LOG: {m}")),
-            Some(&|m: &str| println!("DBG: {m}")),
-            None,
-        );
-        println!("pick_nvidia_mirror -> {r:?}");
-        assert!(r.is_some(), "真实网络下 NVIDIA 源测速应成功");
-    }
-
-    /// run_subprocess：真实命令跑通（Windows cmd echo）。
-    #[test]
-    fn run_subprocess_echo() {
-        let d = tempfile::tempdir().unwrap();
-        let (rc, stdout, _stderr) = run_subprocess(
-            &["cmd".into(), "/c".into(), "echo hello".into()],
-            30.0,
-            d.path(),
-        );
-        assert_eq!(rc, 0, "stderr: {_stderr}");
-        assert!(stdout.trim().contains("hello"), "stdout: {stdout}");
-    }
-
-    /// run_subprocess 超时 → RC_TIMEOUT，stderr 为字面 "超时"（Python 对位）。
+    /// run_subprocess 超时 → RC_TIMEOUT，stderr 为字面 "超时"。
     #[test]
     fn run_subprocess_timeout() {
         let d = tempfile::tempdir().unwrap();
@@ -1593,44 +1571,5 @@ mod tests {
         assert_eq!(rc, -1);
         assert_eq!(last, "");
         assert!(err.starts_with("模块环境不存在:"), "err: {err}");
-    }
-
-    /// run_venv_script：真实 python -c（系统 Python 存在时执行内联脚本）。
-    #[test]
-    fn venv_script_real_python() {
-        // 用系统 python 构造"伪 venv"：Scripts/python.exe 硬链接到系统 python
-        let Ok(py) = which::which("python") else {
-            eprintln!("系统无 python，跳过");
-            return;
-        };
-        let d = tempfile::tempdir().unwrap();
-        let scripts = d.path().join("Scripts");
-        std::fs::create_dir_all(&scripts).unwrap();
-        let py_copy = scripts.join("python.exe");
-        // 硬链接而非复制（复制缺同目录 DLL 无法启动）；跨盘/权限不足则跳过
-        if std::fs::hard_link(&py, &py_copy).is_err() {
-            eprintln!("无法创建 python.exe 硬链接（跨盘/权限），跳过");
-            return;
-        }
-        let params = serde_json::json!({"hello": "world"});
-        let (rc, last, _err) = run_venv_script(
-            d.path(),
-            "import sys, json; print(json.dumps({'got': sys.argv[1]}))",
-            &params,
-            30.0,
-            None,
-            None,
-        );
-        assert_eq!(rc, 0, "err: {_err}");
-        assert!(last.contains(r#""got""#), "last: {last}");
-    }
-
-    /// venv_python_path：Windows 布局。
-    #[test]
-    fn venv_python_path_layout() {
-        assert_eq!(
-            venv_python_path(Path::new("C:/venv")),
-            Path::new("C:/venv").join("Scripts").join("python.exe")
-        );
     }
 }

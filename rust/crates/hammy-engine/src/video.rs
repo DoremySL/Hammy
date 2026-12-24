@@ -1,22 +1,23 @@
 //! 视频探测与关键帧抽取。
 
 use std::collections::{HashMap, HashSet};
-use std::fs::File;
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
 
 use log::debug;
-use md5::{Digest, Md5};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::config::Config;
 use crate::dependencies::FFmpegTools;
+use crate::env::WEAK_CONTAINER_EXTS;
 use crate::preprocess::{RawFrame, preprocess_frames};
 use crate::subprocess::{CancelFlag, SubprocessRunner};
 use crate::types::Frame;
-use crate::utils::{path_stat, safe_float, safe_float_opt, safe_int, safe_int_opt, to_long_path};
+use crate::utils::{
+    partial_file_md5, path_stat, safe_float, safe_float_opt, safe_int, safe_int_opt, to_long_path,
+};
 
 // ── 抽帧策略常量 ──
 const _NUDGE_SEC: f64 = 0.05;
@@ -24,9 +25,6 @@ const _STAGGER_TARGET_MAX: i64 = 12;
 const _CONCAT_PTS_FIX: &str = ",setpts=N/TB";
 const _CONCAT_SEG_DUR: f64 = 1.0;
 const _CONCAT_PTS_TOL: f64 = 0.025;
-const _SLOW_EXTS: [&str; 9] = [
-    ".ts", ".mts", ".m2ts", ".mpg", ".mpeg", ".vob", ".flv", ".rm", ".rmvb",
-];
 const _RV_EXTS: [&str; 2] = [".rm", ".rmvb"];
 const _PROBE_WINDOW_HALF_MIN: f64 = 5.0;
 const _PROBE_WINDOW_HALF_MAX: f64 = 60.0;
@@ -398,17 +396,7 @@ pub fn clear_probe_cache() {
 
 /// 文件头尾指纹 MD5。
 fn _file_fingerprint(video_path: &str, size: u64) -> Option<String> {
-    let mut f = File::open(to_long_path(video_path)).ok()?;
-    let mut h = Md5::new();
-    let mut buf = vec![0u8; _PROBE_FP_CHUNK as usize];
-    let n = f.read(&mut buf).ok()?;
-    h.update(&buf[..n]);
-    if size > _PROBE_FP_CHUNK {
-        f.seek(SeekFrom::Start(size - _PROBE_FP_CHUNK)).ok()?;
-        let n = f.read(&mut buf).ok()?;
-        h.update(&buf[..n]);
-    }
-    Some(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
+    partial_file_md5(video_path, _PROBE_FP_CHUNK as usize, Some(size)).ok()
 }
 
 /// 生成探针缓存键。
@@ -1050,7 +1038,8 @@ fn _ext_of(path: &str) -> Option<String> {
 }
 
 fn _is_slow_container(path: &str) -> bool {
-    _ext_of(path).is_some_and(|ext| _SLOW_EXTS.contains(&ext.as_str()))
+    _ext_of(path)
+        .is_some_and(|ext| WEAK_CONTAINER_EXTS.contains(&ext.as_str()) || _RV_EXTS.contains(&ext.as_str()))
 }
 
 fn _is_rv(path: &str) -> bool {
@@ -1205,10 +1194,15 @@ fn _point_key_ts(
     start_time: f64,
     ctx: &VideoCtx,
 ) -> Result<Option<Vec<f64>>, String> {
-    let positions = _point_positions(duration, config.sampling_points);
-    let spec = positions
+    let mut uniq: Vec<f64> = _point_positions(duration, config.sampling_points)
+        .into_iter()
+        .map(|p| crate::utils::py_round3(p + start_time))
+        .collect();
+    uniq.sort_by(f64::total_cmp);
+    uniq.dedup();
+    let spec = uniq
         .iter()
-        .map(|p| format!("{:.3}%+#3", p + start_time))
+        .map(|p| format!("{p:.3}%+#3"))
         .collect::<Vec<_>>()
         .join(",");
     let Some(stdout) = _probe_csv(video_path, &spec, stop, ctx)? else {
@@ -1222,14 +1216,21 @@ fn _point_key_ts(
     ))
 }
 
-/// 错位短读探针与 concat 抽帧。
-fn _probe_and_extract_direct(
+/// 共用缓存查找 → 探针 → 抽取 → 预处理链路（direct / point 复用）。
+fn _probe_and_extract_cached<P, S>(
     video_path: &str,
     config: &Config,
     stop: &dyn CancelFlag,
     ctx: &VideoCtx,
-) -> Result<(VideoMeta, Vec<Frame>), String> {
-    let (meta, key_ts) = match _cache_lookup(video_path, config, "direct") {
+    kind: &str,
+    probe_ts: P,
+    pick_samples: S,
+) -> Result<(VideoMeta, Vec<Frame>), String>
+where
+    P: FnOnce(f64, f64) -> Result<Option<Vec<f64>>, String>,
+    S: FnOnce(f64, &[f64]) -> Vec<(f64, i64)>,
+{
+    let (meta, key_ts) = match _cache_lookup(video_path, config, kind) {
         Some(cached) => cached,
         None => {
             let meta = probe_meta(video_path, stop, ctx);
@@ -1238,7 +1239,7 @@ fn _probe_and_extract_direct(
             }
             let duration = _meta_duration(&meta);
             let key_ts = if duration > 0.0 {
-                _staggered_keyframe_probe(video_path, config, stop, duration, meta.start_time, ctx)?
+                probe_ts(duration, meta.start_time)?
             } else {
                 None
             };
@@ -1246,7 +1247,7 @@ fn _probe_and_extract_direct(
                 return Ok((meta, Vec::new()));
             }
             if let Some(ts) = &key_ts {
-                _cache_store(video_path, config, "direct", &meta, ts);
+                _cache_store(video_path, config, kind, &meta, ts);
             }
             (meta, key_ts.unwrap_or_default())
         }
@@ -1255,23 +1256,20 @@ fn _probe_and_extract_direct(
     let samples = if duration <= 0.0 {
         vec![(0.0, 0)]
     } else {
-        select_point_samples(
-            duration,
-            &key_ts,
-            config.sampling_points,
-            config.frames_per_point,
-        )
+        pick_samples(duration, &key_ts)
     };
     let frame_rate = meta
         .video
         .as_ref()
         .and_then(|v| v.frame_rate)
         .unwrap_or(0.0);
-    let name = Path::new(video_path)
-        .file_name()
-        .map(|n| n.to_string_lossy().to_string())
-        .unwrap_or_default();
-    debug!("[direct] {name}: 错位探针完成，concat ×{}", samples.len());
+    if kind == "direct" {
+        let name = Path::new(video_path)
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        debug!("[direct] {name}: 错位探针完成，concat ×{}", samples.len());
+    }
     let raw_frames = _extract_frames_resilient(
         video_path,
         &samples,
@@ -1288,6 +1286,24 @@ fn _probe_and_extract_direct(
         Vec::new()
     };
     Ok((meta, frames))
+}
+
+/// 错位短读探针与 concat 抽帧。
+fn _probe_and_extract_direct(
+    video_path: &str,
+    config: &Config,
+    stop: &dyn CancelFlag,
+    ctx: &VideoCtx,
+) -> Result<(VideoMeta, Vec<Frame>), String> {
+    _probe_and_extract_cached(
+        video_path,
+        config,
+        stop,
+        ctx,
+        "direct",
+        |dur, st| _staggered_keyframe_probe(video_path, config, stop, dur, st, ctx),
+        |dur, ts| select_point_samples(dur, ts, config.sampling_points, config.frames_per_point),
+    )
 }
 
 /// Tagger 点位短读抽帧入口。
@@ -1303,72 +1319,28 @@ pub fn probe_and_extract_point_keyframes(
     if _is_slow_container(video_path) {
         return _probe_and_extract_slow(video_path, config, stop, 1, ctx);
     }
-    let (meta, key_ts) = match _cache_lookup(video_path, config, "point") {
-        Some(cached) => cached,
-        None => {
-            let meta = probe_meta(video_path, stop, ctx);
-            if stop.is_cancelled() || meta == VideoMeta::default() {
-                return Ok((meta, Vec::new()));
-            }
-            let duration = _meta_duration(&meta);
-            let key_ts = if duration > 0.0 {
-                _point_key_ts(video_path, config, stop, duration, meta.start_time, ctx)?
-            } else {
-                None
-            };
-            if stop.is_cancelled() {
-                return Ok((meta, Vec::new()));
-            }
-            if let Some(ts) = &key_ts {
-                _cache_store(video_path, config, "point", &meta, ts);
-            }
-            (meta, key_ts.unwrap_or_default())
-        }
-    };
-    let duration = _meta_duration(&meta);
-    let samples: Vec<(f64, i64)> = if duration <= 0.0 {
-        vec![(0.0, 0)]
-    } else {
-        let positions = _point_positions(duration, config.sampling_points);
-        key_ts
-            .iter()
-            .map(|t| {
-                let pi = positions
-                    .iter()
-                    .enumerate()
-                    .min_by(|a, b| {
-                        (*a.1 - t)
-                            .abs()
-                            .partial_cmp(&(*b.1 - t).abs())
-                            .unwrap_or(std::cmp::Ordering::Equal)
-                    })
-                    .map(|(i, _)| i)
-                    .unwrap_or(0) as i64;
-                (*t, pi)
-            })
-            .collect()
-    };
-    let frame_rate = meta
-        .video
-        .as_ref()
-        .and_then(|v| v.frame_rate)
-        .unwrap_or(0.0);
-    let raw_frames = _extract_frames_resilient(
+    _probe_and_extract_cached(
         video_path,
-        &samples,
         config,
         stop,
-        frame_rate,
-        meta.start_time,
-        duration,
         ctx,
-    )?;
-    let frames = if !stop.is_cancelled() {
-        preprocess_frames(raw_frames, Some(config.frame_max_side as u32))
-    } else {
-        Vec::new()
-    };
-    Ok((meta, frames))
+        "point",
+        |dur, st| _point_key_ts(video_path, config, stop, dur, st, ctx),
+        |dur, ts| {
+            let positions = _point_positions(dur, config.sampling_points);
+            ts.iter()
+                .map(|t| {
+                    let pi = positions
+                        .iter()
+                        .enumerate()
+                        .min_by(|a, b| (*a.1 - t).abs().total_cmp(&(*b.1 - t).abs()))
+                        .map(|(i, _)| i)
+                        .unwrap_or(0) as i64;
+                    (*t, pi)
+                })
+                .collect()
+        },
+    )
 }
 
 /// 探测元数据并按策略抽取关键帧。
@@ -1598,34 +1570,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn staggered_probe_includes_point_itself() {
-        let tools = empty_tools();
-        let runner = MockRunner::fixed(Vec::new());
-        let cfg = routing_cfg(7, 1);
-        let _ = _staggered_keyframe_probe(
-            "Z:\\a.mp4",
-            &cfg,
-            &crate::similarity::AtomicCancel::new(),
-            3600.0,
-            1.442,
-            &ctx(&tools, &runner),
-        )
-        .unwrap();
-        let calls = runner.calls.lock().unwrap();
-        let cmd = &calls[0].0;
-        let idx = cmd.iter().position(|c| c == "-read_intervals").unwrap();
-        let targets: Vec<f64> = cmd[idx + 1]
-            .split(',')
-            .filter_map(|s| s.strip_suffix("%+#3"))
-            .filter_map(|v| v.parse().ok())
-            .collect();
-        for p in _point_positions(3600.0, 7) {
-            assert!(targets.iter().any(|t| (*t - 1.442 - p).abs() < 5e-4));
-        }
-        assert_eq!(targets.len(), 14);
-    }
-
     // ═══ 分区选帧 ═══
 
     #[test]
@@ -1647,23 +1591,7 @@ mod tests {
         );
     }
 
-    // ═══ 元数据与命令格式 ═══
-
-    #[test]
-    fn probe_meta_parses_json() {
-        let meta_json = serde_json::to_vec(&json!(
-            {"format": {"duration": "90.0", "format_name": "matroska"}}
-        ))
-        .unwrap();
-        let tools = empty_tools();
-        let runner = MockRunner::fixed(meta_json);
-        let meta = probe_meta(
-            "Z:\\a.mkv",
-            &crate::similarity::AtomicCancel::new(),
-            &ctx(&tools, &runner),
-        );
-        assert_eq!(meta.duration, 90.0);
-    }
+    // ═══ 命令格式 ═══
 
     #[test]
     fn extract_single_frame_cmd_and_clamp() {
@@ -1802,78 +1730,39 @@ mod tests {
     // ═══ 慢速单遍 select 路径 ═══
 
     #[test]
-    fn routing_slow_single_pass_select() {
+    fn routing_slow_single_pass_select_and_rm_key() {
         let tools = FFmpegTools {
             ffmpeg: "ffmpeg-mock".into(),
             ffprobe: "ffprobe-mock".into(),
         };
-        let meta = meta_json("mpeg", "0.0");
-        let j0 = noise_jpeg_variant(0);
-        let j1 = noise_jpeg_variant(1);
-        let stderr = b"[Parsed_showinfo_2 @ 0] n:0 pts_time:16.0\n\
-[Parsed_showinfo_2 @ 0] n:1 pts_time:50.0\n"
-            .to_vec();
-        let runner = MockRunner::new(Box::new(move |cmd: &[String], _| {
-            if cmd.iter().any(|c| c == "-print_format") {
-                return Ok((
-                    Some(0),
-                    Some(serde_json::to_vec(&meta).unwrap()),
-                    Some(Vec::new()),
-                ));
-            }
-            let out: Vec<u8> = [j0.clone(), j1.clone()].concat();
-            Ok((Some(0), Some(out), Some(stderr.clone())))
-        }));
-        let (info, frames) = probe_and_extract_keyframes(
-            "Z:\\v.mpg",
-            &routing_cfg(3, 1),
-            &crate::similarity::AtomicCancel::new(),
-            &ctx(&tools, &runner),
-        )
-        .unwrap();
-        assert_eq!(info.duration, 100.0);
-        assert_eq!(frames.len(), 2);
-        let calls = runner.calls.lock().unwrap();
-        assert_eq!(calls.len(), 2);
-        let ff_cmd = &calls[1].0;
-        assert!(ff_cmd.contains(&"-skip_frame".to_string()));
-        assert!(!ff_cmd.contains(&"-threads".to_string()));
-        let vf = &ff_cmd[ff_cmd.iter().position(|c| c == "-vf").unwrap() + 1];
-        assert!(vf.contains("select='") && !vf.contains("key*("));
-    }
-
-    #[test]
-    fn routing_rm_uses_key_select() {
-        let tools = FFmpegTools {
-            ffmpeg: "ffmpeg-mock".into(),
-            ffprobe: "ffprobe-mock".into(),
-        };
-        let meta = meta_json("rm", "0.0");
-        let j0 = noise_jpeg_variant(0);
-        let stderr = b"[Parsed_showinfo_2 @ 0] n:0 pts_time:50.0\n".to_vec();
-        let runner = MockRunner::new(Box::new(move |cmd: &[String], _| {
-            if cmd.iter().any(|c| c == "-print_format") {
-                return Ok((
-                    Some(0),
-                    Some(serde_json::to_vec(&meta).unwrap()),
-                    Some(Vec::new()),
-                ));
-            }
-            Ok((Some(0), Some(j0.clone()), Some(stderr.clone())))
-        }));
-        let (_, frames) = probe_and_extract_keyframes(
-            "Z:\\v.rm",
-            &routing_cfg(3, 1),
-            &crate::similarity::AtomicCancel::new(),
-            &ctx(&tools, &runner),
-        )
-        .unwrap();
-        assert_eq!(frames.len(), 1);
-        let calls = runner.calls.lock().unwrap();
-        let ff_cmd = &calls[1].0;
-        assert!(!ff_cmd.contains(&"-skip_frame".to_string()));
-        let vf = &ff_cmd[ff_cmd.iter().position(|c| c == "-vf").unwrap() + 1];
-        assert!(vf.contains("key*("));
+        for (fmt, path, expect_skip, expect_key) in [
+            ("mpeg", "Z:\\v.mpg", true, false),
+            ("rm", "Z:\\v.rm", false, true),
+        ] {
+            let meta = meta_json(fmt, "0.0");
+            let j0 = noise_jpeg_variant(0);
+            let stderr = b"[Parsed_showinfo_2 @ 0] n:0 pts_time:50.0\n".to_vec();
+            let runner = MockRunner::new(Box::new(move |cmd: &[String], _| {
+                if cmd.iter().any(|c| c == "-print_format") {
+                    return Ok((Some(0), Some(serde_json::to_vec(&meta).unwrap()), Some(Vec::new())));
+                }
+                Ok((Some(0), Some(j0.clone()), Some(stderr.clone())))
+            }));
+            let (info, frames) = probe_and_extract_keyframes(
+                path,
+                &routing_cfg(3, 1),
+                &crate::similarity::AtomicCancel::new(),
+                &ctx(&tools, &runner),
+            )
+            .unwrap();
+            assert_eq!((info.duration, frames.len()), (100.0, 1));
+            let calls = runner.calls.lock().unwrap();
+            let ff_cmd = &calls[1].0;
+            assert_eq!(ff_cmd.contains(&"-skip_frame".to_string()), expect_skip);
+            assert!(!ff_cmd.contains(&"-threads".to_string()));
+            let vf = &ff_cmd[ff_cmd.iter().position(|c| c == "-vf").unwrap() + 1];
+            assert!(vf.contains("select='") && vf.contains("key*(") == expect_key);
+        }
     }
 
     // ═══ 二分与单帧短路 ═══

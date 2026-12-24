@@ -5,7 +5,8 @@ use std::path::{Path, PathBuf};
 
 use log::{info, warn};
 
-use crate::naming::{CollisionStatus, path_stem, path_suffix, resolve_collision};
+use crate::env::FAILED_DIR;
+use crate::naming::{CollisionStatus, MAX_COLLISION_SUFFIX, path_stem, path_suffix, resolve_collision};
 use crate::utils::{path_exists, rename_file, to_long_path};
 
 /// 把文件移入自身目录的 <subdir>/ 子目录，并带上同名 .nfo；返回 (ok, dest, err)。
@@ -32,7 +33,7 @@ fn move_with_companion_inner(
         &path_stem(&p),
         &path_suffix(&p),
         &to_long_path(full_path),
-        100,
+        MAX_COLLISION_SUFFIX,
     );
     match status {
         CollisionStatus::Skipped => return Ok((true, dest, String::new())),
@@ -40,8 +41,17 @@ fn move_with_companion_inner(
         CollisionStatus::Ok => {}
     }
     let dest = dest.expect("status Ok implies dest");
-    if !rename_file(full_path, &dest).0 {
-        return Ok((false, None, "系统重命名失败".to_string()));
+    let (ok, err) = rename_file(full_path, &dest);
+    if !ok {
+        return Ok((
+            false,
+            None,
+            if err.is_empty() {
+                "系统重命名失败".to_string()
+            } else {
+                err
+            },
+        ));
     }
     let src_nfo = p.with_extension("nfo");
     if path_exists(&src_nfo) {
@@ -61,7 +71,7 @@ fn move_with_companion_inner(
 /// 将处理失败的文件移入 _failed 子目录。
 pub fn move_to_failed(error_files: &[(String, String)]) {
     for (full_path, fname) in error_files {
-        let (ok, dest, err) = move_with_companion(full_path, "_failed");
+        let (ok, dest, err) = move_with_companion(full_path, FAILED_DIR);
         if !ok {
             let tail = if err.is_empty() {
                 String::new()

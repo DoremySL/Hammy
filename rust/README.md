@@ -37,7 +37,7 @@ crates/hammy-engine    引擎：naming/ai/similarity/dedup/pipeline/preprocess/p
 crates/hammy-infra     基础设施：ffmpeg 下载器/gguf/gpu/uv
 crates/hammy-app       应用层：命令分发/事件桥/扩展编排/辅助 worker
 src-tauri              Tauri 壳：窗口/托盘/单实例/命令注册
-../ui/                 前端（与 Python 版共用；Rust 入口 index_tauri.html + js/bridge.js 也在其中）
+../ui/                 前端（与 Python 版共用；ui_loader.rs 动态展开 index.html）
 tools/                 golden 采集/打包/e2e 辅助脚本
 ```
 

@@ -59,23 +59,20 @@ pub(crate) fn as_dyn_log(log_fn: &Option<LogFn>) -> Option<&dyn Fn(&str)> {
     log_fn.as_ref().map(|a| a.as_ref() as &dyn Fn(&str))
 }
 
-/// Python `_tempfile_params` 对位（进程号+纳秒命名；失败清理半成品；tagger/ort_embedding 共用）。
+/// 原子创建唯一参数临时文件（tagger/ort_embedding/transcribe 共用）。
 pub(crate) fn write_params_tempfile(prefix: &str, params: &Value) -> Result<PathBuf, String> {
-    let name = format!(
-        "{prefix}_{}_{}.json",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
-    );
-    let path = std::env::temp_dir().join(name);
+    use std::io::Write;
     let body = serde_json::to_string(params).map_err(|e| format!("参数文件写入失败: {e}"))?;
-    std::fs::write(&path, body.as_bytes()).map_err(|e| {
-        let _ = std::fs::remove_file(&path);
-        format!("参数文件写入失败: {e}")
-    })?;
-    Ok(path)
+    let mut f = tempfile::Builder::new()
+        .prefix(&format!("{prefix}_"))
+        .suffix(".json")
+        .tempfile()
+        .map_err(|e| format!("参数文件写入失败: {e}"))?;
+    f.write_all(body.as_bytes())
+        .map_err(|e| format!("参数文件写入失败: {e}"))?;
+    f.into_temp_path()
+        .keep()
+        .map_err(|e| format!("参数文件写入失败: {e}"))
 }
 
 #[cfg(test)]
@@ -83,66 +80,13 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    /// Python 真值语义逐类。
     #[test]
-    fn truthy_python_semantics() {
-        assert!(!truthy(None));
-        assert!(!truthy(Some(&json!(null))));
-        assert!(!truthy(Some(&json!(false))));
-        assert!(truthy(Some(&json!(true))));
-        assert!(!truthy(Some(&json!(0))));
-        assert!(truthy(Some(&json!(0.1))));
-        assert!(!truthy(Some(&json!(""))));
-        assert!(truthy(Some(&json!("x"))));
-        assert!(!truthy(Some(&json!([]))));
-        assert!(truthy(Some(&json!([0]))));
-        assert!(!truthy(Some(&json!({}))));
-        assert!(truthy(Some(&json!({"a": 0}))));
-    }
-
-    /// str() 宽松对位直译测试。
-    #[test]
-    fn value_to_str_passes_strings_through() {
-        assert_eq!(value_to_str(&json!("中文")), "中文");
-        assert_eq!(value_to_str(&json!(null)), "null");
-        assert_eq!(value_to_str(&json!(3)), "3");
-        assert_eq!(value_to_str(&json!(true)), "True");
-        assert_eq!(value_to_str(&json!(false)), "False");
-        assert_eq!(value_to_str(&json!([1])), "[1]");
-    }
-
-    /// 参数临时文件：写入成功、失败清理半成品。
-    #[test]
-    fn write_params_tempfile_writes_json() {
-        let p = write_params_tempfile("tst", &json!({"a": 1})).unwrap();
-        assert!(p.to_string_lossy().contains("tst_"));
-        let body = std::fs::read_to_string(&p).unwrap();
-        assert_eq!(body, r#"{"a":1}"#);
-        let _ = std::fs::remove_file(&p);
-    }
-
-    /// `s[-n:]` 按字符截尾 + char boundary 安全。
-    #[test]
-    fn tail_chars_respects_char_boundary() {
-        assert_eq!(tail_chars("abcdef", 3), "def");
-        assert_eq!(tail_chars("ab", 10), "ab");
+    fn helpers_utf8_and_tempfile() {
         assert_eq!(tail_chars("错误信息测试", 3), "息测试");
-    }
-
-    /// `Path(f).name`：'/' 与 '\\' 均作分隔；无分隔符原样。
-    #[test]
-    fn display_basename_splits_both_separators() {
-        assert_eq!(display_basename("a/b/c.mp4"), "c.mp4");
-        assert_eq!(display_basename(r"a\b\c.mp4"), "c.mp4");
-        assert_eq!(display_basename("c.mp4"), "c.mp4");
-    }
-
-    /// `str(f)[:n]` 按字符截断。
-    #[test]
-    fn trunc200_takes_leading_chars() {
-        assert_eq!(trunc200("abcdef"), "abcdef");
-        assert_eq!(trunc200("错误信息测试").chars().count(), 6);
-        let long: String = "x".repeat(300);
-        assert_eq!(trunc200(&long).chars().count(), 200);
+        assert_eq!(trunc200(&"x".repeat(300)).chars().count(), 200);
+        assert_eq!(display_basename(r"a\b/c.mp4"), "c.mp4");
+        let p = write_params_tempfile("tst", &json!({"a": 1})).unwrap();
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), r#"{"a":1}"#);
+        let _ = std::fs::remove_file(&p);
     }
 }

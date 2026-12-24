@@ -8,13 +8,12 @@ from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 from .dependencies import ffmpeg_tools
 from .phash import dhash_gray
-from .utils import norm_path
+from .utils import norm_path, to_long_path
 from .video import run_subprocess_with_cancel
 
 # ── 指纹 ──
 WINDOW_POS = (0.02, 0.25, 0.50, 0.75, 0.92)  # 窗口位置（占时长比例）
 PHASE1_WINDOW = 2  # 阶段 1 粗判窗
-WINDOW_SEC = 30.0
 SHORT_VIDEO_SEC = 150.0   # 短视频时长阈值
 _FRAME_BYTES = 72         # 9x8 灰度
 _WINDOW_TIMEOUT = 60.0
@@ -86,9 +85,10 @@ def fingerprint_windows(path: str, duration: float,
         _, stdout, _ = run_subprocess_with_cancel(cmd, timeout, stop_event)
         return _frames_from_raw(stdout or b"", t0)
 
+    src = to_long_path(path)
     # 短视频：整段单次解码
     if duration <= mode.short_sec:
-        cmd = ["-i", path, "-vf", vf, *raw_out]
+        cmd = ["-i", src, "-vf", vf, *raw_out]
         return {0: run([ffmpeg_tools.ffmpeg, "-y", *cmd], 0.0, _FULL_TIMEOUT)}
     result: Dict[int, List[Tuple[float, int]]] = {}
     for i in idxs:
@@ -96,7 +96,7 @@ def fingerprint_windows(path: str, duration: float,
             break
         # 取整秒对齐 fps=1 采样栅格
         pos = round(WINDOW_POS[i] * duration)
-        cmd = ["-ss", f"{pos:.3f}", "-i", path, "-t", f"{mode.window_sec:.3f}",
+        cmd = ["-ss", f"{pos:.3f}", "-i", src, "-t", f"{mode.window_sec:.3f}",
                "-vf", vf, *raw_out]
         result[i] = run([ffmpeg_tools.ffmpeg, "-y", *cmd], pos, _WINDOW_TIMEOUT)
     return result
@@ -136,7 +136,7 @@ def _bin_by_time(frames: List[Tuple[float, int]], n: int) -> List[List[Tuple[flo
 
 
 def _bin_by_windows(frames: List[Tuple[float, int]], duration: float,
-                    window_sec: float = WINDOW_SEC,
+                    window_sec: float,
                     idxs: Sequence[int] = (0, 1, 2, 3, 4)) -> List[List[Tuple[float, int]]]:
     """单段指纹按窗口位置切 bin。"""
     bins: List[List[Tuple[float, int]]] = []
@@ -161,13 +161,11 @@ def pre_dist(fa: List[Tuple[float, int]], fb: List[Tuple[float, int]]) -> int:
 
 @dataclass(frozen=True)
 class AlignResult:
-    """对齐结果：平移量 δ、匹配窗统计与推断的头尾多余量。"""
+    """对齐结果：平移量 δ 与匹配窗统计。"""
     delta: float
     matched_bins: int
     n_bins: int
     total: int
-    head_diff: float
-    tail_diff: float
 
 
 def align(segs_a: List[List[Tuple[float, int]]], segs_b: List[List[Tuple[float, int]]],
@@ -175,9 +173,7 @@ def align(segs_a: List[List[Tuple[float, int]]], segs_b: List[List[Tuple[float, 
           quick: bool = False, mode: ScanMode = NORMAL) -> Optional[AlignResult]:
     """平移试错对齐。"""
     short = duration_a <= mode.short_sec
-    segs_a = [s for s in segs_a if s]
-    segs_b = [s for s in segs_b if s]
-    if not segs_a or not segs_b:
+    if not segs_a or not segs_b or not any(segs_a) or not any(segs_b):
         return None
     if quick:
         bins_a, bins_b = [segs_a[0]], [segs_b[0]]
@@ -199,13 +195,16 @@ def align(segs_a: List[List[Tuple[float, int]]], segs_b: List[List[Tuple[float, 
     if not bins_a or not bins_b or len(bins_a) != len(bins_b):
         return None
     n_bins = len(bins_a)
+    probe_pair = next(((a, b) for a, b in zip(bins_a, bins_b) if a and b), None)
+    if probe_pair is None:
+        return None
 
     if mode.delta_range <= 5:
         probe_deltas = list(range(-int(mode.delta_range), int(mode.delta_range) + 1))
     else:
         probe_deltas = [0] + [d * s for d in range(5, int(mode.delta_range) + 1, 5)
                               for s in (1, -1)]
-    if not any(_match_count(bins_a[0], bins_b[0], d, cap=2) >= 2 for d in probe_deltas):
+    if not any(_match_count(probe_pair[0], probe_pair[1], d, cap=2) >= 2 for d in probe_deltas):
         return None
 
     deltas = [float(d) for d in range(int(-mode.delta_range), int(mode.delta_range) + 1)]
@@ -227,32 +226,18 @@ def align(segs_a: List[List[Tuple[float, int]]], segs_b: List[List[Tuple[float, 
     ok = (best_bins[0] >= thr) if (quick or single) else matched >= MIN_MATCHED_WINDOWS
     if not ok:
         return None
-    return AlignResult(best_delta, matched, n_bins, best_total,
-                       best_delta, delta_dur - best_delta)
+    return AlignResult(best_delta, matched, n_bins, best_total)
 
 
 # ── 聚组与多余量 ──
 
-def infer_extras(members: Sequence[str],
-                 edges: List[Tuple[str, str, float, float]]) -> Dict[str, float]:
-    """推断每成员头尾多余量。"""
-    adj: Dict[str, List[Tuple[str, float, float]]] = {m: [] for m in members}
-    for a, b, hd, td in edges:
-        adj[a].append((b, hd, td))
-        adj[b].append((a, -hd, -td))
-    head: Dict[str, float] = {}
-    root = members[0]
-    head[root] = 0.0
-    queue = [root]
-    while queue:
-        cur = queue.pop()
-        for nxt, hd, td in adj[cur]:
-            if nxt not in head:
-                head[nxt] = head[cur] + hd + td
-                queue.append(nxt)
-    vals = {m: head.get(m, 0.0) for m in members}
-    base = min(vals.values())
-    return {m: v - base for m, v in vals.items()}
+def infer_extras(members: Sequence[str], metas: Dict[str, Dict]) -> Dict[str, float]:
+    """按时长差计算各成员相对最短版本的多余时长。"""
+    if not members:
+        return {}
+    durs = {m: float((metas.get(m) or {}).get("duration", 0.0)) for m in members}
+    base = min(durs.values())
+    return {m: d - base for m, d in durs.items()}
 
 
 def _res_height(res: str) -> int:
@@ -305,8 +290,7 @@ def cluster_groups(metas: Dict[str, Dict], accepted: List[Tuple[str, str, AlignR
     pref = preferred or set()
     out = []
     for root, members in groups.items():
-        edges = [(a, b, r.head_diff, r.tail_diff) for a, b, r in edges_by[root]]
-        extras = infer_extras(members, edges)
+        extras = infer_extras(members, metas)
         keeps = [m for m in members if norm_path(m) in pref]
         if not keeps:
             best = max(members, key=lambda m: (_res_height(metas[m].get("resolution", "")),

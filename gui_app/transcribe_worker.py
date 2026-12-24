@@ -15,8 +15,16 @@ FAMILY_CHUNK_SEC = {'moss': 1800}
 VAD_MIN_SPEECH_SEC = 0.3  # 总语音时长低于此值视为无语音
 
 
+_stdout_lock = threading.Lock()
+
+
+def _emit_json(obj):
+    with _stdout_lock:
+        print(json.dumps(obj, ensure_ascii=False), flush=True)
+
+
 def plog(msg):
-    print(json.dumps({'log': msg}, ensure_ascii=False), flush=True)
+    _emit_json({'log': msg})
 
 
 def _make_vad():
@@ -120,6 +128,7 @@ def _extract_wav(vp, out_wav):
            '-ar', '16000', '-ac', '1', '-c:a', 'pcm_s16le', out_wav]
     # 不闪控制台窗
     r = subprocess.run(cmd, capture_output=True, text=True,
+                       encoding='utf-8', errors='replace',
                        creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0)
     if r.returncode != 0:
         raise RuntimeError(f'ffmpeg 提取音频失败: {(r.stderr or "")[-300:]}')
@@ -136,58 +145,48 @@ def transcribe_one(sess, vad, i, vp):
         if audio.ndim > 1:
             audio = audio.mean(axis=1)
         dur = len(audio) / sr
-        if mode == 'text':
-            regions = _vad_regions(vad, audio, sr)
-            if not regions:
-                # 静音/底噪：不送推理防幻觉
-                entry = {'ok': True, 'text': '', 'srt': '', 'language': '',
-                         'duration': round(dur, 1), 'error': None, 'silent': True}
-            else:
-                entry = {'ok': True,
-                         'text': _windowed_text(sess, audio, sr, regions,
-                                                float(params['inject_win_sec']),
-                                                max_chars),
-                         'srt': '', 'language': '',
-                         'duration': round(dur, 1), 'error': None}
+        regions = _vad_regions(vad, audio, sr)
+        if not regions:
+            entry = {'ok': True, 'srt': '', 'text': '', 'language': '',
+                     'duration': round(dur, 1), 'error': None, 'silent': True}
+        elif mode == 'text':
+            entry = {'ok': True,
+                     'text': _windowed_text(sess, audio, sr, regions,
+                                            float(params['inject_win_sec']),
+                                            max_chars),
+                     'srt': '', 'language': '',
+                     'duration': round(dur, 1), 'error': None}
+        elif not has_ts:
+            body = _windowed_text(sess, audio, sr, regions,
+                                  float(params['inject_win_sec']))
+            srt = (f'1\n{_srt_ts(0)} --> {_srt_ts(int(dur * 1000))}\n{body}\n'
+                   if body else '')
+            entry = {'ok': True, 'srt': srt, 'language': '', 'text': '',
+                     'duration': round(dur, 1), 'error': None}
         else:
-            regions = _vad_regions(vad, audio, sr)
-            if not regions:
-                # 静音/底噪：跳过推理防幻觉
-                entry = {'ok': True, 'srt': '', 'text': '', 'language': '',
-                         'duration': round(dur, 1), 'error': None, 'silent': True}
-            elif not has_ts:
-                # 无逐句时间戳：分窗转写文本合成单条字幕
-                body = _windowed_text(sess, audio, sr, regions,
-                                      float(params['inject_win_sec']))
-                srt = (f'1\n{_srt_ts(0)} --> {_srt_ts(int(dur * 1000))}\n{body}\n'
-                       if body else '')
-                entry = {'ok': True, 'srt': srt, 'language': '', 'text': '',
-                         'duration': round(dur, 1), 'error': None}
-            else:
-                # 逐 VAD 区段出 SRT，超长区段按家族上限分块
-                chunk = FAMILY_CHUNK_SEC.get(family) or dur
-                max_ms = int(dur * 1000)
-                parts, lang, idx = [], '', 1
-                for a, b in regions:
-                    pos = a
-                    while pos < b - 0.1:
-                        end = min(pos + chunk, b)
-                        p0 = int(pos * sr)
-                        for r, off in _run_region(sess, audio[p0: int(end * sr)]):
-                            part, idx = _to_srt(r.segments,
-                                                offset_ms=int((p0 + off) * 1000 / sr),
-                                                idx=idx, max_ms=max_ms)
-                            parts.append(part)
-                            lang = lang or (getattr(r, 'language', '') or '')
-                        pos = end
-                srt = '\n'.join(p for p in parts if p)
-                entry = {'ok': True, 'srt': srt, 'language': lang, 'text': '',
-                         'duration': round(dur, 1), 'error': None}
+            chunk = FAMILY_CHUNK_SEC.get(family) or dur
+            max_ms = int(dur * 1000)
+            parts, lang, idx = [], '', 1
+            for a, b in regions:
+                pos = a
+                while pos < b - 0.1:
+                    end = min(pos + chunk, b)
+                    p0 = int(pos * sr)
+                    for r, off in _run_region(sess, audio[p0: int(end * sr)]):
+                        part, idx = _to_srt(r.segments,
+                                            offset_ms=int((p0 + off) * 1000 / sr),
+                                            idx=idx, max_ms=max_ms)
+                        parts.append(part)
+                        lang = lang or (getattr(r, 'language', '') or '')
+                    pos = end
+            srt = '\n'.join(p for p in parts if p)
+            entry = {'ok': True, 'srt': srt, 'language': lang, 'text': '',
+                     'duration': round(dur, 1), 'error': None}
     except Exception as e:
         entry = {'ok': False, 'srt': '', 'text': '', 'language': '', 'duration': 0, 'error': str(e)}
     finally:
         shutil.rmtree(td, ignore_errors=True)
-    print(json.dumps({'idx': i, **entry}, ensure_ascii=False), flush=True)
+    _emit_json({'idx': i, **entry})
     return entry
 
 
@@ -203,13 +202,12 @@ def main():
     video_paths = params['video_paths']
     model_path = params['model_path']
     family = params.get('family', 'whisper')
-    has_ts = bool(params.get('timestamps', True))  # 无逐句时间戳 → SRT 合成整段单条字幕
-    language = params.get('language', '') or None
+    has_ts = bool(params.get('timestamps', True))
     ffmpeg = params.get('ffmpeg', '')
     site_packages = params.get('venv_site_packages', '')
-    max_chars = int(params.get('max_chars', 0) or 0)  # 注入模式的提前停止阈值
-    vad_model_path = params.get('vad_model', '')  # 官方 Silero VAD GGUF（空=整段推理）
-    mode = params.get('mode', 'srt')  # srt=字幕转写 / text=注入文本
+    max_chars = int(params.get('max_chars', 0) or 0)
+    vad_model_path = params.get('vad_model', '')
+    mode = params.get('mode', 'srt')
     if not vad_model_path:
         plog('VAD 模型未配置，本次跳过静音判断')
 
@@ -219,15 +217,16 @@ def main():
     import transcribe_cpp as tc
     import soundfile as sf
 
-    # 按后端优先级初始化，失败逐级回退；并发各路独立 Model
-    n_workers = max(1, int(params.get('workers', 2) or 2))
+    n_workers = min(max(1, int(params.get('workers', 2) or 2)), max(1, len(video_paths)))
     backends = ['vulkan', 'cpu']
     models = []
+    chosen_backend = None
     for _ in range(n_workers):
         model = None
-        for be in backends:
+        for be in ([chosen_backend] if chosen_backend else backends):
             try:
                 model = tc.Model(model_path, backend=be)
+                chosen_backend = be
                 break
             except Exception as e:
                 plog(f'{be} 初始化失败: {str(e).splitlines()[0]}')
@@ -241,14 +240,10 @@ def main():
         run_kw['timestamps'] = 'segment'
     if family == 'moss':
         run_kw['diarize'] = 'on'
-    if language:
-        run_kw['language'] = language
 
-    # K 路并发领任务，结果按 idx 归位
     jobs = queue.Queue()
     for i, vp in enumerate(video_paths):
         jobs.put((i, vp))
-    per_video = [None] * len(video_paths)
 
     def _worker(sess, vad):
         while True:
@@ -256,7 +251,7 @@ def main():
                 i, vp = jobs.get_nowait()
             except queue.Empty:
                 return
-            per_video[i] = transcribe_one(sess, vad, i, vp)
+            transcribe_one(sess, vad, i, vp)
 
     threads = [threading.Thread(target=_worker,
                                 args=(m.session(), _make_vad()))
@@ -265,9 +260,6 @@ def main():
         t.start()
     for t in threads:
         t.join()
-
-    # 最终汇总行
-    print(json.dumps({'done': True, 'per_video': per_video}, ensure_ascii=False), flush=True)
 
 
 if __name__ == "__main__":

@@ -5,8 +5,8 @@ import json
 from pathlib import Path
 from typing import Any, Dict, List
 
-from .. import config_store, prompts
-from .system import _dialog_type
+from .. import config_store, prompts, term_store
+from .system import dialog_type
 
 
 class ConfigPresetMixin:
@@ -61,33 +61,33 @@ class ConfigPresetMixin:
     # ── 词条检索 ──
 
     def get_term_library(self) -> Dict[str, Any]:
-        return prompts.load_term_library()
+        return term_store.load_term_library()
 
     def set_term_mode(self, mode: Any) -> Dict[str, Any]:
-        return prompts.set_term_library_mode(mode)
+        return term_store.set_term_library_mode(mode)
 
     def set_term_disabled_groups(self, disabled_groups: Any) -> Dict[str, Any]:
-        return prompts.set_term_library_disabled_groups(disabled_groups)
+        return term_store.set_term_library_disabled_groups(disabled_groups)
 
     def add_term(self, item: Any) -> Dict[str, Any]:
-        return prompts.add_term(item)
+        return term_store.add_term(item)
 
     def update_term(self, term_id: Any, item: Any) -> Dict[str, Any]:
-        return prompts.update_term(term_id, item)
+        return term_store.update_term(term_id, item)
 
     def delete_terms(self, term_ids: Any) -> Dict[str, Any]:
-        return prompts.delete_terms(term_ids)
+        return term_store.delete_terms(term_ids)
 
     def import_terms_batch(self, items: Any) -> Dict[str, Any]:
-        return prompts.import_terms(items)
+        return term_store.import_terms(items)
 
     def get_tagger_term(self, en_name: str) -> Dict[str, Any]:
-        return {"ok": True, "item": prompts.get_tagger_term(en_name)}
+        return {"ok": True, "item": term_store.get_tagger_term(en_name)}
 
     def import_term_library(self) -> Dict[str, Any]:
         """弹出文件选择对话框导入词条检索 JSON（不落地，返回给前端载入页面）。"""
         try:
-            result = self._invoke_dialog(_dialog_type("open"), allow_multiple=False,
+            result = self._invoke_dialog(dialog_type("open"), allow_multiple=False,
                                          file_types=("JSON 文件 (*.json)",))
         except Exception as e:
             return {"ok": False, "error": f"对话框失败: {e}"}
@@ -104,7 +104,7 @@ class ConfigPresetMixin:
             items = data.get("items", [])
         else:
             return {"ok": False, "error": "JSON 结构不符合预期"}
-        items = prompts.normalize_term_library_items(items)
+        items = term_store.normalize_term_library_items(items)
         if not items:
             return {"ok": False, "error": "文件中没有有效标签"}
         self._remember_dir([path])
@@ -113,14 +113,14 @@ class ConfigPresetMixin:
     def export_term_library(self) -> Dict[str, Any]:
         """弹出保存对话框，把当前词条检索导出为 JSON 文件。"""
         try:
-            result = self._invoke_dialog(_dialog_type("save"), save_filename="term_library.json",
+            result = self._invoke_dialog(dialog_type("save"), save_filename="term_library.json",
                                          file_types=("JSON 文件 (*.json)",))
         except Exception as e:
             return {"ok": False, "error": f"对话框失败: {e}"}
         if not result:
             return {"ok": False, "cancelled": True}
         path = result[0]
-        data = prompts.normalize_term_library_items(prompts.load_term_library()["items"])
+        data = term_store.normalize_term_library_items(term_store.load_term_library()["items"])
         try:
             Path(path).write_text(
                 json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")

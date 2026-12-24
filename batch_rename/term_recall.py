@@ -7,6 +7,7 @@ import unicodedata
 from typing import Any, Dict, List, Optional, Tuple
 
 from .env import logger
+from .utils import norm_language
 
 KIND_SCORE = {"exact": 1.0, "compact": 0.9}
 
@@ -17,7 +18,6 @@ _CJK_CHARS = r"\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\u3005"
 
 _FIELD_SEP = "\x00"
 
-# 全分组共用注入头
 _LITERAL_HEADER = {
     "zh": ("【词条参考】\n以下为词条库检索结果（前段为视觉模型高置信度识别项，后段为元数据匹配候选）。"
            "仅在画面或上下文明确印证时用于规范角色/IP/专名的中文写法；严禁硬塞无关词条："),
@@ -117,16 +117,15 @@ class TermRecall:
                     continue
                 norm_items.append({"keyword": kw,
                                    "description": str(it.get("description", "") or "").strip(),
-                                   "related": str(it.get("related", "") or "").strip(),
-                                   "group": str(it.get("group", "") or "").strip()})
+                                   "related": str(it.get("related", "") or "").strip()})
 
         self.total_items = len(norm_items)
         self.items = norm_items
         self.top_k = max(1, int(40 if top_k is None else top_k))
         self.dense = dense
         self.vec_threshold = max(0.0, min(1.0, float(0.45 if vec_threshold is None else vec_threshold)))
-        self.vec_top_n = max(1, int(0 if vec_top_n is None else vec_top_n))
-        self.prompt_language = "en" if str(prompt_language or "").strip().lower() == "en" else "zh"
+        self.vec_top_n = max(1, int(20 if vec_top_n is None else vec_top_n))
+        self.prompt_language = norm_language(prompt_language)
         self._dense_built = False
         self._dense_lock = threading.Lock()
 
@@ -147,7 +146,7 @@ class TermRecall:
         if self.mode not in ("on", "enhanced") or not self._entries:
             return []
         hay_n = _norm(_FIELD_SEP.join(v for v in parts.values() if v))
-        hay_c = _compact(hay_n)
+        hay_c = _SEP_RE.sub("", hay_n)
 
         hits = []
         for e in self._entries:
@@ -162,32 +161,23 @@ class TermRecall:
         """tagger 角色/IP 置顶 + 字面召回 + tagger General 补足，共享 top_k 去重。"""
         items: List[Dict[str, str]] = []
         seen = set()
-        for it in (hits or ()):
-            if not isinstance(it, dict) or not it.get("keyword"):
-                continue
-            kw = it["keyword"]
-            if kw in seen:
-                continue
-            seen.add(kw)
-            items.append(it)
-        for it in self.recall_literal(parts):
-            if len(items) >= self.top_k:
-                break
-            if it["keyword"] in seen:
-                continue
-            seen.add(it["keyword"])
-            items.append(it)
-        if self.mode in ("on", "enhanced"):
-            for it in (tail_hits or ()):
+
+        def _append(seq: Any) -> None:
+            for it in (seq or ()):
                 if len(items) >= self.top_k:
                     break
-                if not isinstance(it, dict) or not it.get("keyword"):
+                if not isinstance(it, dict):
                     continue
-                kw = it["keyword"]
-                if kw in seen:
+                kw = it.get("keyword")
+                if not kw or kw in seen:
                     continue
                 seen.add(kw)
                 items.append(it)
+
+        _append(hits)
+        _append(self.recall_literal(parts))
+        if self.mode in ("on", "enhanced"):
+            _append(tail_hits)
         if not items:
             return "", []
         return build_section(items, _LITERAL_HEADER[self.prompt_language]), [it["keyword"] for it in items]
@@ -254,11 +244,10 @@ class TermRecall:
     @staticmethod
     def _match(e: _Entry, hay_n: str, hay_c: str) -> Optional[str]:
         """任一匹配目标两级命中即召回：精确 → 紧凑。"""
-        for t in e.targets:
-            if t.match_exact(hay_n):
-                return "exact"
-            if t.match_compact(hay_n, hay_c):
-                return "compact"
+        if any(t.match_exact(hay_n) for t in e.targets):
+            return "exact"
+        if any(t.match_compact(hay_n, hay_c) for t in e.targets):
+            return "compact"
         return None
 
     def build_candidates_section(self, candidates: List[Dict[str, str]]) -> str:

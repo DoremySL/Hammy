@@ -5,7 +5,6 @@ import threading
 import time
 from typing import List, Dict, Any, Iterable, Tuple
 from xml.etree import ElementTree as ET
-from xml.dom import minidom
 
 from .naming import parse_creation_time
 from .utils import to_long_path
@@ -61,6 +60,11 @@ def _add_stream_fields(parent: ET.Element, stream: Dict[str, Any], field_map) ->
             ET.SubElement(parent, xml_tag).text = fmt(val)
 
 
+def _serialize_xml(root: ET.Element) -> str:
+    ET.indent(root, space="    ")
+    return f'<?xml version="1.0" encoding="utf-8"?>\n{ET.tostring(root, encoding="unicode")}\n'
+
+
 def build_nfo_xml(title: str, plot: str, tags: List[str], info: Dict[str, Any],
                   original_name: str, status: str = "ok") -> str:
     """构建 NFO XML 并序列化为字符串。"""
@@ -109,9 +113,7 @@ def build_nfo_xml(title: str, plot: str, tags: List[str], info: Dict[str, Any],
     if thumb_time:
         ET.SubElement(hammy, "thumb_time").text = _safe_xml_text(thumb_time)
 
-    rough = ET.tostring(root, encoding="unicode")
-    reparsed = minidom.parseString(rough)
-    return reparsed.toprettyxml(indent="    ", encoding="utf-8").decode("utf-8")
+    return _serialize_xml(root)
 
 
 def remove_nfo_tag(xml: str, tag: str) -> str:
@@ -119,25 +121,15 @@ def remove_nfo_tag(xml: str, tag: str) -> str:
     if not xml:
         return xml
     try:
-        dom = minidom.parseString(xml.encode("utf-8"))
-    except Exception:
-        return xml
-    root = dom.documentElement
-    if root is None:
+        root = ET.fromstring(xml)
+    except (ET.ParseError, ValueError):
         return xml
     removed = False
-    for el in list(root.childNodes):
-        if el.nodeType == el.ELEMENT_NODE and el.tagName == "tag":
-            val = "".join(c.data for c in el.childNodes if c.nodeType == c.TEXT_NODE).strip()
-            if val == tag:
-                prev = el.previousSibling
-                if prev is not None and prev.nodeType == prev.TEXT_NODE and not prev.data.strip():
-                    root.removeChild(prev)
-                root.removeChild(el)
-                removed = True
-    if not removed:
-        return xml
-    return dom.toxml(encoding="utf-8").decode("utf-8").replace("?><", "?>\n<", 1)
+    for el in list(root):
+        if el.tag == "tag" and (el.text or "").strip() == tag:
+            root.remove(el)
+            removed = True
+    return _serialize_xml(root) if removed else xml
 
 
 def add_nfo_tags(xml: str, items: Iterable[Tuple[str, Tuple[str, ...]]]) -> str:
@@ -145,21 +137,16 @@ def add_nfo_tags(xml: str, items: Iterable[Tuple[str, Tuple[str, ...]]]) -> str:
     if not xml:
         return xml
     try:
-        dom = minidom.parseString(xml.encode("utf-8"))
-    except Exception:
-        return xml
-    root = dom.documentElement
-    if root is None:
+        root = ET.fromstring(xml)
+    except (ET.ParseError, ValueError):
         return xml
     existing = set()
-    hammy = None
-    for el in list(root.childNodes):
-        if el.nodeType != el.ELEMENT_NODE:
-            continue
-        if el.tagName == "tag":
-            existing.add("".join(c.data for c in el.childNodes if c.nodeType == c.TEXT_NODE).strip().lower())
-        elif el.tagName == "hammy" and hammy is None:
-            hammy = el
+    insert_at = len(root)
+    for idx, el in enumerate(root):
+        if el.tag == "tag":
+            existing.add((el.text or "").strip().lower())
+        elif el.tag == "hammy" and insert_at == len(root):
+            insert_at = idx
     added = False
     for label, keys in items:
         t = _safe_xml_text(str(label).strip())
@@ -167,19 +154,12 @@ def add_nfo_tags(xml: str, items: Iterable[Tuple[str, Tuple[str, ...]]]) -> str:
         if not t or not norm_keys or any(k in existing for k in norm_keys):
             continue
         existing.update(norm_keys)
-        el = dom.createElement("tag")
-        el.appendChild(dom.createTextNode(t))
-        if hammy is not None:
-            root.insertBefore(el, hammy)
-            root.insertBefore(dom.createTextNode("\n    "), hammy)
-        else:
-            root.appendChild(dom.createTextNode("    "))
-            root.appendChild(el)
-            root.appendChild(dom.createTextNode("\n"))
+        el = ET.Element("tag")
+        el.text = t
+        root.insert(insert_at, el)
+        insert_at += 1
         added = True
-    if not added:
-        return xml
-    return dom.toxml(encoding="utf-8").decode("utf-8").replace("?><", "?>\n<", 1)
+    return _serialize_xml(root) if added else xml
 
 
 def write_nfo_xml(target: str, content: str) -> None:

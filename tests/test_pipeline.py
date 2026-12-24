@@ -11,22 +11,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from batch_rename.ai import AnalyzeResult
 from batch_rename.config import Config
 from batch_rename.pipeline import (
-    _max_ai_seconds_per_video, _all_queued, AIWorker, BatchPipeline, TaskContext,
-    ready_gate,
+    _all_queued, AIWorker, BatchPipeline, TaskContext, ready_gate,
 )
 from batch_rename.stats import PipelineStats
-
-
-class TestMaxAiSecondsPerVideo(unittest.TestCase):
-    """单视频最坏耗时估算 = (超时 + 宽限) × (重试 + 1)。"""
-
-    def test_formula(self):
-        cfg = Config(ai_timeout=60, retry_times=2)
-        self.assertEqual(_max_ai_seconds_per_video(cfg), (60 + 10) * 3)
-
-    def test_zero_retries(self):
-        cfg = Config(ai_timeout=30, retry_times=0)
-        self.assertEqual(_max_ai_seconds_per_video(cfg), 40)
 
 
 class TestAllQueued(unittest.TestCase):

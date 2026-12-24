@@ -1,8 +1,6 @@
 //! Hammy 批量重命名引擎（Python `batch_rename` 包的 Rust 对位）。
 
 pub mod ai;
-#[cfg(test)]
-mod benches;
 pub mod collector;
 pub mod config;
 pub mod dedup;

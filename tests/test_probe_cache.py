@@ -41,7 +41,7 @@ class TestProbeCache(unittest.TestCase):
             return []
 
         self._patches = [
-            mock.patch.object(video_mod, "_probe_meta", fake_meta),
+            mock.patch.object(video_mod, "probe_meta", fake_meta),
             mock.patch.object(video_mod, "_staggered_keyframe_probe", fake_probe),
             mock.patch.object(video_mod, "_extract_frames_resilient", fake_extract),
             mock.patch.object(video_mod, "preprocess_frames", lambda f, max_side=None: []),
@@ -119,7 +119,7 @@ class TestProbeCache(unittest.TestCase):
 
     def test_meta_failure_not_cached(self):
         calls = []
-        with mock.patch.object(video_mod, "_probe_meta",
+        with mock.patch.object(video_mod, "probe_meta",
                                side_effect=lambda p, s: calls.append(p) or {}):
             self._run()
             self._run()

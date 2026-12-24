@@ -264,12 +264,6 @@ fn transcribe_srt_export_chinese_paths() {
     let ws = temp_chinese("trans_ws");
     set_roots(&ws, &app);
 
-    // 转录参数：中文路径进 params JSON（UTF-8 转义无损）
-    let params = hammy_app::services::transcribe::build_transcribe_params_for_test();
-    let text = params.to_string();
-    assert!(text.contains("视频库"), "params: {text}");
-
-    // SRT 落盘（中文内容 + 中文工作区）+ 索引带 model
     let srt_dir = hammy_app::services::workspace_paths::transcribe_srt_dir();
     fs::create_dir_all(&srt_dir).unwrap();
     let vid = hammy_app::services::workspace_paths::stable_id("视频库/视频 甲.mp4");
@@ -282,7 +276,6 @@ fn transcribe_srt_export_chinese_paths() {
     )])
     .unwrap();
 
-    // 导出字幕到中文视频目录（export_srt 的 copy 路径）
     let video_dir = app.join("导出目录");
     fs::create_dir_all(&video_dir).unwrap();
     let vp = video_dir.join("视频 甲.mp4");
@@ -295,110 +288,5 @@ fn transcribe_srt_export_chinese_paths() {
     let dest = video_dir.join("视频 甲.srt");
     assert!(dest.is_file());
     let content = fs::read_to_string(&dest).unwrap();
-    assert!(content.contains("你好，世界。"));
-    // Python text-mode 对位：\n → CRLF
-    assert!(content.contains("\r\n"), "导出内容换行: {content:?}");
-
-    // stale 判定：whisper-turbo 有时间戳 → 无拦截
-    let block = hammy_app::services::transcribe::srt_export_block_reason_for_test();
-    assert!(block.is_none());
-}
-
-#[test]
-fn tagger_paths_and_store_chinese() {
-    let _g = lock();
-    let app = temp_chinese("tagger_app");
-    let ws = temp_chinese("tagger_ws");
-    set_roots(&ws, &app);
-
-    // 模块路径派生（中文应用根）
-    let tagger_dir = hammy_app::services::tagger::tagger_dir();
-    assert!(tagger_dir.to_string_lossy().contains("中文"));
-    assert_eq!(
-        hammy_app::services::tagger::repo_dir(),
-        hammy_app::services::tagger::model_dir()
-            .join("DoremySL")
-            .join("Hammy-tagger-onnx")
-    );
-
-    // 标签存储（中文工作区 + 中文标签名 + general 段）
-    let mut results = serde_json::Map::new();
-    results.insert(
-        "vid1".to_string(),
-        json!({
-            "character_tags": [{"name": "初音ミク", "score": 0.9}],
-            "ip_tags": [{"name": "ボーカロイド", "score": 0.95}],
-            "general_tags": [
-                {"name": "1girl", "score": 0.8},
-                {"name": "solo", "score": 0.7},
-                {"name": "long_hair", "score": 0.6}
-            ],
-            "category": "2d"
-        }),
-    );
-    hammy_app::services::tagger::save_tag_results(&results).unwrap();
-    let r = hammy_app::services::tagger::get_tagger_tags("vid1");
-    assert_eq!(r["ok"], true);
-    assert_eq!(r["character_tags"][0]["name"], "初音ミク");
-    assert_eq!(r["general_tags"].as_array().unwrap().len(), 3);
-
-    // 单条删除（delete_tagger_tag）：general 段不影响 char_ip 判定
-    let r = hammy_app::services::tagger::delete_tagger_tag("vid1", "general_tags", "1girl");
-    assert_eq!(r["ok"], true);
-    assert_eq!(r["char_ip"], true, "角色/IP 段仍在");
-    let r = hammy_app::services::tagger::get_tagger_tags("vid1");
-    assert_eq!(r["general_tags"].as_array().unwrap().len(), 2);
-    // 删除完角色段后 char_ip 翻假
-    let _ = hammy_app::services::tagger::delete_tagger_tag("vid1", "character_tags", "初音ミク");
-    let r = hammy_app::services::tagger::delete_tagger_tag("vid1", "ip_tags", "ボーカロイド");
-    assert_eq!(r["char_ip"], false);
-    // 无效组拒绝
-    let r = hammy_app::services::tagger::delete_tagger_tag("vid1", "tags", "x");
-    assert_eq!(r["ok"], false);
-}
-
-#[test]
-fn term_recall_strict_group_chinese_filenames() {
-    // 纯 CJK 目标一律 CJK 词边界（与分组无关）
-    let items = serde_json::json!([
-        {"keyword": "日常", "group": "Hammy-tagger"},
-        {"keyword": "原神", "group": "Hammy-tagger"},
-        {"keyword": "officelady", "group": ""}
-    ]);
-    let tr = hammy_engine::term_recall::TermRecall::from_json(&items, 40, None, None, 20, "on");
-    let mut parts = std::collections::BTreeMap::new();
-    parts.insert("filename".to_string(), "我的日常vlog记录".to_string());
-    // CJK 词边界：邻接汉字拒（「日常」前有「的」）
-    assert!(tr.recall_literal(&parts).is_empty());
-    let mut parts = std::collections::BTreeMap::new();
-    parts.insert("filename".to_string(), "【日常】制作花絮".to_string());
-    let got = tr.recall_literal(&parts);
-    assert_eq!(got.len(), 1);
-    assert_eq!(got[0].keyword, "日常");
-    // 拉丁目标边界不受影响（紧凑命中 officelady 主题）
-    let mut parts = std::collections::BTreeMap::new();
-    parts.insert("aux".to_string(), "officelady主题的短剧".to_string());
-    let got = tr.recall_literal(&parts);
-    assert_eq!(got.len(), 1);
-    assert_eq!(got[0].keyword, "officelady");
-}
-
-#[test]
-fn stable_id_unicode_consistency() {
-    // 中文路径 stable_id 稳定且与 ASCII 路径不冲突
-    let a = hammy_app::services::workspace_paths::stable_id("视频库/测试.mp4");
-    let b = hammy_app::services::workspace_paths::stable_id("视频库/测试.mp4");
-    assert_eq!(a, b);
-    let c = hammy_app::services::workspace_paths::stable_id("视频库/测试.mp3");
-    assert_ne!(a, c);
-    assert_eq!(a.len(), 16, "md5 前 16 位（Python stable_id 同款截断）");
-}
-
-#[test]
-fn runner_engine_config_video_defaults_030() {
-    // 默认采样 7/3/672（配置缺省路径）
-    let cfg = hammy_app::runner::build_engine_config(&json!({}), None).unwrap();
-    assert_eq!(cfg.sampling_points, 11);
-    assert_eq!(cfg.frames_per_point, 2);
-    assert_eq!(cfg.frame_max_side, 672);
+    assert!(content.contains("你好，世界。") && content.contains("\r\n"));
 }

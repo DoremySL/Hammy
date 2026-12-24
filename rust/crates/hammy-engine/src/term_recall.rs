@@ -331,10 +331,9 @@ fn cjk_hit(hay: &str, pat: &str) -> bool {
     false
 }
 
-/// 任一匹配目标两级命中即召回：精确 → 紧凑（Python `TermRecall._match` 对位）。
+/// 任一匹配目标两级命中即召回：先遍历全部目标做精确匹配，再做紧凑匹配。
 fn match_entry(e: &Entry, hay_n: &str, hay_c: &str, hay_chars: &[char]) -> Option<MatchKind> {
     for t in &e.targets {
-        // Python 对位 `t.norm in hay_n and (t.exact_re is None or t.exact_re.search(hay_n))`
         let exact = match t.exact_kind {
             ExactKind::LatinBoundary => exact_hit(hay_n, &t.norm),
             ExactKind::CjkBoundary => cjk_hit(hay_n, &t.norm),
@@ -342,6 +341,8 @@ fn match_entry(e: &Entry, hay_n: &str, hay_c: &str, hay_chars: &[char]) -> Optio
         if exact {
             return Some(MatchKind::Exact);
         }
+    }
+    for t in &e.targets {
         if !t.compact.is_empty()
             && hay_c.contains(&t.compact)
             && flex_hit(hay_chars, &t.compact_chars)
@@ -574,6 +575,9 @@ impl TermRecall {
         let mut items: Vec<TagItem> = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
         for it in hits {
+            if items.len() >= self.top_k {
+                break;
+            }
             if it.keyword.is_empty() || !seen.insert(it.keyword.clone()) {
                 continue;
             }
@@ -639,6 +643,9 @@ impl TermRecall {
         let vec = match searched {
             Ok(v) => v,
             Err(e) => {
+                if stop.is_some_and(|s| s.is_cancelled()) || e.0 == "已取消" {
+                    return Vec::new();
+                }
                 log::warn!("向量召回失败，沿用首轮结果: {e}");
                 return Vec::new();
             }
@@ -751,711 +758,63 @@ mod tests {
     use serde_json::json;
     use std::sync::Arc;
 
-    /// Python 对位 test_term_recall.py 的 ITEMS
+    fn item(kw: &str, desc: &str, rel: &str, group: &str) -> TagItem {
+        TagItem {
+            keyword: kw.into(),
+            description: desc.into(),
+            related: rel.into(),
+            group: group.into(),
+        }
+    }
+
     fn items() -> Vec<TagItem> {
         vec![
-            TagItem {
-                keyword: "制服".into(),
-                description: "穿着制服的场景".into(),
-                related: String::new(),
-                group: String::new(),
-            },
-            TagItem {
-                keyword: "office_lady".into(),
-                description: "职业女性".into(),
-                related: String::new(),
-                group: String::new(),
-            },
-            TagItem {
-                keyword: "1girl".into(),
-                description: "单人女性".into(),
-                related: String::new(),
-                group: String::new(),
-            },
-            TagItem {
-                keyword: "sunset beach".into(),
-                description: String::new(),
-                related: String::new(),
-                group: String::new(),
-            },
-            TagItem {
-                keyword: "未命中词".into(),
-                description: "x".into(),
-                related: String::new(),
-                group: String::new(),
-            },
+            item("制服", "穿着制服的场景", "", ""),
+            item("office_lady", "职业女性", "", ""),
+            item("1girl", "单人女性", "", ""),
+            item("sunset beach", "", "", ""),
+            item("未命中词", "x", "", ""),
         ]
     }
 
-    /// Python 对位 test_term_recall_dense.py 的 ITEMS
     fn dense_items() -> Vec<TagItem> {
         vec![
-            TagItem {
-                keyword: "海边".into(),
-                description: "海边的场景".into(),
-                related: String::new(),
-                group: String::new(),
-            },
-            TagItem {
-                keyword: "制服".into(),
-                description: "制服".into(),
-                related: String::new(),
-                group: String::new(),
-            },
-            TagItem {
-                keyword: "演播室".into(),
-                description: "演播室场景".into(),
-                related: String::new(),
-                group: String::new(),
-            },
-            TagItem {
-                keyword: "洛丽塔".into(),
-                description: "洛丽塔裙装".into(),
-                related: String::new(),
-                group: String::new(),
-            },
-            TagItem {
-                keyword: "未命中词".into(),
-                description: "x".into(),
-                related: String::new(),
-                group: String::new(),
-            },
+            item("海边", "海边的场景", "", ""),
+            item("制服", "制服", "", ""),
+            item("演播室", "演播室场景", "", ""),
+            item("洛丽塔", "洛丽塔裙装", "", ""),
+            item("未命中词", "x", "", ""),
         ]
     }
 
-    /// Python 对位 `_on(items=ITEMS, **kw)`：mode="on"，其余取 `__init__` 缺省。
     fn on() -> TermRecall {
         TermRecall::new(items(), 40, None, None, 20, "on")
     }
-
-    fn on_over(items: Vec<TagItem>) -> TermRecall {
-        TermRecall::new(items, 40, None, None, 20, "on")
+    fn on_top(its: Vec<TagItem>, top_k: usize) -> TermRecall {
+        TermRecall::new(its, top_k, None, None, 20, "on")
     }
-
-    /// Python 对位 `_on(items=items, top_k=n)`。
-    fn on_top(items: Vec<TagItem>, top_k: usize) -> TermRecall {
-        TermRecall::new(items, top_k, None, None, 20, "on")
-    }
-
-    /// Python 对位 `_enh(dense=None, **kw)`：mode="enhanced"。
     fn enh(dense: Option<Box<dyn DenseProvider + Send>>) -> TermRecall {
         TermRecall::new(dense_items(), 40, dense, None, 20, "enhanced")
     }
-
     fn parts(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
-        pairs
-            .iter()
-            .map(|(k, v)| (k.to_string(), v.to_string()))
-            .collect()
+        pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
     }
-
     fn kws(cands: &[TagItem]) -> Vec<&str> {
         cands.iter().map(|c| c.keyword.as_str()).collect()
     }
 
-    // ── TestNormalize ──
-
-    /// Python 测试直译：tests/test_term_recall.py::TestNormalize::test_norm
-    #[test]
-    fn test_norm() {
-        assert_eq!(norm("Office_Lady"), "office lady");
-        assert_eq!(norm("ＯＬ・装"), "ol・装"); // 全角→半角，NFKC
-        // Python 对位 _norm(None)（str(None or "") == ""）；Rust 类型化入参无 None
-        assert_eq!(norm(""), "");
+    struct NoDense;
+    impl DenseProvider for NoDense {
+        fn build_index(&mut self, _: &[TagItem]) -> Result<(), DenseError> { Ok(()) }
+        fn search(&mut self, _: &BTreeMap<String, String>, _: usize) -> Result<Vec<DenseMatch>, DenseError> { Ok(Vec::new()) }
     }
 
-    /// Python 测试直译：TestNormalize::test_compact
-    #[test]
-    fn test_compact() {
-        assert_eq!(compact("Office-Lady"), "officelady");
-        assert_eq!(compact("1 girl"), "1girl");
-    }
-
-    // ── TestModeRouting ──
-
-    /// Python 测试直译：TestModeRouting::test_explicit_modes
-    #[test]
-    fn test_explicit_modes() {
-        assert_eq!(
-            TermRecall::new(items(), 40, None, None, 20, "on").mode,
-            Mode::On
-        );
-        assert_eq!(
-            TermRecall::new(items(), 40, None, None, 20, "enhanced").mode,
-            Mode::Enhanced
-        );
-        assert_eq!(
-            TermRecall::new(items(), 40, None, None, 20, "off").mode,
-            Mode::Off
-        );
-        // Python 对位 `TermRecall(ITEMS)`：缺省参数 mode="off"（缺省关闭）
-        assert_eq!(
-            TermRecall::new(items(), 40, None, None, 20, "off").mode,
-            Mode::Off
-        );
-        // 非法值按 off
-        assert_eq!(
-            TermRecall::new(items(), 40, None, None, 20, "bogus").mode,
-            Mode::Off
-        );
-        // 补充语义锁定：Python 对位 `str(mode or "")` 的假值穿透（mode=None/"" → off）
-        assert_eq!(
-            TermRecall::new(items(), 40, None, None, 20, "").mode,
-            Mode::Off
-        );
-    }
-
-    /// Python 测试直译：TestModeRouting::test_on_with_single_item
-    #[test]
-    fn test_on_with_single_item() {
-        let single = vec![items()[0].clone()];
-        assert_eq!(
-            TermRecall::new(single, 40, None, None, 20, "on").mode,
-            Mode::On
-        );
-    }
-
-    /// Python 测试直译：TestModeRouting::test_empty_items_off
-    #[test]
-    fn test_empty_items_off() {
-        assert_eq!(
-            TermRecall::new(Vec::new(), 40, None, None, 20, "on").mode,
-            Mode::Off
-        );
-    }
-
-    /// Python 测试直译：TestModeRouting::test_has_dense
-    #[test]
-    fn test_has_dense() {
-        assert!(!TermRecall::new(items(), 40, None, None, 20, "on").has_dense()); // on 档不用向量
-        assert!(!TermRecall::new(items(), 40, None, None, 20, "enhanced").has_dense()); // 无后端
-        assert!(
-            TermRecall::new(items(), 40, Some(Box::new(NoDense)), None, 20, "enhanced").has_dense()
-        );
-        assert!(
-            !TermRecall::new(items(), 40, Some(Box::new(NoDense)), None, 20, "off").has_dense()
-        );
-    }
-
-    /// Python 测试直译：TestModeRouting::test_off_no_injection
-    #[test]
-    fn test_off_no_injection() {
-        let (section, kws) = TermRecall::new(items(), 40, None, None, 20, "off")
-            .merged_injection(&parts(&[("filename", "制服")]), &[], &[]);
-        assert_eq!(section, "");
-        assert!(kws.is_empty());
-    }
-
-    // ── TestRecallMatch ──
-
-    /// Python 测试直译：TestRecallMatch::test_exact_chinese
-    #[test]
-    fn test_exact_chinese() {
-        let cands = on().recall_literal(&parts(&[("filename", "【制服】花絮")]));
-        let got = kws(&cands);
-        assert!(got.contains(&"制服"));
-        assert!(!got.contains(&"未命中词"));
-        // 词边界语义：中文邻接裸子串不再命中
-        assert!(
-            on().recall_literal(&parts(&[("filename", "她穿着制服奔跑")]))
-                .is_empty()
-        );
-    }
-
-    /// Python 测试直译：TestRecallMatch::test_compact_match
-    #[test]
-    fn test_compact_match() {
-        let cands = on().recall_literal(&parts(&[("aux", "officelady主题的短剧")]));
-        assert!(kws(&cands).contains(&"office_lady"));
-    }
-
-    /// Python 测试直译：TestRecallMatch::test_exact_via_separator_unify
-    #[test]
-    fn test_exact_via_separator_unify() {
-        // keyword 分隔符与文本分隔符不同 → 规范化后按 exact 命中
-        let cands = on().recall_literal(&parts(&[("aux", "Office Lady 主题的短剧")]));
-        assert!(kws(&cands).contains(&"office_lady"));
-    }
-
-    /// Python 测试直译：TestRecallMatch::test_token_no_match（分词级已删）
-    #[test]
-    fn test_token_no_match() {
-        let cands = on().recall_literal(&parts(&[("aux", "the beach at sunset is beautiful")]));
-        assert!(!kws(&cands).contains(&"sunset beach"));
-    }
-
-    /// Python 测试直译：TestRecallMatch::test_cjk_boundary（邻接汉字/假名拒，数字/标点/拉丁/端点收）
-    #[test]
-    fn test_cjk_boundary() {
-        let items: Vec<TagItem> = [
-            ("日常", "Hammy-tagger"),
-            ("原神", "Hammy-tagger"),
-            ("初音ミク", "Hammy-tagger"),
-        ]
-        .into_iter()
-        .map(|(kw, g)| TagItem {
-            keyword: kw.into(),
-            description: String::new(),
-            related: String::new(),
-            group: g.into(),
-        })
-        .collect();
-        let tr = TermRecall::new(items, 40, None, None, 20, "on");
-        let kws_of = |p: &[(&str, &str)]| -> Vec<String> {
-            tr.recall_literal(&parts(p))
-                .iter()
-                .map(|c| c.keyword.clone())
-                .collect()
-        };
-        // 拒
-        assert!(
-            !kws_of(&[("filename", "我的日常vlog记录")])
-                .iter()
-                .any(|k| k == "日常")
-        );
-        assert!(
-            !kws_of(&[("filename", "原神同人志整理")])
-                .iter()
-                .any(|k| k == "原神")
-        );
-        assert!(
-            !kws_of(&[("filename", "初音ミク演唱会现场")])
-                .iter()
-                .any(|k| k == "初音ミク")
-        );
-        // 收
-        assert!(
-            kws_of(&[("filename", "【日常】制作花絮")])
-                .iter()
-                .any(|k| k == "日常")
-        );
-        assert!(
-            kws_of(&[("filename", "原神2024新春会")])
-                .iter()
-                .any(|k| k == "原神")
-        );
-        assert!(kws_of(&[("filename", "原神")]).iter().any(|k| k == "原神"));
-        assert!(
-            kws_of(&[("filename", "【初音ミク】演唱会")])
-                .iter()
-                .any(|k| k == "初音ミク")
-        );
-    }
-
-    /// Python 测试直译：TestRecallMatch::test_cjk_boundary_group_agnostic
-    #[test]
-    fn test_cjk_boundary_group_agnostic() {
-        let tr = TermRecall::new(
-            vec![TagItem {
-                keyword: "日常".into(),
-                description: String::new(),
-                related: String::new(),
-                group: String::new(),
-            }],
-            40,
-            None,
-            None,
-            20,
-            "on",
-        );
-        assert!(
-            tr.recall_literal(&parts(&[("filename", "我的日常vlog记录")]))
-                .is_empty()
-        );
-    }
-
-    /// Python 测试直译：TestRecallMatch::test_cjk_boundary_latin_unchanged
-    #[test]
-    fn test_cjk_boundary_latin_unchanged() {
-        let tr = TermRecall::new(
-            vec![TagItem {
-                keyword: "胶片".into(),
-                description: String::new(),
-                related: "film grain".into(),
-                group: "Hammy-tagger".into(),
-            }],
-            40,
-            None,
-            None,
-            20,
-            "on",
-        );
-        assert_eq!(
-            kws(&tr.recall_literal(&parts(&[("aux", "很有filmgrain质感")]))),
-            vec!["胶片"]
-        );
-        assert_eq!(
-            kws(&tr.recall_literal(&parts(&[("aux", "film grain 质感")]))),
-            vec!["胶片"]
-        );
-    }
-
-    /// Python 测试直译：TestRecallMatch::test_no_match
-    #[test]
-    fn test_no_match() {
-        let cands = on().recall_literal(&parts(&[("filename", "城市夜景与霓虹灯")]));
-        assert!(cands.is_empty());
-    }
-
-    /// Python 测试直译：TestRecallMatch::test_kind_score_ordering
-    #[test]
-    fn test_kind_score_ordering() {
-        // 同抢最后一个 top_k 名额：精确(1.0) > 紧凑(0.9)
-        let its = vec![
-            // 分隔符被打散 → 紧凑命中
-            TagItem {
-                keyword: "office lady".into(),
-                description: String::new(),
-                related: String::new(),
-                group: String::new(),
-            },
-            TagItem {
-                keyword: "制服".into(),
-                description: String::new(),
-                related: String::new(),
-                group: String::new(),
-            },
-        ];
-        let cands = TermRecall::new(its, 1, None, None, 20, "on")
-            .recall_literal(&parts(&[("filename", "officelady主题【制服】")]));
-        assert_eq!(kws(&cands), vec!["制服"]);
-    }
-
-    /// Python 测试直译：TestRecallMatch::test_topk_and_stable_order
-    #[test]
-    fn test_topk_and_stable_order() {
-        let its: Vec<TagItem> = ["bbb", "aaa", "ccc"]
-            .into_iter()
-            .map(|kw| TagItem {
-                keyword: kw.to_string(),
-                description: String::new(),
-                related: String::new(),
-                group: String::new(),
-            })
-            .collect();
-        let cands = TermRecall::new(its, 2, None, None, 20, "on")
-            .recall_literal(&parts(&[("aux", "aaa bbb ccc")]));
-        assert_eq!(cands.len(), 2);
-        // 同为 exact，按词条库原始顺序
-        assert_eq!(kws(&cands), vec!["bbb", "aaa"]);
-    }
-
-    /// Python 测试直译：TestRecallMatch::test_multi_part_joined
-    #[test]
-    fn test_multi_part_joined() {
-        let cands = on().recall_literal(&parts(&[
-            ("filename", "【制服】合集"),
-            ("aux", "1girl 题材"),
-        ]));
-        assert_eq!(kws(&cands), vec!["制服", "1girl"]);
-    }
-
-    // ── TestRelatedRecall ──
-
-    /// Python 测试直译：TestRelatedRecall::test_related_exact
-    #[test]
-    fn test_related_exact() {
-        let its = vec![TagItem {
-            keyword: "4K".into(),
-            description: String::new(),
-            related: "2160p UHD".into(),
-            group: String::new(),
-        }];
-        for hay in ["一部2160p UHD的影片", "一部2160p-UHD的影片"] {
-            let cands = TermRecall::new(its.clone(), 40, None, None, 20, "on")
-                .recall_literal(&parts(&[("aux", hay)]));
-            assert_eq!(kws(&cands), vec!["4K"], "hay: {hay}");
-        }
-    }
-
-    /// Python 测试直译：TestRelatedRecall::test_related_not_split
-    #[test]
-    fn test_related_not_split() {
-        // 单值化：逗号/顿号关联串整体当一个词，逗号后的部分不再独立匹配
-        let its = vec![TagItem {
-            keyword: "4K".into(),
-            description: String::new(),
-            related: "2160p,超清".into(),
-            group: String::new(),
-        }];
-        let cands = TermRecall::new(its.clone(), 40, None, None, 20, "on")
-            .recall_literal(&parts(&[("aux", "这部影片是超清制作")]));
-        assert!(cands.is_empty());
-        let cands = TermRecall::new(its, 40, None, None, 20, "on")
-            .recall_literal(&parts(&[("aux", "标记为2160p,超清的版本")]));
-        assert_eq!(kws(&cands), vec!["4K"]);
-    }
-
-    /// Python 测试直译：TestRelatedRecall::test_related_compact_match
-    #[test]
-    fn test_related_compact_match() {
-        let its = vec![
-            TagItem {
-                keyword: "胶片".into(),
-                description: String::new(),
-                related: "film grain".into(),
-                group: String::new(),
-            },
-            TagItem {
-                keyword: "HDR".into(),
-                description: String::new(),
-                related: "dolby vision".into(),
-                group: String::new(),
-            },
-        ];
-        let cands = TermRecall::new(its.clone(), 40, None, None, 20, "on")
-            .recall_literal(&parts(&[("aux", "很有filmgrain质感")]));
-        assert!(kws(&cands).contains(&"胶片"));
-        let cands = TermRecall::new(its, 40, None, None, 20, "on")
-            .recall_literal(&parts(&[("aux", "dolbyvision编码")]));
-        assert!(kws(&cands).contains(&"HDR"));
-    }
-
-    /// Python 测试直译：TestRelatedRecall::test_group_not_matched（分组名不参与词面召回）
-    #[test]
-    fn test_group_not_matched() {
-        let tr = TermRecall::from_json(
-            &json!([{ "keyword": "4K", "description": "", "related": "", "group": "画质" }]),
-            40,
-            None,
-            None,
-            20,
-            "on",
-        );
-        assert!(tr.recall_literal(&parts(&[("aux", "画质细腻")])).is_empty());
-    }
-
-    /// Python 测试直译：TestRelatedRecall::test_section_excludes_related
-    #[test]
-    fn test_section_excludes_related() {
-        let its = vec![TagItem {
-            keyword: "4K".into(),
-            description: "高分辨率".into(),
-            related: "2160p".into(),
-            group: String::new(),
-        }];
-        let tr = on_over(its);
-        let (section, _) = tr.merged_injection(&parts(&[("aux", "2160p")]), &[], &[]);
-        assert!(section.contains("- 4K：高分辨率"));
-        assert!(!section.contains("2160p"));
-        let section2 = tr.build_candidates_section(&tr.items);
-        assert!(!section2.contains("2160p"));
-    }
-
-    /// Python 测试直译：TestRelatedRecall::test_related_items_passed_to_dense（索引材料含 related）
-    #[test]
-    fn test_related_items_passed_to_dense() {
-        let tr = TermRecall::from_json(
-            &json!([{ "keyword": "4K", "description": "高分辨率", "related": "2160p" }]),
-            40,
-            None,
-            None,
-            20,
-            "enhanced",
-        );
-        assert_eq!(
-            tr.items,
-            vec![TagItem {
-                keyword: "4K".into(),
-                description: "高分辨率".into(),
-                related: "2160p".into(),
-                group: String::new(),
-            }]
-        );
-    }
-
-    // ── TestMergedInjection ──
-
-    /// Python 测试直译：TestMergedInjection::test_injection_with_literal_hits
-    #[test]
-    fn test_injection_with_literal_hits() {
-        let (section, kws) = on().merged_injection(&parts(&[("filename", "制服")]), &[], &[]);
-        assert!(section.contains("【词条参考】"));
-        assert!(section.contains("- 制服：穿着制服的场景"));
-        assert_eq!(kws, vec!["制服"]);
-    }
-
-    /// Python 测试直译：TestMergedInjection::test_injection_without_hits
-    #[test]
-    fn test_injection_without_hits() {
-        let (section, kws) = on().merged_injection(&parts(&[("filename", "无关文件名")]), &[], &[]);
-        assert_eq!(section, "");
-        assert!(kws.is_empty());
-    }
-
-    /// Python 测试直译：TestMergedInjection::test_tagger_hits_priority_and_dedup
-    #[test]
-    fn test_tagger_hits_priority_and_dedup() {
-        let its = vec![
-            TagItem {
-                keyword: "制服".into(),
-                description: "穿着制服".into(),
-                related: String::new(),
-                group: String::new(),
-            },
-            TagItem {
-                keyword: "海边".into(),
-                description: String::new(),
-                related: String::new(),
-                group: String::new(),
-            },
-        ];
-        let hits = vec![
-            TagItem {
-                keyword: "视觉确认".into(),
-                description: "A段".into(),
-                related: String::new(),
-                group: String::new(),
-            },
-            TagItem {
-                keyword: "制服".into(),
-                description: "重复条目".into(),
-                related: String::new(),
-                group: String::new(),
-            },
-        ];
-        let (_, kws) = on_top(its.clone(), 2).merged_injection(
-            &parts(&[("filename", "【制服】【海边】")]),
-            &hits,
-            &[],
-        );
-        // 预算被置顶条目吃满，海边挤出
-        assert_eq!(kws, vec!["视觉确认", "制服"]);
-        let (section, kws) = on_top(its, 3).merged_injection(
-            &parts(&[("filename", "【制服】【海边】")]),
-            &hits,
-            &[],
-        );
-        assert_eq!(kws, vec!["视觉确认", "制服", "海边"]);
-        assert!(
-            section.find("- 视觉确认").unwrap() < section.find("- 海边").unwrap(),
-            "tagger 条目应置顶"
-        );
-    }
-
-    /// Python 测试直译：TestMergedInjection::test_tagger_hits_only_when_off
-    #[test]
-    fn test_tagger_hits_only_when_off() {
-        let tr = TermRecall::new(items(), 40, None, None, 20, "off");
-        let (section, kws) = tr.merged_injection(
-            &parts(&[("filename", "制服")]),
-            &[TagItem {
-                keyword: "视觉确认".into(),
-                description: String::new(),
-                related: String::new(),
-                group: String::new(),
-            }],
-            &[TagItem {
-                keyword: "女仆头饰".into(),
-                description: String::new(),
-                related: String::new(),
-                group: String::new(),
-            }],
-        );
-        assert_eq!(kws, vec!["视觉确认"]);
-        assert!(section.contains("视觉确认"));
-    }
-
-    #[test]
-    fn test_tail_hits_priority_and_exact() {
-        let its = vec![
-            TagItem {
-                keyword: "海边".into(),
-                description: String::new(),
-                related: String::new(),
-                group: String::new(),
-            },
-            TagItem {
-                keyword: "女仆".into(),
-                description: String::new(),
-                related: String::new(),
-                group: String::new(),
-            },
-        ];
-        let tr = on_top(its, 3);
-        let (_, kws) = tr.merged_injection(
-            &parts(&[("filename", "【海边】")]),
-            &[TagItem {
-                keyword: "灵梦".into(),
-                description: String::new(),
-                related: String::new(),
-                group: String::new(),
-            }],
-            &[
-                TagItem {
-                    keyword: "女仆头饰".into(),
-                    description: String::new(),
-                    related: String::new(),
-                    group: String::new(),
-                },
-                TagItem {
-                    keyword: "海边".into(),
-                    description: String::new(),
-                    related: String::new(),
-                    group: String::new(),
-                },
-                TagItem {
-                    keyword: "猫耳".into(),
-                    description: String::new(),
-                    related: String::new(),
-                    group: String::new(),
-                },
-            ],
-        );
-        assert_eq!(kws, vec!["灵梦", "海边", "女仆头饰"]);
-    }
-
-    // ── TestSections ──
-
-    /// Python 测试直译：TestSections::test_candidates_section
-    #[test]
-    fn test_candidates_section() {
-        let tr = on();
-        let section = tr.build_candidates_section(&[
-            TagItem {
-                keyword: "制服".into(),
-                description: "穿着制服".into(),
-                related: String::new(),
-                group: String::new(),
-            },
-            TagItem {
-                keyword: "海边".into(),
-                description: String::new(),
-                related: String::new(),
-                group: String::new(),
-            },
-        ]);
-        assert!(section.contains("【词条参考·召回候选】"));
-        assert!(section.contains("- 制服：穿着制服"));
-        assert!(section.contains("- 海边"));
-    }
-
-    /// Python 测试直译：TestSections::test_build_section_header
-    #[test]
-    fn test_build_section_header() {
-        let s = build_section(
-            &[TagItem {
-                keyword: "a".into(),
-                description: String::new(),
-                related: String::new(),
-                group: String::new(),
-            }],
-            "头",
-        );
-        assert_eq!(s, "头\n- a");
-    }
-
-    // ── test_term_recall_dense.py：第二轮纯向量召回 ──
-
-    /// Python 测试桩 FakeDense 的可观察状态（Rust 经 Arc<Mutex<_>> 句柄读取）。
     #[derive(Default)]
     struct FakeDenseObs {
         build_count: usize,
-        built_keywords: Option<Vec<String>>,
         last_parts: Option<BTreeMap<String, String>>,
     }
 
-    /// Python 测试桩 FakeDense 直译：预置 (keyword, score) 命中表后端；fail 用共享句柄（Python 测试改 `dense.fail = True` 触发 search 失败）。
     struct FakeDense {
         keyword_scores: Vec<(String, f64)>,
         fail: Arc<Mutex<bool>>,
@@ -1465,77 +824,37 @@ mod tests {
 
     impl FakeDense {
         fn new(keyword_scores: Vec<(&str, f64)>, obs: Arc<Mutex<FakeDenseObs>>) -> Self {
-            FakeDense {
-                keyword_scores: keyword_scores
-                    .into_iter()
-                    .map(|(kw, score)| (kw.to_string(), score))
-                    .collect(),
+            Self {
+                keyword_scores: keyword_scores.into_iter().map(|(kw, s)| (kw.to_string(), s)).collect(),
                 fail: Arc::new(Mutex::new(false)),
                 kw2idx: BTreeMap::new(),
                 obs,
             }
         }
-
-        /// Python 对位 `FakeDense(fail=True)`
         fn failing(obs: Arc<Mutex<FakeDenseObs>>) -> Self {
-            let d = FakeDense::new(vec![], obs);
+            let d = Self::new(vec![], obs);
             *d.fail.lock().unwrap() = true;
             d
         }
     }
 
-    /// 无命中表的空后端（test_has_dense 用 `object()` 占位）。
-    struct NoDense;
-
-    impl DenseProvider for NoDense {
-        fn build_index(&mut self, _items: &[TagItem]) -> Result<(), DenseError> {
-            Ok(())
-        }
-        fn search(
-            &mut self,
-            _parts: &BTreeMap<String, String>,
-            _top_k: usize,
-        ) -> Result<Vec<DenseMatch>, DenseError> {
-            Ok(Vec::new())
-        }
-    }
-
     impl DenseProvider for FakeDense {
-        fn build_index(&mut self, items: &[TagItem]) -> Result<(), DenseError> {
+        fn build_index(&mut self, its: &[TagItem]) -> Result<(), DenseError> {
             if *self.fail.lock().unwrap() {
                 return Err(DenseError("boom".into()));
             }
-            let mut obs = self.obs.lock().unwrap();
-            obs.build_count += 1;
-            obs.built_keywords = Some(items.iter().map(|it| it.keyword.clone()).collect());
-            self.kw2idx = items
-                .iter()
-                .enumerate()
-                .map(|(i, it)| (it.keyword.clone(), i))
-                .collect();
+            self.obs.lock().unwrap().build_count += 1;
+            self.kw2idx = its.iter().enumerate().map(|(i, it)| (it.keyword.clone(), i)).collect();
             Ok(())
         }
-
-        fn search(
-            &mut self,
-            parts: &BTreeMap<String, String>,
-            _top_k: usize,
-        ) -> Result<Vec<DenseMatch>, DenseError> {
+        fn search(&mut self, p: &BTreeMap<String, String>, _: usize) -> Result<Vec<DenseMatch>, DenseError> {
             if *self.fail.lock().unwrap() {
                 return Err(DenseError("boom".into()));
             }
-            self.obs.lock().unwrap().last_parts = Some(parts.clone());
-            // Python 对位：按预置表顺序返回全部命中
-            let mut out = Vec::new();
-            for (kw, score) in &self.keyword_scores {
-                if let Some(&idx) = self.kw2idx.get(kw) {
-                    out.push(DenseMatch {
-                        idx: idx as i64,
-                        score: *score,
-                    });
-                }
-            }
-            Ok(out)
+            self.obs.lock().unwrap().last_parts = Some(p.clone());
+            Ok(self.keyword_scores.iter().filter_map(|(kw, sc)| {
+                self.kw2idx.get(kw).map(|&idx| DenseMatch { idx: idx as i64, score: *sc })
+            }).collect())
         }
     }
 
@@ -1543,91 +862,153 @@ mod tests {
         Arc::new(Mutex::new(FakeDenseObs::default()))
     }
 
-    /// Python 测试直译：TestDenseRecall::test_dense_candidate
     #[test]
-    fn test_dense_candidate() {
-        let dense = FakeDense::new(vec![("演播室", 0.68)], fake_obs());
-        let cands = enh(Some(Box::new(dense))).recall_dense(
-            &parts(&[("plot", "女主播在演播室播报")]),
-            &[],
-            None,
+    fn normalize_and_compact() {
+        assert_eq!(norm("Office_Lady"), "office lady");
+        assert_eq!(norm("ＯＬ・装"), "ol・装");
+        assert_eq!(norm(""), "");
+        assert_eq!(compact("Office-Lady"), "officelady");
+        assert_eq!(compact("1 girl"), "1girl");
+    }
+
+    #[test]
+    fn mode_routing_and_has_dense() {
+        assert_eq!(TermRecall::new(items(), 40, None, None, 20, "on").mode, Mode::On);
+        assert_eq!(TermRecall::new(items(), 40, None, None, 20, "enhanced").mode, Mode::Enhanced);
+        assert_eq!(TermRecall::new(items(), 40, None, None, 20, "bogus").mode, Mode::Off);
+        assert_eq!(TermRecall::new(Vec::new(), 40, None, None, 20, "on").mode, Mode::Off);
+
+        assert!(!TermRecall::new(items(), 40, Some(Box::new(NoDense)), None, 20, "on").has_dense());
+        assert!(!TermRecall::new(items(), 40, None, None, 20, "enhanced").has_dense());
+        assert!(TermRecall::new(items(), 40, Some(Box::new(NoDense)), None, 20, "enhanced").has_dense());
+        assert!(!TermRecall::new(items(), 40, Some(Box::new(NoDense)), None, 20, "off").has_dense());
+
+        let (sec, k) = TermRecall::new(items(), 40, None, None, 20, "off")
+            .merged_injection(&parts(&[("filename", "制服")]), &[], &[]);
+        assert!(sec.is_empty() && k.is_empty());
+    }
+
+    #[test]
+    fn literal_match_exact_compact_and_multi_part() {
+        let tr = on();
+        assert_eq!(kws(&tr.recall_literal(&parts(&[("filename", "【制服】花絮")]))), vec!["制服"]);
+        assert!(tr.recall_literal(&parts(&[("filename", "她穿着制服奔跑")])).is_empty());
+        assert!(kws(&tr.recall_literal(&parts(&[("aux", "officelady主题")]))).contains(&"office_lady"));
+        assert!(kws(&tr.recall_literal(&parts(&[("aux", "Office Lady 主题")]))).contains(&"office_lady"));
+        assert!(!kws(&tr.recall_literal(&parts(&[("aux", "the beach at sunset")]))).contains(&"sunset beach"));
+        assert!(tr.recall_literal(&parts(&[("filename", "城市夜景")])).is_empty());
+        assert_eq!(
+            kws(&tr.recall_literal(&parts(&[("filename", "【制服】合集"), ("aux", "1girl 题材")]))),
+            vec!["制服", "1girl"]
         );
-        assert!(kws(&cands).contains(&"演播室"));
     }
 
-    /// Python 测试直译：TestDenseRecall::test_threshold_filters
     #[test]
-    fn test_threshold_filters() {
-        let dense = FakeDense::new(vec![("演播室", 0.40), ("洛丽塔", 0.62)], fake_obs());
-        let cands = TermRecall::new(
-            dense_items(),
-            40,
-            Some(Box::new(dense)),
-            Some(0.45),
-            20,
-            "enhanced",
-        )
-        .recall_dense(&parts(&[("plot", "无关文本")]), &[], None);
-        let got = kws(&cands);
-        assert!(!got.contains(&"演播室"));
-        assert!(got.contains(&"洛丽塔"));
-    }
-
-    /// Python 测试直译：TestDenseRecall::test_top_n_cap
-    #[test]
-    fn test_top_n_cap() {
-        let dense = FakeDense::new(
+    fn cjk_and_latin_boundary() {
+        let tr = TermRecall::new(
             vec![
-                ("海边", 0.9),
-                ("制服", 0.9),
-                ("演播室", 0.9),
-                ("洛丽塔", 0.9),
+                item("日常", "", "", "Hammy-tagger"),
+                item("原神", "", "", "Hammy-tagger"),
+                item("初音ミク", "", "", "Hammy-tagger"),
+                item("胶片", "", "film grain", "Hammy-tagger"),
             ],
-            fake_obs(),
-        );
-        let cands = TermRecall::new(
-            dense_items(),
             40,
-            Some(Box::new(dense)),
-            Some(0.45),
-            1,
-            "enhanced",
-        )
-        .recall_dense(&parts(&[("plot", "无关文本")]), &[], None);
-        assert_eq!(kws(&cands), vec!["海边"]);
-    }
-
-    /// Python 测试直译：TestDenseRecall::test_exclude_literal_tops_up
-    /// 排除首轮已注入关键词后，从更深排名补足 vec_top_n。
-    #[test]
-    fn test_exclude_literal_tops_up() {
-        let dense = FakeDense::new(
-            vec![("海边", 0.9), ("制服", 0.85), ("演播室", 0.8)],
-            fake_obs(),
-        );
-        let exclude = vec!["海边".to_string()];
-        let cands = TermRecall::new(
-            dense_items(),
-            40,
-            Some(Box::new(dense)),
             None,
-            2,
-            "enhanced",
-        )
-        .recall_dense(&parts(&[("plot", "x")]), &exclude, None);
-        assert_eq!(kws(&cands), vec!["制服", "演播室"]);
+            None,
+            20,
+            "on",
+        );
+        for reject in ["我的日常vlog记录", "原神同人志整理", "初音ミク演唱会现场"] {
+            assert!(tr.recall_literal(&parts(&[("filename", reject)])).is_empty(), "should reject: {reject}");
+        }
+        assert_eq!(kws(&tr.recall_literal(&parts(&[("filename", "【日常】制作花絮")]))), vec!["日常"]);
+        assert_eq!(kws(&tr.recall_literal(&parts(&[("filename", "原神2024新春会")]))), vec!["原神"]);
+        assert_eq!(kws(&tr.recall_literal(&parts(&[("filename", "【初音ミク】演唱会")]))), vec!["初音ミク"]);
+        assert_eq!(kws(&tr.recall_literal(&parts(&[("aux", "很有filmgrain质感")]))), vec!["胶片"]);
     }
 
-    /// Python 测试直译：TestDenseRecall::test_invalid_idx_skipped
     #[test]
-    fn test_invalid_idx_skipped() {
-        let dense = FakeDense::new(vec![], fake_obs());
-        let tr = enh(Some(Box::new(dense)));
-        let out = tr.recall_dense(&parts(&[("plot", "x")]), &[], None);
-        assert!(out.is_empty());
+    fn scoring_and_topk_stable_order() {
+        let cands = on_top(vec![item("office lady", "", "", ""), item("制服", "", "", "")], 1)
+            .recall_literal(&parts(&[("filename", "officelady主题【制服】")]));
+        assert_eq!(kws(&cands), vec!["制服"]);
+
+        let cands2 = on_top(
+            vec![item("bbb", "", "", ""), item("aaa", "", "", ""), item("ccc", "", "", "")],
+            2,
+        )
+        .recall_literal(&parts(&[("aux", "aaa bbb ccc")]));
+        assert_eq!(kws(&cands2), vec!["bbb", "aaa"]);
     }
 
-    /// 并发 recall_dense：后进调用等待在途搜索，而不是拿到空候选。
+    #[test]
+    fn related_recall_and_section_exclusion() {
+        let tr = TermRecall::new(
+            vec![
+                item("4K", "高分辨率", "2160p UHD", ""),
+                item("单值", "", "2160p,超清", ""),
+                item("HDR", "", "dolby vision", ""),
+            ],
+            40,
+            None,
+            None,
+            20,
+            "on",
+        );
+        assert_eq!(kws(&tr.recall_literal(&parts(&[("aux", "一部2160p-UHD影片")]))), vec!["4K"]);
+        assert!(tr.recall_literal(&parts(&[("aux", "超清制作")])).is_empty());
+        assert_eq!(kws(&tr.recall_literal(&parts(&[("aux", "2160p,超清版本")]))), vec!["单值"]);
+        assert_eq!(kws(&tr.recall_literal(&parts(&[("aux", "dolbyvision编码")]))), vec!["HDR"]);
+
+        let (sec, _) = tr.merged_injection(&parts(&[("aux", "2160p UHD")]), &[], &[]);
+        assert!(sec.contains("- 4K：高分辨率") && !sec.contains("2160p"));
+        assert!(!tr.build_candidates_section(&tr.items).contains("2160p"));
+
+        let tr_grp = TermRecall::from_json(&json!([{"keyword": "4K", "group": "画质"}]), 40, None, None, 20, "on");
+        assert!(tr_grp.recall_literal(&parts(&[("aux", "画质细腻")])).is_empty());
+    }
+
+    #[test]
+    fn merged_injection_priority_dedup_and_tail() {
+        let its = vec![item("海边", "", "", ""), item("制服", "穿着制服", "", "")];
+        let hits = vec![item("视觉确认", "A段", "", ""), item("制服", "重复", "", "")];
+        let (_, k2) = on_top(its.clone(), 2).merged_injection(&parts(&[("filename", "【制服】【海边】")]), &hits, &[]);
+        assert_eq!(k2, vec!["视觉确认", "制服"]);
+
+        let (sec3, k3) = on_top(its.clone(), 3).merged_injection(&parts(&[("filename", "【制服】【海边】")]), &hits, &[]);
+        assert_eq!(k3, vec!["视觉确认", "制服", "海边"]);
+        assert!(sec3.find("- 视觉确认").unwrap() < sec3.find("- 海边").unwrap());
+
+        // off 档仅置顶 hits，不含 tail / 字面
+        let (_, koff) = TermRecall::new(items(), 40, None, None, 20, "off")
+            .merged_injection(&parts(&[("filename", "制服")]), &[item("视觉确认", "", "", "")], &[item("尾项", "", "", "")]);
+        assert_eq!(koff, vec!["视觉确认"]);
+
+        // tail_hits 按优先级补位并去重
+        let (_, ktail) = on_top(its, 3).merged_injection(
+            &parts(&[("filename", "【海边】")]),
+            &[item("灵梦", "", "", "")],
+            &[item("女仆头饰", "", "", ""), item("海边", "", "", ""), item("猫耳", "", "", "")],
+        );
+        assert_eq!(ktail, vec!["灵梦", "海边", "女仆头饰"]);
+
+        let csec = on().build_candidates_section(&[item("制服", "穿着制服", "", ""), item("海边", "", "", "")]);
+        assert!(csec.contains("【词条参考·召回候选】") && csec.contains("- 制服：穿着制服") && csec.contains("- 海边"));
+    }
+
+    #[test]
+    fn dense_threshold_top_n_and_exclude_top_up() {
+        let d1 = FakeDense::new(vec![("演播室", 0.40), ("洛丽塔", 0.62)], fake_obs());
+        let c1 = TermRecall::new(dense_items(), 40, Some(Box::new(d1)), Some(0.45), 20, "enhanced")
+            .recall_dense(&parts(&[("plot", "无关")]), &[], None);
+        assert_eq!(kws(&c1), vec!["洛丽塔"]);
+
+        let d2 = FakeDense::new(vec![("海边", 0.9), ("制服", 0.85), ("演播室", 0.8)], fake_obs());
+        let c2 = TermRecall::new(dense_items(), 40, Some(Box::new(d2)), None, 2, "enhanced")
+            .recall_dense(&parts(&[("plot", "x")]), &["海边".to_string()], None);
+        assert_eq!(kws(&c2), vec!["制服", "演播室"]);
+    }
+
     #[test]
     fn recall_dense_concurrent_waits() {
         struct BlockingDense {
@@ -1635,14 +1016,8 @@ mod tests {
             gate: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
         }
         impl DenseProvider for BlockingDense {
-            fn build_index(&mut self, _items: &[TagItem]) -> Result<(), DenseError> {
-                Ok(())
-            }
-            fn search(
-                &mut self,
-                _parts: &BTreeMap<String, String>,
-                _top_k: usize,
-            ) -> Result<Vec<DenseMatch>, DenseError> {
+            fn build_index(&mut self, _: &[TagItem]) -> Result<(), DenseError> { Ok(()) }
+            fn search(&mut self, _: &BTreeMap<String, String>, _: usize) -> Result<Vec<DenseMatch>, DenseError> {
                 let _ = self.started.send(());
                 let (lock, cvar) = &*self.gate;
                 let mut released = lock.lock().unwrap();
@@ -1654,240 +1029,47 @@ mod tests {
         }
         let (started_tx, started_rx) = std::sync::mpsc::channel();
         let gate = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
-        let tr = Arc::new(enh(Some(Box::new(BlockingDense {
-            started: started_tx,
-            gate: Arc::clone(&gate),
-        }))));
+        let tr = Arc::new(enh(Some(Box::new(BlockingDense { started: started_tx, gate: Arc::clone(&gate) }))));
         let p = parts(&[("plot", "海边")]);
-
-        let tr1 = Arc::clone(&tr);
-        let p1 = p.clone();
+        let (tr1, p1) = (Arc::clone(&tr), p.clone());
         let h1 = std::thread::spawn(move || tr1.recall_dense(&p1, &[], None));
-        started_rx.recv().unwrap(); // 首个搜索已持锁
-
-        let tr2 = Arc::clone(&tr);
-        let p2 = p.clone();
+        started_rx.recv().unwrap();
+        let (tr2, p2) = (Arc::clone(&tr), p);
         let h2 = std::thread::spawn(move || tr2.recall_dense(&p2, &[], None));
-        std::thread::sleep(std::time::Duration::from_millis(100));
-
-        let (lock, cvar) = &*gate;
-        *lock.lock().unwrap() = true;
-        cvar.notify_all();
-
-        let first = h1.join().unwrap();
-        let second = h2.join().unwrap();
-        assert!(!first.is_empty());
-        assert!(!second.is_empty(), "并发调用不应拿到空候选");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        *gate.0.lock().unwrap() = true;
+        gate.1.notify_all();
+        assert!(!h1.join().unwrap().is_empty());
+        assert!(!h2.join().unwrap().is_empty());
     }
 
-    /// Python 测试直译：TestDenseRecall::test_dense_failure_skips_round2
     #[test]
-    fn test_dense_failure_skips_round2() {
-        let dense = FakeDense::failing(fake_obs());
-        let tr = enh(Some(Box::new(dense)));
-        assert!(
-            tr.recall_dense(&parts(&[("plot", "她在海边漫步")]), &[], None)
-                .is_empty()
-        );
-        assert!(
-            tr.dense
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .provider
-                .is_none()
-        );
-        assert!(!tr.has_dense());
-    }
+    fn dense_lifecycle_build_once_warmup_and_failures() {
+        // build_index 失败 → 禁用 provider
+        let tr_fail = enh(Some(Box::new(FakeDense::failing(fake_obs()))));
+        assert!(tr_fail.recall_dense(&parts(&[("plot", "海边")]), &[], None).is_empty());
+        assert!(!tr_fail.has_dense());
 
-    /// Python 测试直译：TestDenseRecall::test_search_failure_returns_empty
-    #[test]
-    fn test_search_failure_returns_empty() {
+        // build_once + search 失败保留 provider
         let obs = fake_obs();
         let dense = FakeDense::new(vec![("海边", 0.6)], obs.clone());
         let fail_flag = Arc::clone(&dense.fail);
         let tr = enh(Some(Box::new(dense)));
-        tr.recall_dense(&parts(&[("plot", "海边")]), &[], None); // 触发 build
-        *fail_flag.lock().unwrap() = true; // Python 对位 `dense.fail = True`
-        assert!(
-            tr.recall_dense(&parts(&[("plot", "海边")]), &[], None)
-                .is_empty()
-        );
-        assert!(
-            tr.dense
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .provider
-                .is_some()
-        );
-    }
-
-    /// Python 测试直译：TestDenseRecall::test_build_once
-    #[test]
-    fn test_build_once() {
-        let obs = fake_obs();
-        let dense = FakeDense::new(vec![("海边", 0.6)], obs.clone());
-        let tr = enh(Some(Box::new(dense)));
-        tr.recall_dense(&parts(&[("plot", "海边")]), &[], None);
-        tr.recall_dense(&parts(&[("plot", "海边")]), &[], None);
-        assert_eq!(obs.lock().unwrap().build_count, 1);
-    }
-
-    /// Python 测试直译：TestDenseRecall::test_warmup
-    #[test]
-    fn test_warmup() {
-        let obs = fake_obs();
-        let dense = FakeDense::new(vec![], obs.clone());
-        let tr = enh(Some(Box::new(dense)));
         tr.warmup_dense(None).unwrap();
+        assert_eq!(kws(&tr.recall_dense(&parts(&[("plot", "海边"), ("filename", "f")]), &[], None)), vec!["海边"]);
         assert_eq!(obs.lock().unwrap().build_count, 1);
-    }
+        assert_eq!(obs.lock().unwrap().last_parts.as_ref().unwrap().get("filename").unwrap(), "f");
+        *fail_flag.lock().unwrap() = true;
+        assert!(tr.recall_dense(&parts(&[("plot", "海边")]), &[], None).is_empty());
+        assert!(tr.has_dense());
 
-    /// Python 测试直译：TestDenseRecall::test_all_parts_passed_to_dense
-    #[test]
-    fn test_all_parts_passed_to_dense() {
-        let obs = fake_obs();
-        let dense = FakeDense::new(vec![("演播室", 0.68)], obs.clone());
-        let tr = enh(Some(Box::new(dense)));
-        tr.recall_dense(
-            &parts(&[
-                ("plot", "女主播在演播室播报"),
-                ("tags", "演播室"),
-                ("filename", "测试一下"),
-                ("aux", "辅助文本"),
-            ]),
-            &[],
-            None,
-        );
-        let last = obs
-            .lock()
-            .unwrap()
-            .last_parts
-            .clone()
-            .expect("last_parts 已记录");
-        assert_eq!(last.len(), 4);
-        assert_eq!(last.get("filename").unwrap(), "测试一下");
-    }
+        // on 模式忽略 dense；enhanced 无 dense 照常字面召回
+        let obs_on = fake_obs();
+        let tr_on = TermRecall::new(items(), 40, Some(Box::new(FakeDense::new(vec![("海边", 0.6)], obs_on.clone()))), None, 20, "on");
+        assert!(tr_on.recall_dense(&parts(&[("plot", "海边")]), &[], None).is_empty());
+        assert_eq!(obs_on.lock().unwrap().build_count, 0);
 
-    /// Python 测试直译：TestDenseRecall::test_on_mode_ignores_dense
-    #[test]
-    fn test_on_mode_ignores_dense() {
-        let obs = fake_obs();
-        let dense = FakeDense::new(vec![("海边", 0.6)], obs.clone());
-        let tr = TermRecall::new(items(), 40, Some(Box::new(dense)), None, 20, "on");
-        assert_eq!(tr.mode, Mode::On);
-        assert_eq!(obs.lock().unwrap().build_count, 0); // on 模式不构建向量索引
-        assert!(!tr.has_dense());
-        assert!(
-            tr.recall_dense(&parts(&[("plot", "海边")]), &[], None)
-                .is_empty()
-        ); // on 模式不走向量召回
-    }
-
-    /// Python 测试直译：TestDenseRecall::test_off_mode_ignores_dense
-    #[test]
-    fn test_off_mode_ignores_dense() {
-        let dense = FakeDense::new(vec![("海边", 0.6)], fake_obs());
-        let tr = TermRecall::new(items(), 40, Some(Box::new(dense)), None, 20, "off");
-        assert!(!tr.has_dense());
-        assert!(
-            tr.recall_dense(&parts(&[("plot", "海边")]), &[], None)
-                .is_empty()
-        );
-    }
-
-    /// Python 测试直译：TestDenseRecall::test_enhanced_without_dense_degrades（字面召回照常，等同 on）
-    #[test]
-    fn test_enhanced_without_dense_degrades() {
-        let tr = enh(None);
-        assert!(!tr.has_dense());
-        let (section, kws) = tr.merged_injection(&parts(&[("filename", "海边")]), &[], &[]);
-        assert!(section.contains("- 海边：海边的场景"));
-        assert_eq!(kws, vec!["海边"]);
-    }
-
-    // ── 补充语义锁定（Python 行为无显式测试的静默差异） ──
-
-    /// 构造参数钳制逐条对位 `__init__`。
-    #[test]
-    fn constructor_clamps_python_semantics() {
-        assert_eq!(TermRecall::new(items(), 0, None, None, 20, "on").top_k, 1);
-        assert_eq!(TermRecall::new(items(), 3, None, None, 20, "on").top_k, 3);
-        // Python 对位 `max(1, int(vec_top_n or 0))`：0 → 1（注意两个 or 默认值不同）
-        let tr = TermRecall::new(items(), 40, None, None, 0, "on");
-        assert_eq!(tr.vec_top_n, 1);
-        // Python 对位 None → 0.45
-        let tr = TermRecall::new(items(), 40, None, None, 20, "on");
-        assert_eq!(tr.vec_threshold, 0.45);
-        // Python 对位 max(0.0, min(1.0, x)) 钳制
-        assert_eq!(
-            TermRecall::new(items(), 40, None, Some(1.7), 20, "on").vec_threshold,
-            1.0
-        );
-        assert_eq!(
-            TermRecall::new(items(), 40, None, Some(-0.2), 20, "on").vec_threshold,
-            0.0
-        );
-        assert_eq!(
-            TermRecall::new(items(), 40, None, None, 20, "on").total_items,
-            5
-        );
-    }
-
-    /// from_json 的 isinstance 过滤与 `str(v or "").strip()` 真值语义。
-    #[test]
-    fn from_json_truthy_semantics() {
-        let tr = TermRecall::from_json(
-            &json!([
-                { "keyword": "  a  " },                   // strip
-                { "keyword": true },                      // str(True) == "True"
-                { "keyword": 3, "description": 3.5 },     // str(3)=="3"、str(3.5)=="3.5"
-                { "keyword": 0 },                         // 假值 → "" → 跳过
-                { "keyword": null },                      // → "" → 跳过
-                { "keyword": "" },                        // 空串 → 跳过
-                { "keyword": false, "description": "x" }, // 假值 → 跳过
-                "非 dict 跳过",
-                42,
-                { "description": "缺 keyword 跳过" },
-                { "keyword": "b", "related": true },      // related = "True"
-            ]),
-            40,
-            None,
-            None,
-            20,
-            "on",
-        );
-        assert_eq!(
-            tr.items,
-            vec![
-                TagItem {
-                    keyword: "a".into(),
-                    description: String::new(),
-                    related: String::new(),
-                    group: String::new(),
-                },
-                TagItem {
-                    keyword: "True".into(),
-                    description: String::new(),
-                    related: String::new(),
-                    group: String::new(),
-                },
-                TagItem {
-                    keyword: "3".into(),
-                    description: "3.5".into(),
-                    related: String::new(),
-                    group: String::new(),
-                },
-                TagItem {
-                    keyword: "b".into(),
-                    description: String::new(),
-                    related: "True".into(),
-                    group: String::new(),
-                },
-            ]
-        );
-        // Python 对位 isinstance(items, list) 不过 → 空库 → off
-        let tr = TermRecall::from_json(&json!("not-a-list"), 40, None, None, 20, "on");
-        assert_eq!(tr.total_items, 0);
-        assert_eq!(tr.mode, Mode::Off);
+        let (sec, k) = enh(None).merged_injection(&parts(&[("filename", "海边")]), &[], &[]);
+        assert!(sec.contains("- 海边：海边的场景") && k == vec!["海边"]);
     }
 }

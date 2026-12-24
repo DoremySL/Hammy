@@ -10,15 +10,17 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde_json::{json, Value};
 
 use hammy_engine::collector::is_video_file;
+use hammy_engine::env::SKIP_DIRS;
 use hammy_engine::naming::path_stem;
-use hammy_engine::utils::{is_junction, normcase_normpath, py_decimal, py_path_str, to_long_path};
+use hammy_engine::utils::{
+    is_junction, is_valid_thumb_time, normcase_normpath, py_path_str, to_long_path,
+};
 
 use crate::services::workspace_paths::stable_id;
 use crate::services::workspace_store::{append_history_entry, load_history_paths};
 
 pub const MARKER_TAG: &str = "hammy";
 pub const MARKER_VERSION: &str = "1";
-const _SKIP_DIRS: [&str; 2] = ["_failed", "_duplicates"];
 /// XML 嵌套深度上限（超限按解析失败）
 const MAX_XML_DEPTH: usize = 64;
 
@@ -396,24 +398,35 @@ fn now_secs() -> f64 {
         .unwrap_or(0.0)
 }
 
-/// Python 对位 `_THUMB_TIME_RE.fullmatch(thumb_time)`（r"\d{1,3}:\d{2}:\d{2}"）。
-fn _thumb_time_valid(s: &str) -> bool {
-    let parts: Vec<&str> = s.split(':').collect();
-    if parts.len() != 3 {
-        return false;
+/// 收集路径涉及的 NFO：目录递归（跳过 _failed/_duplicates）；文件需为 .nfo 或视频（查同 stem 兄弟）。
+fn _collect_nfo_files(path: &str) -> Vec<String> {
+    let p = Path::new(path);
+    if p.is_dir() {
+        let base = py_basename(path).to_lowercase();
+        if SKIP_DIRS.contains(&base.as_str()) {
+            return Vec::new();
+        }
+        let mut out: Vec<String> = Vec::new();
+        _walk_nfo(p, &mut out);
+        return out;
     }
-    // 位数精确的全数字段（\d{n}）
-    let is_digits = |seg: &str, count: usize| -> bool {
-        seg.chars().all(|c| py_decimal(c).is_some()) && seg.chars().count() == count
-    };
-    (is_digits(parts[0], 1) || is_digits(parts[0], 2) || is_digits(parts[0], 3))
-        && is_digits(parts[1], 2)
-        && is_digits(parts[2], 2)
+    if p.is_file() {
+        let normalized = py_path_str(p);
+        let suffix = p
+            .extension()
+            .map(|e| format!(".{}", e.to_string_lossy().to_lowercase()))
+            .unwrap_or_default();
+        if suffix == ".nfo" {
+            return vec![normalized];
+        }
+        let sibling: PathBuf = p.with_extension("nfo");
+        if sibling.is_file() {
+            return vec![py_path_str(&sibling)];
+        }
+    }
+    Vec::new()
 }
 
-// ═══ NFO 收集 ══════════════════════════════════════════════════
-
-/// Python 对位 `os.path.basename`（ntpath；尾分隔符 → 空串，与 `Path::file_name` 不同）。
 fn py_basename(p: &str) -> String {
     if p.ends_with('\\') || p.ends_with('/') {
         return String::new();
@@ -424,40 +437,7 @@ fn py_basename(p: &str) -> String {
         .unwrap_or_default()
 }
 
-/// 收集路径涉及的 NFO：目录递归（跳过 _failed/_duplicates）；文件需为 .nfo 或视频（查同 stem 兄弟）。
-fn _collect_nfo_files(path: &str) -> Vec<String> {
-    let p = Path::new(path);
-    if p.is_dir() {
-        // Python: 根目录自身名为 _failed/_duplicates 时直接返回空（尾分隔符 basename 为空串，不命中）
-        let base = py_basename(path).to_lowercase();
-        if _SKIP_DIRS.contains(&base.as_str()) {
-            return Vec::new();
-        }
-        let mut out: Vec<String> = Vec::new();
-        _walk_nfo(p, &mut out);
-        return out;
-    }
-    if p.is_file() {
-        // Python 对位 `p = Path(path)`：str(p) 归一分隔符（正斜杠→反斜杠）
-        let normalized = crate::services::llama_cpp::py_path_str(p);
-        // Python: p.suffix.lower() == ".nfo"
-        let suffix = p
-            .extension()
-            .map(|e| format!(".{}", e.to_string_lossy().to_lowercase()))
-            .unwrap_or_default();
-        if suffix == ".nfo" {
-            return vec![normalized];
-        }
-        // Python: sibling = p.with_suffix(".nfo")；存在才收集
-        let sibling: PathBuf = p.with_extension("nfo");
-        if sibling.is_file() {
-            return vec![crate::services::llama_cpp::py_path_str(&sibling)];
-        }
-    }
-    Vec::new()
-}
-
-/// Python 对位 `os.walk`（topdown、两层各自排序、子目录大小写不敏感过滤；链接目录归 dirs 但不下钻）。
+/// 目录递归收集 NFO（跳过 _failed/_duplicates；非 junction 符号链接目录不下钻）。
 fn _walk_nfo(dir: &Path, out: &mut Vec<String>) {
     let Ok(read) = fs::read_dir(dir) else {
         return;
@@ -478,7 +458,7 @@ fn _walk_nfo(dir: &Path, out: &mut Vec<String>) {
             entry.file_type().map(|t| t.is_dir()).unwrap_or(false)
         };
         if is_dir {
-            if _SKIP_DIRS.contains(&name.to_lowercase().as_str()) {
+            if SKIP_DIRS.contains(&name.to_lowercase().as_str()) {
                 continue; // dirnames 过滤
             }
             // 真符号链接目录不下钻（followlinks=False）；junction 不受此门限制
@@ -528,261 +508,32 @@ fn _stem_video_map(directory: &str) -> HashMap<String, Vec<String>> {
     mapping
 }
 
-// ═══ NFO 字节解码（按 XML 声明编码） ════════════════════════════
-
-/// 提取 XML prolog 声明的编码；无声明返回 None（expat 默认 UTF-8）。
-fn declared_encoding(data: &[u8]) -> Option<String> {
-    if !data.starts_with(b"<?xml") {
-        return None;
-    }
-    let end = data.windows(2).position(|w| w == b"?>")?;
-    let prolog = &data[..end];
-    let key = b"encoding"; // 键名大小写敏感（对位 expat）
-    let mut i = 0usize;
-    loop {
-        let pos = prolog[i..].windows(key.len()).position(|w| w == key)?;
-        let mut j = i + pos + key.len();
-        while j < prolog.len() && prolog[j].is_ascii_whitespace() {
-            j += 1;
-        }
-        if j < prolog.len() && prolog[j] == b'=' {
-            j += 1;
-            while j < prolog.len() && prolog[j].is_ascii_whitespace() {
-                j += 1;
-            }
-            if j < prolog.len() && (prolog[j] == b'"' || prolog[j] == b'\'') {
-                let q = prolog[j];
-                let start = j + 1;
-                let close = prolog[start..].iter().position(|&b| b == q)?;
-                let val = std::str::from_utf8(&prolog[start..start + close]).ok()?;
-                return Some(val.to_lowercase());
-            }
-        }
-        i += 1;
-    }
-}
-
-/// XML 声明编码别名 → 规范名（Python codecs 常用别名子集）。
-fn canonical_encoding(name: &str) -> String {
-    match name.replace('_', "-").as_str() {
-        "utf8" | "utf-8-sig" | "utf8-sig" | "utf" | "u8" | "cp65001" | "utf8-ucs2"
-        | "utf8-ucs4" => "utf-8",
-        "ascii" | "us-ascii" | "us" | "646" | "cp367" | "ibm367" | "csascii" | "iso-ir-6"
-        | "iso646-us" | "ansi-x3.4-1968" | "ansi-x3-4-1968" | "ansi-x3.4-1986"
-        | "iso-646.irv-1991" => "ascii",
-        "latin1" | "latin-1" | "latin" | "iso8859-1" | "iso-8859-1" | "iso-8859-1-1987"
-        | "iso-ir-100" | "cp819" | "ibm819" | "l1" | "8859" | "iso8859" | "csisolatin1" => {
-            "iso-8859-1"
-        }
-        "cp437" | "ibm437" | "437" | "cspc8codepage437" => "cp437",
-        "cp874" | "iso-8859-11" | "iso8859-11" | "iso-8859-11-2001" | "tis-620" | "tis620"
-        | "874" | "ms874" | "thai" => "windows-874",
-        "cp1250" | "1250" => "windows-1250",
-        "cp1251" | "1251" => "windows-1251",
-        "cp1252" | "1252" => "windows-1252",
-        "cp1253" | "1253" => "windows-1253",
-        "cp1254" | "1254" => "windows-1254",
-        "cp1255" | "1255" => "windows-1255",
-        "cp1256" | "1256" => "windows-1256",
-        "cp1257" | "1257" => "windows-1257",
-        "cp1258" | "1258" => "windows-1258",
-        "koi8" | "koi8r" | "koi8-r" | "cskoi8r" => "koi8-r",
-        "koi8u" | "koi8-u" => "koi8-u",
-        "cp866" | "866" | "csibm866" => "ibm866",
-        "latin2" | "l2" | "iso8859-2" | "csisolatin2" | "iso-8859-2-1987" | "iso-ir-101" => {
-            "iso-8859-2"
-        }
-        "latin3" | "l3" | "iso8859-3" | "csisolatin3" | "iso-8859-3-1988" | "iso-ir-109" => {
-            "iso-8859-3"
-        }
-        "latin4" | "l4" | "iso8859-4" | "csisolatin4" | "iso-8859-4-1988" | "iso-ir-110" => {
-            "iso-8859-4"
-        }
-        "iso8859-5" | "cyrillic" | "csisolatincyrillic" | "iso-8859-5-1988" | "iso-ir-144" => {
-            "iso-8859-5"
-        }
-        "iso8859-6" | "arabic" | "asmo-708" | "csisolatinarabic" | "ecma-114"
-        | "iso-8859-6-1987" | "iso-ir-127" => "iso-8859-6",
-        "iso8859-7" | "greek" | "greek8" | "csisolatingreek" | "ecma-118" | "elot-928"
-        | "iso-8859-7-1987" | "iso-ir-126" => "iso-8859-7",
-        "iso8859-8" | "hebrew" | "csisolatinhebrew" | "iso-8859-8-1988" | "iso-8859-8-e"
-        | "iso-8859-8-i" | "iso-ir-138" => "iso-8859-8",
-        "latin5" | "l5" | "iso8859-9" | "csisolatin5" | "iso-8859-9-1989" | "iso-ir-148" => {
-            "iso-8859-9"
-        }
-        "latin6" | "l6" | "iso8859-10" | "csisolatin6" | "iso-8859-10-1992" | "iso-ir-157" => {
-            "iso-8859-10"
-        }
-        "latin7" | "l7" | "iso8859-13" => "iso-8859-13",
-        "latin8" | "l8" | "iso8859-14" | "iso-celtic" | "iso-8859-14-1998" | "iso-ir-199" => {
-            "iso-8859-14"
-        }
-        "latin9" | "l9" | "iso8859-15" => "iso-8859-15",
-        "latin10" | "l10" | "iso8859-16" | "iso-8859-16-2001" | "iso-ir-226" => "iso-8859-16",
-        "gb2312" | "2312" | "cp936" | "ms936" | "windows-936" | "x-gbk" | "936" | "chinese"
-        | "csiso58gb231280" | "euc-cn" | "euccn" | "eucgb2312-cn" | "gb2312-1980" | "gb2312-80"
-        | "iso-ir-58" | "x-mac-simp-chinese" => "gbk",
-        "54936" | "gb18030-2000" => "gb18030",
-        "big5-hkscs" | "cp950" | "x-x-big5" | "big5-tw" | "csbig5" | "x-mac-trad-chinese" => "big5",
-        "sjis" | "windows-31j" | "cp932" | "ms932" | "x-sjis" | "shiftjis" | "csshiftjis"
-        | "s-jis" | "x-mac-japanese" => "shift-jis",
-        "eucjp" | "x-euc-jp" | "ujis" | "u-jis" => "euc-jp",
-        "windows-949" | "cp949" | "ksc5601" | "ks-c-5601" | "euckr" | "korean"
-        | "ks-c-5601-1987" | "ks-x-1001" | "cseuckr" | "ksx1001" | "x-mac-korean" => "euc-kr",
-        "mac" | "mac-roman" | "macintosh" | "macroman" => "macintosh",
-        "iso2022jp" | "csiso2022jp" => "iso-2022-jp",
-        other => other,
-    }
-    .to_string()
-}
-
-/// CP437 高半区（0x80-0xFF）；encoding_rs 未收录 DOS 代码页。
-const CP437_HIGH: [char; 128] = [
-    'Ç', 'ü', 'é', 'â', 'ä', 'à', 'å', 'ç', 'ê', 'ë', 'è', 'ï', 'î', 'ì', 'Ä', 'Å', 'É', 'æ', 'Æ',
-    'ô', 'ö', 'ò', 'û', 'ù', 'ÿ', 'Ö', 'Ü', '¢', '£', '¥', '₧', 'ƒ', 'á', 'í', 'ó', 'ú', 'ñ', 'Ñ',
-    'ª', 'º', '¿', '⌐', '¬', '½', '¼', '¡', '«', '»', '░', '▒', '▓', '│', '┤', '╡', '╢', '╖', '╕',
-    '╣', '║', '╗', '╝', '╜', '╛', '┐', '└', '┴', '┬', '├', '─', '┼', '╞', '╟', '╚', '╔', '╩', '╦',
-    '╠', '═', '╬', '╧', '╨', '╤', '╥', '╙', '╘', '╒', '╓', '╫', '╪', '┘', '┌', '█', '▄', '▌', '▐',
-    '▀', 'α', 'ß', 'Γ', 'π', 'Σ', 'σ', 'µ', 'τ', 'Φ', 'Θ', 'Ω', 'δ', '∞', 'φ', 'ε', '∩', '≡', '±',
-    '≥', '≤', '⌠', '⌡', '÷', '≈', '°', '∙', '·', '√', 'ⁿ', '²', '■', '\u{a0}',
-];
-
-fn decode_cp437(data: &[u8]) -> String {
-    data.iter()
-        .map(|&b| {
-            if b < 0x80 {
-                b as char
-            } else {
-                CP437_HIGH[(b - 0x80) as usize]
-            }
-        })
-        .collect()
-}
-
-/// 声明编码字节 → UTF-8 文本；无法解码返回 None（skipped_bad）。
-fn decode_nfo_text(data: &[u8]) -> Option<String> {
-    let data = data
-        .strip_prefix([0xEF, 0xBB, 0xBF].as_slice())
-        .unwrap_or(data);
-    let declared = declared_encoding(data).unwrap_or_default();
-    match canonical_encoding(&declared).as_str() {
-        "" | "utf-8" => std::str::from_utf8(data).ok().map(Into::into),
-        "ascii" => {
-            if data.iter().all(|&b| b < 0x80) {
-                Some(String::from_utf8_lossy(data).into_owned())
-            } else {
-                None
-            }
-        }
-        "iso-8859-1" => Some(data.iter().map(|&b| b as char).collect()),
-        "cp437" => Some(decode_cp437(data)),
-        name => {
-            let enc = match name {
-                "windows-1252" => encoding_rs::WINDOWS_1252,
-                "windows-1250" => encoding_rs::WINDOWS_1250,
-                "windows-1251" => encoding_rs::WINDOWS_1251,
-                "windows-1253" => encoding_rs::WINDOWS_1253,
-                "windows-1254" => encoding_rs::WINDOWS_1254,
-                "windows-1255" => encoding_rs::WINDOWS_1255,
-                "windows-1256" => encoding_rs::WINDOWS_1256,
-                "windows-1257" => encoding_rs::WINDOWS_1257,
-                "windows-1258" => encoding_rs::WINDOWS_1258,
-                "windows-874" => encoding_rs::WINDOWS_874,
-                "koi8-r" => encoding_rs::KOI8_R,
-                "koi8-u" => encoding_rs::KOI8_U,
-                "iso-8859-2" => encoding_rs::ISO_8859_2,
-                "iso-8859-3" => encoding_rs::ISO_8859_3,
-                "iso-8859-4" => encoding_rs::ISO_8859_4,
-                "iso-8859-5" => encoding_rs::ISO_8859_5,
-                "iso-8859-6" => encoding_rs::ISO_8859_6,
-                "iso-8859-7" => encoding_rs::ISO_8859_7,
-                "iso-8859-8" => encoding_rs::ISO_8859_8,
-                // encoding_rs 未收录 ISO-8859-9：WHATWG 同义归 windows-1254
-                "iso-8859-9" => encoding_rs::WINDOWS_1254,
-                "iso-8859-10" => encoding_rs::ISO_8859_10,
-                "iso-8859-13" => encoding_rs::ISO_8859_13,
-                "iso-8859-14" => encoding_rs::ISO_8859_14,
-                "iso-8859-15" => encoding_rs::ISO_8859_15,
-                "iso-8859-16" => encoding_rs::ISO_8859_16,
-                "ibm866" => encoding_rs::IBM866,
-                "gbk" => encoding_rs::GBK,
-                "gb18030" => encoding_rs::GB18030,
-                "big5" => encoding_rs::BIG5,
-                "shift-jis" => encoding_rs::SHIFT_JIS,
-                "euc-jp" => encoding_rs::EUC_JP,
-                "euc-kr" => encoding_rs::EUC_KR,
-                "macintosh" => encoding_rs::MACINTOSH,
-                "iso-2022-jp" => encoding_rs::ISO_2022_JP,
-                _ => return None,
-            };
-            let (text, had_errors) = enc.decode_without_bom_handling(data);
-            if had_errors {
-                None
-            } else {
-                Some(text.into_owned())
-            }
-        }
-    }
-}
-
 // ═══ 标记解析 ══════════════════════════════════════════════════
 
-/// hammy 标记块字段（Python 对位 dict {"status", "processed_at", "thumb_time"}）。
 struct MarkerInfo {
     status: String,
     processed_at: f64,
     thumb_time: String,
 }
 
-/// 把 XML 声明中的 encoding="..." 统一替换为 encoding="utf-8"。
-fn normalize_xml_decl_utf8(text: String) -> String {
-    let trimmed = text.trim_start();
-    if let Some(end) = trimmed.find("?>") {
-        let decl = &trimmed[..end];
-        let lower = decl.to_lowercase();
-        if let Some(pos) = lower.find("encoding") {
-            let after_key = &decl[pos + "encoding".len()..];
-            let trimmed_eq = after_key.trim_start();
-            if let Some(after_eq) = trimmed_eq.strip_prefix('=') {
-                let after_ws = after_eq.trim_start();
-                if let Some(q) = after_ws.chars().next().filter(|&c| c == '"' || c == '\'') {
-                    if let Some(close) = after_ws[1..].find(q) {
-                        let offset_start =
-                            (trimmed.as_ptr() as usize - text.as_ptr() as usize)
-                                + (after_ws.as_ptr() as usize - trimmed.as_ptr() as usize)
-                                + 1;
-                        let mut out = String::with_capacity(text.len());
-                        out.push_str(&text[..offset_start]);
-                        out.push_str("utf-8");
-                        out.push_str(&text[offset_start + close..]);
-                        return out;
-                    }
-                }
-            }
-        }
-    }
-    text
-}
-
 /// 解析 hammy 标记块，返回 (标记字段, NFO root, UTF-8 XML)；无标记/解析失败/版本不符返回 None。
 fn _parse_marker(nfo_path: &str) -> Option<(MarkerInfo, XmlElem, String)> {
     let data = fs::read(to_long_path(nfo_path)).ok()?;
-    // Python: if b"hammy" not in data: return None
     if !data
         .windows(MARKER_TAG.len())
         .any(|w| w == MARKER_TAG.as_bytes())
     {
         return None;
     }
-    // ET.fromstring(bytes) 解码语义对位
-    let text = normalize_xml_decl_utf8(decode_nfo_text(&data)?);
+    let raw = data
+        .strip_prefix([0xEF, 0xBB, 0xBF].as_slice())
+        .unwrap_or(&data);
+    let text = String::from_utf8_lossy(raw).into_owned();
     let root = parse_xml_root(&text)?;
     let marker = root.find(MARKER_TAG)?;
-    // Python: (marker_el.get("version") or "") != MARKER_VERSION
     if marker.get("version") != MARKER_VERSION {
         return None;
     }
-    // Python: (marker_el.findtext("status") or "").strip().lower()
     let status = marker
         .findtext("status")
         .unwrap_or("")
@@ -791,18 +542,16 @@ fn _parse_marker(nfo_path: &str) -> Option<(MarkerInfo, XmlElem, String)> {
     if status != "ok" && status != "skipped" {
         return None;
     }
-    // Python: float(marker_el.findtext("processed_at") or "")，失败 → time.time()
     let processed_at = marker
         .findtext("processed_at")
         .and_then(|t| t.trim().parse::<f64>().ok())
         .unwrap_or_else(now_secs);
-    // Python: thumb_time = (...).strip()；正则不符 → ""
     let raw_thumb = marker
         .findtext("thumb_time")
         .unwrap_or("")
         .trim()
         .to_string();
-    let thumb_time = if _thumb_time_valid(&raw_thumb) {
+    let thumb_time = if is_valid_thumb_time(&raw_thumb) {
         raw_thumb
     } else {
         String::new()
@@ -820,115 +569,12 @@ fn _parse_marker(nfo_path: &str) -> Option<(MarkerInfo, XmlElem, String)> {
 
 // ═══ 条目构建与缓存 ════════════════════════════════════════════
 
-/// Python 对位 `str(Path(parent) / name)`（PureWindowsPath 语义：分隔符统一 `\`、折叠空段与 `.`、全空 → "."）。
-fn py_path_join(parent: &str, name: &str) -> String {
-    let b = parent.as_bytes();
-    let is_sep = |c: u8| c == b'\\' || c == b'/';
-    // name 以 ≥2 个分隔符开头：pathlib 把 name 解析为绝对路径（父成分丢弃）；
-    // 规则 = ntpath.splitroot（归一 / 后）+ pathlib 补根（真机 3.14 参考值见测试）
-    let nb = name.as_bytes();
-    if nb.len() >= 2 && is_sep(nb[0]) && is_sep(nb[1]) {
-        let norm: Vec<u8> = nb
-            .iter()
-            .map(|&c| if c == b'/' { b'\\' } else { c })
-            .collect();
-        let find_from = |from: usize| {
-            norm[from..]
-                .iter()
-                .position(|&c| c == b'\\')
-                .map(|i| i + from)
-        };
-        // ntpath.splitroot UNC 段：share 结尾分隔符缺失 → 整串为 drive
-        let (drv, tail_start, mut has_root) = match find_from(2).and_then(|i1| find_from(i1 + 1)) {
-            Some(i2) => (name[..i2].replace('/', "\\"), i2 + 1, true),
-            None => (name.replace('/', "\\"), nb.len(), false),
-        };
-        if !has_root {
-            // pathlib _parse_path 补根判定
-            let parts: Vec<&str> = drv.split('\\').collect();
-            let patch = drv.starts_with('\\')
-                && !drv.ends_with('\\')
-                && ((parts.len() == 4 && parts[2].chars().any(|c| c != '?' && c != '.'))
-                    || parts.len() == 6);
-            if patch {
-                has_root = true;
-            }
-        }
-        let comps: Vec<&str> = name[tail_start..]
-            .split(['\\', '/'])
-            .filter(|s| !s.is_empty() && *s != ".")
-            .collect();
-        let mut out = drv;
-        if has_root {
-            out.push('\\');
-        }
-        out.push_str(&comps.join("\\"));
-        return out;
-    }
-    let mut prefix = String::new();
-    let mut has_root = false;
-    let mut rest_start = 0usize;
-    if b.len() >= 2 && b[1] == b':' && (b[0] as char).is_ascii_alphabetic() {
-        // 盘符 X:
-        prefix = parent[..2].to_string();
-        rest_start = 2;
-        if rest_start < b.len() && is_sep(b[rest_start]) {
-            has_root = true;
-            rest_start += 1;
-        }
-    } else if b.len() >= 2 && is_sep(b[0]) && is_sep(b[1]) && !(b.len() > 2 && is_sep(b[2])) {
-        // UNC \\server\share（在归一副本上找边界，按原串切分后归一分隔符）
-        let norm: Vec<u8> = b
-            .iter()
-            .map(|&c| if c == b'/' { b'\\' } else { c })
-            .collect();
-        let find_from = |from: usize| {
-            norm[from..]
-                .iter()
-                .position(|&c| c == b'\\')
-                .map(|i| i + from)
-        };
-        match find_from(2).and_then(|i1| find_from(i1 + 1).map(|i2| (i1, i2))) {
-            Some((_, i2)) => {
-                prefix = parent[..i2].replace('/', "\\");
-                rest_start = i2;
-                if rest_start < b.len() && is_sep(b[rest_start]) {
-                    has_root = true;
-                    rest_start += 1;
-                }
-            }
-            // share 缺失 → 整串为前缀（Python str(Path('//server')) = '\\\\server'）
-            None => {
-                prefix = parent.replace('/', "\\");
-                rest_start = b.len();
-            }
-        }
-    }
-    let mut comps: Vec<&str> = parent[rest_start..]
-        .split(['\\', '/'])
-        .filter(|s| !s.is_empty() && *s != ".")
-        .collect();
-    // name 以分隔符开头 → 带根（Python: Path('C:/a') / '\\x' → 'C:\\x'，
-    // 父成分被丢弃、根保留）
-    let name_rooted = name.starts_with('\\') || name.starts_with('/');
-    if name_rooted {
-        has_root = true;
-        comps.clear();
-    }
-    for seg in name.split(['\\', '/']) {
-        if !seg.is_empty() && seg != "." {
-            comps.push(seg);
-        }
-    }
-    if prefix.is_empty() && !has_root && comps.is_empty() {
-        return ".".to_string();
-    }
-    let mut out = prefix;
-    if has_root {
-        out.push('\\');
-    }
-    out.push_str(&comps.join("\\"));
-    out
+fn join_original_path(video_path: &str, original_name: &str) -> String {
+    let parent = Path::new(video_path)
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new(""));
+    py_path_str(&parent.join(original_name))
 }
 
 /// 由 NFO 标准元素 + 标记块重建 history 条目。
@@ -980,14 +626,7 @@ fn _build_entry(video_path: &str, marker: &MarkerInfo, root: &XmlElem, nfo_xml: 
         "original_path": if original_name.is_empty() {
             Value::String(video_path.to_string())
         } else {
-            // Python: str(Path(video_path).parent / original_name)
-            let parent = match Path::new(video_path).parent() {
-                Some(p) if p.as_os_str().is_empty() => String::new(),
-                Some(p) => p.to_string_lossy().into_owned(),
-                // Python：根路径的 parent 为自身
-                None => video_path.to_string(),
-            };
-            json!(py_path_join(&parent, &original_name))
+            json!(join_original_path(video_path, &original_name))
         },
         "new_path": video_path,
         "original_name": original_name,
@@ -1093,122 +732,6 @@ pub fn import_from_sources(paths: &[String]) -> io::Result<Value> {
 mod tests {
     use super::*;
 
-    /// NFO 字节解码矩阵（Python `ET.fromstring(bytes)` 实测行为对位）。
-    #[test]
-    fn decode_nfo_text_encoding_matrix() {
-        // GBK 声明：「中文测试」GBK = D6 D0 CE C4 B2 E2 CA D4
-        let gbk_bytes: &[u8] = b"<?xml version=\"1.0\" encoding=\"gbk\"?><movie><title>\xd6\xd0\xce\xc4\xb2\xe2\xca\xd4</title></movie>";
-        let text = decode_nfo_text(gbk_bytes).unwrap();
-        assert!(text.contains("中文测试"), "GBK 声明应可解码: {text:?}");
-
-        let gb2312: &[u8] = b"<?xml version=\"1.0\" encoding=\"gb2312\"?><movie><title>\xd6\xd0\xce\xc4</title></movie>";
-        assert!(decode_nfo_text(gb2312).unwrap().contains("中文"));
-
-        // Big5「中文」= A4 A4 A4 E5
-        let big5: &[u8] = b"<?xml version=\"1.0\" encoding=\"big5\"?><movie><title>\xa4\xa4\xa4\xe5</title></movie>";
-        assert!(decode_nfo_text(big5).unwrap().contains("中文"));
-
-        let latin1: &[u8] =
-            b"<?xml version=\"1.0\" encoding=\"iso-8859-1\"?><movie><title>caf\xe9</title></movie>";
-        assert_eq!(
-            decode_nfo_text(latin1).unwrap(),
-            "<?xml version=\"1.0\" encoding=\"iso-8859-1\"?><movie><title>café</title></movie>"
-        );
-
-        // 别名归一：latin1 / utf-8-sig / cp874
-        let latin1_alias: &[u8] =
-            b"<?xml version=\"1.0\" encoding=\"latin1\"?><movie><title>caf\xe9</title></movie>";
-        assert!(decode_nfo_text(latin1_alias).unwrap().contains("café"));
-
-        let utf8_sig: &[u8] = b"<?xml version=\"1.0\" encoding=\"utf-8-sig\"?><movie><title>\xe4\xb8\xad</title></movie>";
-        assert!(decode_nfo_text(utf8_sig).unwrap().contains('中'));
-
-        let cp874: &[u8] =
-            b"<?xml version=\"1.0\" encoding=\"cp874\"?><movie><title>\xa1</title></movie>";
-        assert!(decode_nfo_text(cp874).unwrap().contains('ก'));
-
-        // CP437 高半区单字节映射
-        let cp437: &[u8] =
-            b"<?xml version=\"1.0\" encoding=\"cp437\"?><movie><title>\x80\x81</title></movie>";
-        assert!(decode_nfo_text(cp437).unwrap().contains("Çü"));
-
-        // 无声明 + GBK 字节 → None
-        let bare: &[u8] = b"<movie><title>\xd6\xd0\xce\xc4</title></movie>";
-        assert!(decode_nfo_text(bare).is_none(), "无声明非 UTF-8 应失败");
-
-        // 声明 utf-8 但字节是 GBK → None（不回退）
-        let bad_utf8: &[u8] =
-            b"<?xml version=\"1.0\" encoding=\"utf-8\"?><movie><title>\xd6\xd0</title></movie>";
-        assert!(decode_nfo_text(bad_utf8).is_none());
-
-        // 声明 us-ascii 但含高位字节 → None
-        let bad_ascii: &[u8] =
-            b"<?xml version=\"1.0\" encoding=\"us-ascii\"?><movie><title>caf\xe9</title></movie>";
-        assert!(decode_nfo_text(bad_ascii).is_none());
-
-        // 键名大小写敏感：大写 ENCODING 视为未声明
-        let upper: &[u8] =
-            b"<?xml version=\"1.0\" ENCODING=\"gbk\"?><movie><title>\xd6\xd0</title></movie>";
-        assert!(decode_nfo_text(upper).is_none());
-
-        // 编码名大小写不敏感
-        let upper_val: &[u8] =
-            b"<?xml version=\"1.0\" encoding=\"GBK\"?><movie><title>\xd6\xd0</title></movie>";
-        assert!(decode_nfo_text(upper_val).unwrap().contains("中"));
-
-        // 单引号声明
-        let single: &[u8] =
-            b"<?xml version='1.0' encoding='gbk'?><movie><title>\xd6\xd0</title></movie>";
-        assert!(decode_nfo_text(single).unwrap().contains("中"));
-
-        let trailing: &[u8] = b"<?xml version=\"1.0\" encoding=\"gbk\" standalone=\"yes\"?><movie><title>\xd6\xd0</title></movie>";
-        assert!(decode_nfo_text(trailing).unwrap().contains("中"));
-
-        // UTF-8 BOM 剥除
-        let bom: &[u8] = b"\xef\xbb\xbf<?xml version=\"1.0\" encoding=\"gbk\"?><movie><title>\xd6\xd0</title></movie>";
-        assert!(decode_nfo_text(bom).unwrap().contains("中"));
-
-        let bom_utf8: &[u8] =
-            b"\xef\xbb\xbf<?xml version=\"1.0\"?><movie><title>\xe4\xb8\xad</title></movie>";
-        assert!(decode_nfo_text(bom_utf8).unwrap().contains('中'));
-
-        // 未知编码名 → None
-        let bogus: &[u8] =
-            b"<?xml version=\"1.0\" encoding=\"notacodec\"?><movie><title>x</title></movie>";
-        assert!(decode_nfo_text(bogus).is_none());
-
-        // GBK 声明但截断双字节 → None
-        let trunc: &[u8] =
-            b"<?xml version=\"1.0\" encoding=\"gbk\"?><movie><title>\xd6</title></movie>";
-        assert!(decode_nfo_text(trunc).is_none());
-    }
-
-    /// GBK 声明的 NFO 经 `_parse_marker` 完整路径。
-    #[test]
-    fn parse_marker_gbk_encoded_nfo() {
-        let dir = temp_dir_for("gbk");
-        let video = dir.join("video.mp4");
-        fs::write(&video, b"x").unwrap();
-        let xml: &[u8] = b"<?xml version=\"1.0\" encoding=\"gbk\"?>\n\
-            <movie><hammy version=\"1\"><status>ok</status>\
-            <processed_at>1700000000.0</processed_at><thumb_time>00:00:10</thumb_time></hammy>\
-            <title>\xd6\xd0\xce\xc4\xb2\xe2\xca\xd4</title>\
-            <originaltitle>\xd4\xad\xc3\xfb.mp4</originaltitle>\
-            </movie>";
-        let nfo = dir.join("video.nfo");
-        fs::write(&nfo, xml).unwrap();
-        let (marker, root, nfo_xml) =
-            _parse_marker(&nfo.to_string_lossy()).expect("GBK NFO 应可解析");
-        assert_eq!(marker.status, "ok");
-        assert_eq!(marker.thumb_time, "00:00:10");
-        assert!(nfo_xml.contains("encoding=\"utf-8\""));
-        assert_eq!(root.findtext("title").unwrap(), "中文测试");
-        let entry = _build_entry(&video.to_string_lossy(), &marker, &root, &nfo_xml);
-        assert_eq!(entry["title"], json!("中文测试"));
-        assert_eq!(entry["original_name"], json!("原名.mp4"));
-        fs::remove_dir_all(&dir).ok();
-    }
-
     /// Python 测试对位 `_make_nfo_xml`：经 engine NFO writer 生成逐字节一致的 XML。
     fn make_nfo(
         dir: &Path,
@@ -1285,17 +808,17 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// thumb_time 正则校验：\d{1,3}:\d{2}:\d{2} fullmatch。
+    /// thumb_time 校验：\d{1,3}:\d{2}:\d{2}。
     #[test]
     fn thumb_time_validation() {
-        assert!(_thumb_time_valid("00:12:34"));
-        assert!(_thumb_time_valid("1:23:45"));
-        assert!(_thumb_time_valid("123:45:67"));
-        assert!(!_thumb_time_valid("1234:45:67")); // 4 位小时
-        assert!(!_thumb_time_valid("0:1:2")); // 分秒必须两位
-        assert!(!_thumb_time_valid("00:12:34 ")); // fullmatch（外部已 trim）
-        assert!(!_thumb_time_valid("aa:12:34"));
-        assert!(!_thumb_time_valid(""));
+        assert!(is_valid_thumb_time("00:12:34"));
+        assert!(is_valid_thumb_time("1:23:45"));
+        assert!(is_valid_thumb_time("123:45:67"));
+        assert!(!is_valid_thumb_time("1234:45:67"));
+        assert!(!is_valid_thumb_time("0:1:2"));
+        assert!(!is_valid_thumb_time("00:12:34 "));
+        assert!(!is_valid_thumb_time("aa:12:34"));
+        assert!(!is_valid_thumb_time(""));
     }
 
     /// XML 解析器：实体解码 / 属性 / CDATA / 注释 / 闭合不匹配。
@@ -1367,36 +890,15 @@ mod tests {
         assert!(parse_xml_root("<m a=\"1\" a=\"2\"/>").is_none());
     }
 
-    /// Python 参考值（python 3.14 探针：`str(Path(parent) / name)`）。
     #[test]
-    fn py_path_join_python_reference() {
-        assert_eq!(py_path_join("", "orig.mp4"), "orig.mp4");
-        assert_eq!(py_path_join(".", "o.mp4"), "o.mp4");
-        assert_eq!(py_path_join("X:/a/./b/c", "o.mp4"), "X:\\a\\b\\c\\o.mp4");
+    fn join_original_path_cases() {
         assert_eq!(
-            py_path_join("X:/media/sub", "orig.mp4"),
+            join_original_path("X:/media/sub/new.mp4", "orig.mp4"),
             "X:\\media\\sub\\orig.mp4"
         );
-        assert_eq!(py_path_join("C:/", "x.mp4"), "C:\\x.mp4");
-        assert_eq!(py_path_join("C:", "x.mp4"), "C:x.mp4");
-        assert_eq!(py_path_join("a", ".."), "a\\..");
-        assert_eq!(py_path_join("C:/a", "\\x.mp4"), "C:\\x.mp4");
-        // name 自带 UNC 前缀 → 绝对路径（父丢弃；python 3.14 真机参考值）
-        assert_eq!(
-            py_path_join("a", "//server/share/x"),
-            "\\\\server\\share\\x"
-        );
-        // share 结尾分隔符缺失 → 整串为 drive + 补根判定（4 段形补尾 \）
-        assert_eq!(py_path_join("C:/a", "//s/x.mp4"), "\\\\s\\x.mp4\\");
-        assert_eq!(py_path_join("a", "//server/share"), "\\\\server\\share\\");
-        assert_eq!(py_path_join("a", "//a//b/c"), "\\\\a\\\\b\\c");
-        // server 缺失/纯分隔符串 → 不补根
-        assert_eq!(py_path_join("a", "//s"), "\\\\s");
-        assert_eq!(py_path_join("a", "///"), "\\\\\\");
-        assert_eq!(py_path_join("a", "//"), "\\\\");
+        assert_eq!(join_original_path("new.mp4", "orig.mp4"), "orig.mp4");
     }
 
-    /// Python 参考值（os.path.basename）：路径以分隔符结尾 → 空串。
     #[test]
     fn py_basename_python_reference() {
         assert_eq!(py_basename("C:/foo/_failed/"), "");

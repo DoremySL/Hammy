@@ -6,10 +6,11 @@ use std::path::Path;
 
 use serde_json::{json, Value};
 
-use hammy_engine::naming::path_stem;
+use hammy_engine::naming::{path_stem, rename_companion_files};
 use hammy_engine::utils::{normcase_normpath, path_exists, to_long_path};
 
-use crate::services::discovery::{clear_probe_cache, invalidate_thumbnail};
+use crate::services::discovery::{clear_probe_cache, clear_thumbnail_cache, invalidate_thumbnail};
+use crate::services::py_compat::truthy;
 use crate::services::sqlite_util::{
     remove_db_files, with_db, with_db_tx, CACHE_SCHEMA, WORKSPACE_SCHEMA,
 };
@@ -20,18 +21,6 @@ use crate::services::workspace_store::{
 };
 
 // ═══ 还原功能 ══════════════════════════════════════════════════
-
-/// Python 对位 `entry.get(k, "")` 的「原值」真值（null/缺失/False/0/空容器均为 falsy）。
-fn py_field_truthy(v: Option<&Value>) -> bool {
-    match v {
-        None | Some(Value::Null) => false,
-        Some(Value::Bool(b)) => *b,
-        Some(Value::Number(n)) => n.as_f64().is_some_and(|f| f != 0.0),
-        Some(Value::String(s)) => !s.is_empty(),
-        Some(Value::Array(a)) => !a.is_empty(),
-        Some(Value::Object(o)) => !o.is_empty(),
-    }
-}
 
 /// Python 对位 f"{entry.get(k, '')}" 的 str() 渲染（缺失 → ""、null → "None"、bool → "True"/"False"）。
 fn py_status_display(v: Option<&Value>) -> String {
@@ -51,61 +40,12 @@ fn py_status_display(v: Option<&Value>) -> String {
     }
 }
 
-/// Python 对位 `os.path.splitdrive`（ntpath.splitroot 语义；python 3.14 探针锁定，
-/// 普通 UNC 为「第四个分隔符」规则，扩展前缀 `\\?\`/`\\.\` 见测试）。
-fn _split_drive(p: &str) -> (String, String) {
-    let b = p.as_bytes();
-    let is_sep = |c: u8| c == b'\\' || c == b'/';
-    // 1) 盘符
-    if b.len() >= 2 && b[1] == b':' && (b[0] as char).is_ascii_alphabetic() {
-        return (p[..2].to_string(), p[2..].to_string());
+/// 取路径卷前缀（盘符或 UNC 根），用于跨卷报错提示。
+fn drive_prefix(p: &str) -> String {
+    match Path::new(p).components().next() {
+        Some(std::path::Component::Prefix(pre)) => pre.as_os_str().to_string_lossy().into_owned(),
+        _ => String::new(),
     }
-    // 2) UNC / 扩展前缀
-    if b.len() >= 2 && is_sep(b[0]) && is_sep(b[1]) {
-        // 在归一副本（/ → \）上找边界；字符 1:1 对应，按原串切分
-        let norm: Vec<u8> = b
-            .iter()
-            .map(|&c| if c == b'/' { b'\\' } else { c })
-            .collect();
-        let find_from = |from: usize| {
-            norm[from..]
-                .iter()
-                .position(|&c| c == b'\\')
-                .map(|i| i + from)
-        };
-        // 扩展前缀 \\?\ / \\.\
-        if b.len() > 2 && (b[2] == b'?' || b[2] == b'.') {
-            // \\?\UNC\server\share 续接（大小写不敏感；\\.\ 无续接）
-            if b[2] == b'?'
-                && b.len() >= 8
-                && norm[4..7].eq_ignore_ascii_case(b"UNC")
-                && is_sep(norm[7])
-            {
-                return match find_from(8).and_then(|i1| find_from(i1 + 1).map(|i2| (i1, i2))) {
-                    Some((_, i2)) => (p[..i2].to_string(), p[i2..].to_string()),
-                    // server/share 边界缺失 → 整串计入 drive
-                    None => (p.to_string(), String::new()),
-                };
-            }
-            // 前缀后的组件到下一个分隔符
-            return match find_from(4) {
-                None => (p.to_string(), String::new()),
-                Some(i) => (p[..i].to_string(), p[i..].to_string()),
-            };
-        }
-        // 普通 UNC：第四个分隔符规则（p[0]、p[1] 已计两个）
-        let mut seps = 2usize;
-        for (i, &c) in b.iter().enumerate().skip(2) {
-            if is_sep(c) {
-                seps += 1;
-                if seps == 4 {
-                    return (p[..i].to_string(), p[i..].to_string());
-                }
-            }
-        }
-        return (p.to_string(), String::new());
-    }
-    (String::new(), p.to_string())
 }
 
 fn file_name_of(p: &str) -> String {
@@ -113,44 +53,6 @@ fn file_name_of(p: &str) -> String {
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default()
-}
-
-/// 字幕等附件跟随还原；Python `_rename_companion_files` 对位（后缀子集由调用方传入）。
-fn _rename_companion_files(new_video: &str, original_video: &str, suffixes: &[&str]) {
-    let old_video = Path::new(new_video);
-    let new_target = Path::new(original_video);
-    let old_stem = path_stem(old_video);
-    let new_stem = path_stem(new_target);
-    let Some(parent) = new_target.parent() else {
-        return;
-    };
-    for suffix in suffixes {
-        let old_file = parent.join(format!("{old_stem}{suffix}"));
-        if !old_file.is_file() {
-            continue;
-        }
-        let new_file = parent.join(format!("{new_stem}{suffix}"));
-        // Python: new_file.exists()（无长路径前缀）
-        if new_file.exists() {
-            log::debug!(
-                "[伴随] 目标已存在，跳过: {}",
-                file_name_of(&new_file.to_string_lossy())
-            );
-            continue;
-        }
-        // Python: os.replace(to_long_path(old), to_long_path(new))，异常吞掉
-        match fs::rename(to_long_path(&old_file), to_long_path(&new_file)) {
-            Ok(()) => log::debug!(
-                "[伴随] {} -> {}",
-                file_name_of(&old_file.to_string_lossy()),
-                file_name_of(&new_file.to_string_lossy())
-            ),
-            Err(e) => log::debug!(
-                "[伴随] 重命名失败 {}: {e}",
-                file_name_of(&old_file.to_string_lossy())
-            ),
-        }
-    }
 }
 
 /// 还原一个视频：把现名 rename 回原名 + 删除视频目录里已导出的 NFO。
@@ -186,7 +88,7 @@ fn restore_video_inner(vid: &str) -> io::Result<Value> {
     }
 
     // Python: if not original_path or not new_path or original_path == new_path（原值比较）
-    if !py_field_truthy(original_raw) || !py_field_truthy(new_raw) || original_raw == new_raw {
+    if !truthy(original_raw) || !truthy(new_raw) || original_raw == new_raw {
         // 文件名未变化，无需重命名，但删除 history 使其回到待处理
         remove_history_by_id(vid)?;
         return Ok(json!({"ok": true, "message": "文件名未变化，已从已处理中移除"}));
@@ -206,11 +108,10 @@ fn restore_video_inner(vid: &str) -> io::Result<Value> {
         }));
     }
 
-    // Python: os.replace(to_long_path(new), to_long_path(original))
     if let Err(e) = fs::rename(to_long_path(&new_path), to_long_path(&original_path)) {
-        let (new_drive, _) = _split_drive(&new_path);
-        let (orig_drive, _) = _split_drive(&original_path);
-        if new_drive != orig_drive {
+        let new_drive = drive_prefix(&new_path);
+        let orig_drive = drive_prefix(&original_path);
+        if !new_drive.eq_ignore_ascii_case(&orig_drive) {
             return Ok(json!({
                 "ok": false,
                 "message": format!(
@@ -219,15 +120,17 @@ fn restore_video_inner(vid: &str) -> io::Result<Value> {
                 ),
             }));
         }
-        // Python 文案 f"重命名失败: {e}"
         return Ok(json!({
             "ok": false,
             "message": format!("重命名失败: {e}"),
         }));
     }
 
-    // 字幕等附件跟随还原（.srt/.zh.srt 改回原名；NFO 由下方删除逻辑处理）
-    _rename_companion_files(&new_path, &original_path, &[".srt", ".zh.srt"]);
+    rename_companion_files(
+        Path::new(&new_path),
+        Path::new(&original_path),
+        &[".srt", ".zh.srt"],
+    );
 
     // 删除视频目录里已导出的 NFO 与海报（若有）
     let exported_nfo = Path::new(&new_path).with_extension("nfo");
@@ -345,7 +248,7 @@ pub fn reconcile_history() -> Value {
     let mut alive = 0usize;
     for (new_p, orig_p) in &rows {
         let np = if !new_p.is_empty() { new_p } else { orig_p };
-        if !np.is_empty() && Path::new(np).exists() {
+        if !np.is_empty() && path_exists(np) {
             alive += 1;
         }
     }
@@ -376,7 +279,7 @@ pub fn prune_missing_history() -> io::Result<Value> {
     let mut removed_vids: Vec<String> = Vec::new();
     for (id, orig_p, new_p) in rows {
         let np = if !new_p.is_empty() { &new_p } else { &orig_p };
-        if np.is_empty() || !Path::new(np).exists() {
+        if np.is_empty() || !path_exists(np) {
             if !id.is_empty() {
                 removed_vids.push(id.clone());
             }
@@ -391,7 +294,9 @@ pub fn prune_missing_history() -> io::Result<Value> {
     let thumbs = thumb_dir();
     for vid in &removed_vids {
         let tp = thumbs.join(format!("{vid}.jpg"));
-        if tp.exists() && fs::remove_file(&tp).is_ok() {
+        let existed = path_exists(&tp);
+        invalidate_thumbnail(vid);
+        if existed && !path_exists(&tp) {
             removed_thumbs += 1;
         }
     }
@@ -465,6 +370,7 @@ pub fn clear_workspace_cache(
         cleared["history"] = json!(1);
     }
     if clear_thumbs {
+        clear_thumbnail_cache();
         cleared["thumbs"] = json!(_clear_dir(&thumb_dir())?);
     }
     if clear_manifest {
@@ -569,70 +475,10 @@ pub fn workspace_stats() -> Value {
 mod tests {
     use super::*;
 
-    /// os.path.splitdrive（python 3.14 探针参考值）。
     #[test]
-    fn split_drive_python_reference() {
-        assert_eq!(_split_drive("C:\\x\\y"), ("C:".into(), "\\x\\y".into()));
-        assert_eq!(_split_drive("c:x"), ("c:".into(), "x".into()));
-        assert_eq!(_split_drive("C:"), ("C:".into(), "".into()));
-        assert_eq!(_split_drive("C:/"), ("C:".into(), "/".into()));
-        assert_eq!(
-            _split_drive("\\\\server\\share"),
-            ("\\\\server\\share".into(), "".into())
-        );
-        assert_eq!(
-            _split_drive("\\\\server\\share\\x"),
-            ("\\\\server\\share".into(), "\\x".into())
-        );
-        assert_eq!(
-            _split_drive("//server/share/x"),
-            ("//server/share".into(), "/x".into())
-        );
-        assert_eq!(
-            _split_drive("\\\\/server/x"),
-            ("\\\\/server".into(), "/x".into())
-        );
-        // 第四个分隔符规则：多余前导分隔符计入计数
-        assert_eq!(
-            _split_drive("\\\\x\\y\\z"),
-            ("\\\\x\\y".into(), "\\z".into())
-        );
-        assert_eq!(_split_drive("//a//b/c"), ("//a/".into(), "/b/c".into()));
-        // 3 个前导分隔符：p[2] 为分隔符 → 非 \\?\ 扩展前缀，走第四分隔符
-        assert_eq!(
-            _split_drive("\\\\\\?\\C:\\x"),
-            ("\\\\\\?".into(), "\\C:\\x".into())
-        );
-        // 前两个分隔符混排 + \\?\ 扩展前缀
-        assert_eq!(
-            _split_drive("\\/?\\C:\\x"),
-            ("\\/?\\C:".into(), "\\x".into())
-        );
-        assert_eq!(
-            _split_drive("\\\\?\\C:\\x\\y"),
-            ("\\\\?\\C:".into(), "\\x\\y".into())
-        );
-        assert_eq!(
-            _split_drive("\\\\?\\UNC\\s\\s\\x"),
-            ("\\\\?\\UNC\\s\\s".into(), "\\x".into())
-        );
-        // UNC 续接大小写不敏感；仅 \\?\ 有（\\.\\ 无）
-        assert_eq!(
-            _split_drive("\\\\?\\unc\\s\\s\\x"),
-            ("\\\\?\\unc\\s\\s".into(), "\\x".into())
-        );
-        assert_eq!(
-            _split_drive("\\\\.\\UNC\\s\\s\\x"),
-            ("\\\\.\\UNC".into(), "\\s\\s\\x".into())
-        );
-        // 非 UNC 续接（UNCX）→ 前缀 + 首个组件
-        assert_eq!(
-            _split_drive("\\\\?\\UNCX\\s\\s\\x"),
-            ("\\\\?\\UNCX".into(), "\\s\\s\\x".into())
-        );
-        assert_eq!(_split_drive("\\\\?\\C:"), ("\\\\?\\C:".into(), "".into()));
-        assert_eq!(_split_drive("\\\\?\\"), ("\\\\?\\".into(), "".into()));
-        assert_eq!(_split_drive("/"), ("".into(), "/".into()));
-        assert_eq!(_split_drive("x/y"), ("".into(), "x/y".into()));
+    fn drive_prefix_cases() {
+        assert_eq!(drive_prefix("C:\\x\\y"), "C:");
+        assert_eq!(drive_prefix("\\\\server\\share\\x"), "\\\\server\\share");
+        assert_eq!(drive_prefix("x/y"), "");
     }
 }

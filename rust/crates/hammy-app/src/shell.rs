@@ -112,30 +112,24 @@ fn bind_window_events(win: &WebviewWindow, hide_on_minimize: bool) {
     });
 }
 
-/// 处理中关窗确认框（Python `_on_closing` 对位）。
-#[cfg(windows)]
+/// 处理中关窗确认框。
 fn confirm_close() -> bool {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        MessageBoxW, MB_DEFBUTTON2, MB_ICONQUESTION, MB_YESNO,
+        MessageBoxW, MB_DEFBUTTON2, MB_ICONQUESTION, MB_SETFOREGROUND, MB_YESNO,
     };
     let wide = |s: &str| -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() };
     let msg = wide("处理仍在进行，关闭将中断当前任务。\n\n确定关闭吗？");
     let title = wide("确认关闭");
-    // IDYES = 6, IDNO = 7
+    // IDYES = 6
     let r = unsafe {
         MessageBoxW(
             std::ptr::null_mut(),
             msg.as_ptr(),
             title.as_ptr(),
-            MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
+            MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2 | MB_SETFOREGROUND,
         )
     };
     r == 6
-}
-
-#[cfg(not(windows))]
-fn confirm_close() -> bool {
-    true
 }
 
 /// 托盘（Python tray.py 对位）：显示 / 退出两项；左键触发「显示」。返回是否创建成功。

@@ -11,29 +11,12 @@ use serde::Serialize;
 
 // ═══ 结果结构 ═══════════════════════════════════════════════════
 
-/// `detect_gpu` 返回结构（字段序 = Python dict 构造序）。
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct GpuInfo {
     pub has_nvidia: bool,
     pub gpu_name: String,
     pub driver_version: String,
-    /// 驱动支持的最高 CUDA 版本（nvidia-smi 表头）
     pub cuda_max: String,
-    /// 推荐档位："cpu" / "cu132" / "cu126"
-    pub recommended: String,
-}
-
-impl Default for GpuInfo {
-    /// Python `detect_gpu` 开头的 result 字面量。
-    fn default() -> Self {
-        Self {
-            has_nvidia: false,
-            gpu_name: String::new(),
-            driver_version: String::new(),
-            cuda_max: String::new(),
-            recommended: "cpu".to_string(),
-        }
-    }
 }
 
 // ═══ nvidia-smi seam ════════════════════════════════════════════
@@ -166,7 +149,6 @@ pub fn detect_gpu_with(runner: &dyn NvidiaSmiRunner) -> GpuInfo {
     result.gpu_name = parts[0].to_string();
     result.driver_version = parts[1].to_string();
     result.cuda_max = query_cuda_version_with(runner);
-    result.recommended = recommend_cuda(&result.cuda_max);
     result
 }
 
@@ -201,22 +183,16 @@ pub fn query_cuda_version_with(runner: &dyn NvidiaSmiRunner) -> String {
     String::new()
 }
 
-/// GPU 档位表（Python `_CUDA_TIERS`）。
-pub const CUDA_TIERS: &[(&str, &str)] = &[("cu132", "13.2"), ("cu126", "12.6")];
-
-/// Python `_CUDA_CANDIDATES` 对位（已按 CUDA 版本降序）。
-pub const CUDA_CANDIDATES: &[(&str, &str)] = &[("cu132", "13.2"), ("cu126", "12.6")];
-
-/// Python 对位 `ver_tuple`：'12.4' → [12, 4]，任一段非整数 → [0]。
+/// `'12.4'` → `[12, 4]`，任一段非整数 → `[0]`。
 pub fn ver_tuple(v: &str) -> Vec<i64> {
     let parts: Option<Vec<i64>> = v.split('.').map(|x| x.trim().parse::<i64>().ok()).collect();
     parts.unwrap_or_else(|| vec![0])
 }
 
-/// Python 对位 `pick_cuda_version`（元组字典序比较，前缀短者小：[12] < [12, 6]）。
+/// 按 CUDA 驱动上限从候选列表挑出首个兼容项。
 pub fn pick_cuda_version(cuda_max: &str, candidates: &[(&str, &str)]) -> Option<String> {
     if cuda_max.is_empty() {
-        return None; // Python: if not cuda_max
+        return None;
     }
     let cm = ver_tuple(cuda_max);
     for &(key, req) in candidates {
@@ -225,11 +201,6 @@ pub fn pick_cuda_version(cuda_max: &str, candidates: &[(&str, &str)]) -> Option<
         }
     }
     None
-}
-
-/// Python 对位 `_recommend_cuda`：`pick_cuda_version(...) or "cpu"`。
-pub fn recommend_cuda(cuda_max: &str) -> String {
-    pick_cuda_version(cuda_max, CUDA_CANDIDATES).unwrap_or_else(|| "cpu".to_string())
 }
 
 // ═══ Tensor Core 判定 ═══════════════════════════════════════════
@@ -290,135 +261,32 @@ mod tests {
     // ── detect_gpu 主流程 ──
 
     #[test]
-    fn detect_gpu_full_flow_and_field_order() {
+    fn detect_gpu_full_flow_and_multiline() {
         let fake = FakeRunner::ok(
-            "NVIDIA GeForce RTX 4070, 580.88, 12288 MiB\n",
+            "NVIDIA GeForce RTX 4070, 580.88, 12288 MiB\nGPU B, 580.88, 24576 MiB\n",
             "\nCUDA UMD Version: 13.3\n+-------------+\n",
         );
         let g = detect_gpu_with(&fake);
-        assert_eq!(fake.calls.load(Ordering::Relaxed), 2); // 查询一次 + 表头一次
+        assert_eq!(fake.calls.load(Ordering::Relaxed), 2);
         assert!(g.has_nvidia);
-        assert_eq!(g.gpu_name, "NVIDIA GeForce RTX 4070");
-        assert_eq!(g.driver_version, "580.88");
-        assert_eq!(g.cuda_max, "13.3");
-        assert_eq!(g.recommended, "cu132");
-        let json = serde_json::to_string(&g).unwrap();
-        assert_eq!(
-            json,
-            "{\"has_nvidia\":true,\"gpu_name\":\"NVIDIA GeForce RTX 4070\",\
-             \"driver_version\":\"580.88\",\"cuda_max\":\"13.3\",\
-             \"recommended\":\"cu132\"}"
-        );
+        assert_eq!((g.gpu_name.as_str(), g.driver_version.as_str(), g.cuda_max.as_str()),
+                   ("NVIDIA GeForce RTX 4070", "580.88", "13.3"));
+
+        let two_parts = FakeRunner::ok("RTX 4070, 580.88", "CUDA Version: 13.3");
+        let g2 = detect_gpu_with(&two_parts);
+        assert!(g2.has_nvidia && g2.cuda_max == "13.3");
     }
 
     #[test]
-    fn detect_gpu_multiline_uses_first_line() {
-        let fake = FakeRunner::ok(
-            "GPU A, 566.36, 8192 MiB\nGPU B, 566.36, 24576 MiB\n",
-            "CUDA Version: 12.6",
-        );
-        let g = detect_gpu_with(&fake);
-        assert_eq!(g.gpu_name, "GPU A");
-        assert_eq!(g.recommended, "cu126");
-    }
-
-    #[test]
-    fn detect_gpu_chinese_header() {
-        let fake = FakeRunner::ok(
-            "NVIDIA GeForce RTX 3060, 566.36, 12288 MiB",
-            "\nCUDA 版本: 12.6\n",
-        );
-        let g = detect_gpu_with(&fake);
-        assert_eq!(g.cuda_max, "12.6");
-        assert_eq!(g.recommended, "cu126");
-    }
-
-    #[test]
-    fn detect_gpu_umd_pattern_wins() {
-        let fake = FakeRunner::ok(
-            "RTX 4090, 580.88, 24576 MiB",
-            "CUDA UMD Version: 13.3\nCUDA Version: 12.0\n",
-        );
-        let g = detect_gpu_with(&fake);
-        assert_eq!(g.cuda_max, "13.3");
-        assert_eq!(g.recommended, "cu132");
-    }
-
-    #[test]
-    fn detect_gpu_nonzero_exit_default() {
-        let mut fake = FakeRunner::ok("x, y, z MiB", "CUDA Version: 13.3");
-        fake.query_out = Ok(SmiOutput {
-            code: 1,
-            stdout: "x, y, z MiB".to_string(),
-        });
-        let g = detect_gpu_with(&fake);
-        assert_eq!(g, GpuInfo::default());
-    }
-
-    #[test]
-    fn detect_gpu_whitespace_only_output_default() {
-        let mut fake = FakeRunner::ok("   \n  ", "CUDA Version: 13.3");
-        fake.query_out = Ok(SmiOutput {
-            code: 0,
-            stdout: "   \n  ".to_string(),
-        });
-        let g = detect_gpu_with(&fake);
-        assert_eq!(g, GpuInfo::default());
-    }
-
-    #[test]
-    fn detect_gpu_no_comma_default() {
-        let mut fake = FakeRunner::ok("no driver info", "CUDA Version: 13.3");
-        fake.query_out = Ok(SmiOutput {
-            code: 0,
-            stdout: "no driver info".to_string(),
-        });
-        let g = detect_gpu_with(&fake);
-        assert_eq!(g, GpuInfo::default());
-    }
-
-    #[test]
-    fn detect_gpu_two_parts_still_queries_cuda() {
-        let mut fake = FakeRunner::ok("RTX 4070, 580.88", "CUDA Version: 13.3");
-        fake.query_out = Ok(SmiOutput {
-            code: 0,
-            stdout: "RTX 4070, 580.88".to_string(),
-        });
-        let g = detect_gpu_with(&fake);
-        assert!(g.has_nvidia);
-        assert_eq!(g.cuda_max, "13.3");
-        assert_eq!(g.recommended, "cu132");
-    }
-
-    #[test]
-    fn detect_gpu_runner_error_default() {
-        let fake = FakeRunner {
-            calls: AtomicUsize::new(0),
-            query_out: err(),
-            plain_out: err(),
-        };
-        let g = detect_gpu_with(&fake);
-        assert_eq!(g, GpuInfo::default());
-        assert_eq!(fake.calls.load(Ordering::Relaxed), 1); // 首次调用即失败，不再查表头
-    }
-
-    #[test]
-    fn detect_gpu_plain_table_nonzero_exit_no_cuda() {
-        let fake = FakeRunner {
-            calls: AtomicUsize::new(0),
-            query_out: Ok(SmiOutput {
-                code: 0,
-                stdout: "RTX 4070, 580.88, 12288 MiB".to_string(),
-            }),
-            plain_out: Ok(SmiOutput {
-                code: 3,
-                stdout: String::new(),
-            }),
-        };
-        let g = detect_gpu_with(&fake);
-        assert!(g.has_nvidia);
-        assert_eq!(g.cuda_max, "");
-        assert_eq!(g.recommended, "cpu");
+    fn detect_gpu_fallbacks() {
+        for (code, stdout) in [(1, "x, y, z MiB"), (0, "   \n  "), (0, "no driver info")] {
+            let mut fake = FakeRunner::ok(stdout, "CUDA Version: 13.3");
+            fake.query_out = Ok(SmiOutput { code, stdout: stdout.into() });
+            assert_eq!(detect_gpu_with(&fake), GpuInfo::default());
+        }
+        let err_runner = FakeRunner { calls: AtomicUsize::new(0), query_out: err(), plain_out: err() };
+        assert_eq!(detect_gpu_with(&err_runner), GpuInfo::default());
+        assert_eq!(err_runner.calls.load(Ordering::Relaxed), 1);
     }
 
     // ── _query_cuda_version ──
@@ -466,31 +334,17 @@ mod tests {
 
     #[test]
     fn pick_cuda_version_cases() {
-        let pick = |cm: &str| pick_cuda_version(cm, CUDA_CANDIDATES);
-        assert_eq!(pick(""), None); // Python: if not cuda_max
+        let cands = &[("cu132", "13.2"), ("cu126", "12.6")];
+        let pick = |cm: &str| pick_cuda_version(cm, cands);
+        assert_eq!(pick(""), None);
         assert_eq!(pick("13.3").as_deref(), Some("cu132"));
         assert_eq!(pick("13.2").as_deref(), Some("cu132"));
-        assert_eq!(pick("13.2.1").as_deref(), Some("cu132")); // [13,2] <= [13,2,1]
+        assert_eq!(pick("13.2.1").as_deref(), Some("cu132"));
         assert_eq!(pick("13.1").as_deref(), Some("cu126"));
         assert_eq!(pick("12.6").as_deref(), Some("cu126"));
         assert_eq!(pick("12.5").as_deref(), None);
-        assert_eq!(pick("13").as_deref(), Some("cu126")); // [13] < [13,2] → 落到 12.6
+        assert_eq!(pick("13").as_deref(), Some("cu126"));
         assert_eq!(pick("10.0").as_deref(), None);
-    }
-
-    #[test]
-    fn recommend_cuda_cases() {
-        assert_eq!(recommend_cuda(""), "cpu");
-        assert_eq!(recommend_cuda("13.3"), "cu132");
-        assert_eq!(recommend_cuda("12.6"), "cu126");
-        assert_eq!(recommend_cuda("11.0"), "cpu");
-    }
-
-    #[test]
-    fn cuda_tiers_table_locked() {
-        // 档位表逐项对位 installer._CUDA_TIERS / _CUDA_CANDIDATES
-        assert_eq!(CUDA_TIERS, &[("cu132", "13.2"), ("cu126", "12.6")]);
-        assert_eq!(CUDA_CANDIDATES, &[("cu132", "13.2"), ("cu126", "12.6")]);
     }
 
     // ── Tensor Core 判定 ──

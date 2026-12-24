@@ -1,41 +1,22 @@
 """简易视频去重：大小分组 + 头尾部分哈希 → 移入 _duplicates/ 子目录。"""
 from __future__ import annotations
 
-import hashlib
 import os
 import re
 from typing import Dict, List, Optional, Set, Tuple
 
-from .env import logger
+from .env import DUPLICATES_DIR, logger
 from .failed import move_with_companion
-from .utils import norm_path, path_stat, to_long_path
+from .utils import norm_path, partial_file_md5, path_stat
 
 # 头 / 尾各读取的字节数
 _CHUNK = 1024 * 1024
 
-# 去重移动目标子目录名
-DUPLICATES_DIR = "_duplicates"
-
 
 # ── 部分哈希 ──
-def partial_hash(path: str) -> Optional[str]:
+def partial_hash(path: str, size: Optional[int] = None) -> Optional[str]:
     """读取文件头尾各 _CHUNK 字节计算 MD5，失败返回 None。"""
-    try:
-        size = path_stat(path).st_size
-    except OSError:
-        return None
-    h = hashlib.md5()
-    try:
-        with open(to_long_path(path), "rb") as f:
-            if size <= _CHUNK * 2:
-                h.update(f.read())  # 小文件：全量
-            else:
-                h.update(f.read(_CHUNK))          # 头
-                f.seek(size - _CHUNK)
-                h.update(f.read(_CHUNK))          # 尾
-    except OSError:
-        return None
-    return h.hexdigest()
+    return partial_file_md5(path, _CHUNK, size=size)
 
 
 # ── 查找重复 ──
@@ -69,7 +50,7 @@ def find_duplicates(paths: List[str],
         # 同大小内按部分哈希分组
         by_hash: Dict[str, List[str]] = {}
         for p in same_size:
-            digest = partial_hash(p)
+            digest = partial_hash(p, size=size)
             if digest is None:
                 continue  # 不可读则跳过
             by_hash.setdefault(digest, []).append(p)

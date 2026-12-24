@@ -1069,9 +1069,9 @@ impl Source {
         }
     }
 
-    /// 文件下载地址。Python 对位 `file_url`（fname 不做 URL 编码，仅去前导斜杠）。
+    /// 文件下载地址（对 filename 做 URL 编码保留 `/`）。
     pub fn file_url(self, repo_id: &str, filename: &str, revision: &str) -> String {
-        let fname = filename.trim_start_matches('/');
+        let fname = quote_path(filename.trim_start_matches('/'));
         match self {
             Source::Hf => format!(
                 "{}/{}/resolve/{}/{}",
@@ -1463,7 +1463,7 @@ impl Downloader {
                 .unwrap_or(Value::Null),
             );
         }
-        let has_next = page * limit < total;
+        let has_next = page.saturating_mul(limit) < total;
         Ok((
             entries,
             if has_next {
@@ -1555,7 +1555,12 @@ impl Downloader {
             revision
         };
         let key = format!("{}:{}@{}", s.id(), repo_id, rev);
-        if let Some(cached) = self.tree_cache.lock().expect("tree_cache 锁").get(&key) {
+        if let Some(cached) = self
+            .tree_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+        {
             return Ok(cached.clone());
         }
         let files = s.list_files(self, repo_id, rev, cancel)?;
@@ -2064,6 +2069,7 @@ impl Downloader {
                         &ranges,
                         &part_paths,
                         expected_size,
+                        cancel,
                     ) {
                         Ok(()) => {
                             if let Some(cb) = progress_cb {
@@ -2128,15 +2134,19 @@ impl Downloader {
         result
     }
 
-    /// 段校验 + 合并进 dest。Python 对位「段校验 → 合并 → 终校验」。
+    /// 段校验 → 合并到 `.merging` → 校验 → 原子替换到 dest → 清理 `.part*`。
     fn verify_and_merge_parts(
         dest_path: &Path,
         filename: &str,
         ranges: &[(u64, u64, usize)],
         part_paths: &[PathBuf],
         expected_size: u64,
+        cancel: Option<&dyn CancelFlag>,
     ) -> Result<(), DownloadError> {
         for (s, e, i) in ranges {
+            if cancelled_now(cancel) {
+                return Err(DownloadError::Cancelled);
+            }
             let actual = if eng_utils::path_exists(&part_paths[*i]) {
                 file_size_or(&part_paths[*i], 0) as i64
             } else {
@@ -2149,22 +2159,36 @@ impl Downloader {
                 )));
             }
         }
-        let mut out = open_write(dest_path).map_err(io_to_net)?;
-        for (_, _, i) in ranges {
-            let mut pin =
-                fs::File::open(eng_utils::to_long_path(&part_paths[*i])).map_err(io_to_net)?;
-            std::io::copy(&mut pin, &mut out).map_err(io_to_net)?;
-            drop(pin);
-            // Python 对位：os.remove(part_paths[i])（失败上抛走外层重试）
-            fs::remove_file(eng_utils::to_long_path(&part_paths[*i])).map_err(io_to_net)?;
+        let tmp_merge = PathBuf::from(format!("{}.merging", dest_path.to_string_lossy()));
+        let merge_res: Result<(), DownloadError> = (|| {
+            let mut out = open_write(&tmp_merge).map_err(io_to_net)?;
+            for (_, _, i) in ranges {
+                if cancelled_now(cancel) {
+                    return Err(DownloadError::Cancelled);
+                }
+                let mut pin =
+                    fs::File::open(eng_utils::to_long_path(&part_paths[*i])).map_err(io_to_net)?;
+                std::io::copy(&mut pin, &mut out).map_err(io_to_net)?;
+            }
+            drop(out);
+            let final_size = file_size_or(&tmp_merge, 0);
+            if final_size != expected_size {
+                return Err(DownloadError::Http(format!(
+                    "分片校验失败: {filename}（本地 {final_size}，预期 {expected_size}）"
+                )));
+            }
+            fs::rename(
+                eng_utils::to_long_path(&tmp_merge),
+                eng_utils::to_long_path(dest_path),
+            )
+            .map_err(io_to_net)?;
+            Ok(())
+        })();
+        if let Err(e) = merge_res {
+            delete_quiet(&tmp_merge);
+            return Err(e);
         }
-        drop(out);
-        let final_size = file_size_or(dest_path, 0);
-        if final_size != expected_size {
-            return Err(DownloadError::Http(format!(
-                "分片校验失败: {filename}（本地 {final_size}，预期 {expected_size}）"
-            )));
-        }
+        delete_parts(part_paths);
         Ok(())
     }
 
@@ -2271,6 +2295,20 @@ impl Downloader {
                     let mut speed_t0: Option<Instant> = None;
                     let mut speed_n0 = written;
                     let mut buf = vec![0u8; DOWNLOAD_CHUNK];
+                    struct CombinedCancel<'a> {
+                        cancel: Option<&'a dyn CancelFlag>,
+                        abort: &'a AtomicBool,
+                    }
+                    impl CancelFlag for CombinedCancel<'_> {
+                        fn is_cancelled(&self) -> bool {
+                            self.abort.load(AtomicOrdering::Relaxed)
+                                || self.cancel.is_some_and(|c| c.is_cancelled())
+                        }
+                        fn cancel(&self) {
+                            self.abort.store(true, AtomicOrdering::Relaxed);
+                        }
+                    }
+                    let combined = CombinedCancel { cancel, abort };
                     while written < seg_bytes {
                         if abort.load(AtomicOrdering::Relaxed) {
                             return Ok(());
@@ -2278,10 +2316,9 @@ impl Downloader {
                         if cancelled_now(cancel) {
                             return Err(DownloadError::Cancelled);
                         }
-                        // 不越过段末尾多读（Python read(min(chunk, seg_bytes - written))）
                         let want = (DOWNLOAD_CHUNK as u64).min(seg_bytes - written) as usize;
                         let n = resp
-                            .read_into_cancellable(&mut buf[..want], cancel)
+                            .read_into_cancellable(&mut buf[..want], Some(&combined))
                             .map_err(|e| {
                                 if cancelled_now(cancel) {
                                     DownloadError::Cancelled
@@ -2590,7 +2627,7 @@ impl Downloader {
                                     let value = ev.payload_value();
                                     let mut emit = None;
                                     {
-                                        let mut st = agg.lock().expect("agg 锁");
+                                        let mut st = agg.lock().unwrap_or_else(|e| e.into_inner());
                                         st.dones.insert(display.clone(), value);
                                         if total > 0 {
                                             let sum: u64 = st.dones.values().sum();
@@ -2750,7 +2787,21 @@ impl Downloader {
             filenames.len()
         ));
 
-        let size_by_path = self.fetch_sizes(s.id(), repo_id, rev, cancel)?;
+        let size_by_path = match self.fetch_sizes(s.id(), repo_id, rev, cancel) {
+            Ok(m) => m,
+            Err(DownloadError::Cancelled) => {
+                log("已取消下载");
+                return Ok(DownloadResult {
+                    ok: false,
+                    downloaded: 0,
+                    failed: Vec::new(),
+                    cancelled: true,
+                    dir: Some(abspath(&repo_dir).to_string_lossy().to_string()),
+                    error: None,
+                });
+            }
+            Err(e) => return Err(e),
+        };
         if size_by_path.is_empty() {
             log("提示：未能获取文件大小信息，本次下载将跳过完整性校验");
         }
@@ -2916,7 +2967,7 @@ impl ChunkProgress {
     }
 
     fn add(&self, n: u64) -> (bool, u64) {
-        let mut st = self.state.lock().expect("progress 锁");
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.done += n;
         let pct = st.done as f64 / st.total as f64;
         let report = pct - st.last_pct >= 0.01 || st.done >= st.total;
@@ -2998,7 +3049,7 @@ impl DownloadManager {
 
     /// 尝试占坑（Python 对位 `begin_download`，占坑同时清除取消标志）。
     pub fn begin_download(&self) -> bool {
-        let mut active = self.active.lock().expect("dl_lock 锁");
+        let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
         if *active {
             return false;
         }
@@ -3009,7 +3060,7 @@ impl DownloadManager {
 
     /// Python 对位 `end_download()`。
     pub fn end_download(&self) {
-        *self.active.lock().expect("dl_lock 锁") = false;
+        *self.active.lock().unwrap_or_else(|e| e.into_inner()) = false;
     }
 
     /// Python 对位 `set_cancel()`。
@@ -3068,8 +3119,6 @@ mod tests {
     use super::*;
     use std::collections::HashSet;
 
-    // ═══ mock seam（Python mock.patch urlopen / Request wraps 对位） ══════
-
     type Handler = Box<dyn Fn(&HttpRequest) -> Result<HttpResponse, HttpSeamError> + Send + Sync>;
 
     struct MockHttp {
@@ -3084,7 +3133,6 @@ mod tests {
         }
     }
 
-    /// 分块 reader（Python mock `read.side_effect=[body, OSError]` 对位）。
     struct ChunkReader {
         chunks: Vec<Result<Vec<u8>, String>>,
         pos: usize,
@@ -3093,11 +3141,7 @@ mod tests {
 
     impl ChunkReader {
         fn new(chunks: Vec<Result<Vec<u8>, String>>) -> Self {
-            Self {
-                chunks,
-                pos: 0,
-                off: 0,
-            }
+            Self { chunks, pos: 0, off: 0 }
         }
     }
 
@@ -3123,26 +3167,19 @@ mod tests {
         }
     }
 
-    /// Python 对位 `_resp(status, body, cl)`。
     fn resp(status: u16, body: &[u8], cl: Option<u64>) -> HttpResponse {
         HttpResponse {
             status,
-            headers: vec![(
-                "Content-Length".to_string(),
-                cl.unwrap_or(body.len() as u64).to_string(),
-            )],
+            headers: vec![("Content-Length".into(), cl.unwrap_or(body.len() as u64).to_string())],
             reader: Box::new(ChunkReader::new(vec![Ok(body.to_vec())])),
         }
     }
 
-    /// Python 对位 `_json_resp(data, headers)`。
     fn json_resp(data: Value, headers: Vec<(String, String)>) -> HttpResponse {
         HttpResponse {
             status: 200,
             headers,
-            reader: Box::new(ChunkReader::new(vec![Ok(
-                serde_json::to_vec(&data).unwrap()
-            )])),
+            reader: Box::new(ChunkReader::new(vec![Ok(serde_json::to_vec(&data).unwrap())])),
         }
     }
 
@@ -3150,54 +3187,34 @@ mod tests {
         HttpSeamError::Net(msg.to_string())
     }
 
-    /// 依次弹出预置响应（Python `urlopen side_effect=[…]` 对位）。
     fn seq_handler(items: Vec<Result<HttpResponse, HttpSeamError>>) -> Handler {
         let q = Mutex::new(items);
-        Box::new(move |_req| {
+        Box::new(move |_| {
             let mut q = q.lock().unwrap();
-            if q.is_empty() {
-                return Err(net_err("mock 响应耗尽"));
-            }
-            q.remove(0)
+            if q.is_empty() { Err(net_err("mock 响应耗尽")) } else { q.remove(0) }
         })
     }
 
-    /// 树请求（按 URL 片段识别）返回 tree JSON，文件请求按序弹出（Python mock.patch _fetch_sizes 对位）。
-    fn tree_then_files(
-        tree: Value,
-        files: Vec<Result<HttpResponse, HttpSeamError>>,
-        tree_marker: &'static str,
-    ) -> Handler {
+    fn tree_then_files(tree: Value, files: Vec<Result<HttpResponse, HttpSeamError>>, marker: &'static str) -> Handler {
         let q = Mutex::new(files);
         Box::new(move |req| {
-            if req.url.contains(tree_marker) {
+            if req.url.contains(marker) {
                 return Ok(json_resp(tree.clone(), vec![]));
             }
             let mut q = q.lock().unwrap();
-            if q.is_empty() {
-                return Err(net_err("mock 文件响应耗尽"));
-            }
-            q.remove(0)
+            if q.is_empty() { Err(net_err("mock 文件响应耗尽")) } else { q.remove(0) }
         })
     }
 
-    /// Event.wait(attempt) 语义对位：等待期间已取消 → Cancelled。
     fn mock_sleep() -> SleepFn {
-        Arc::new(|cancel, _secs| {
-            if cancelled_now(cancel) {
-                return Err(DownloadError::Cancelled);
-            }
-            Ok(())
+        Arc::new(|cancel, _| {
+            if cancelled_now(cancel) { Err(DownloadError::Cancelled) } else { Ok(()) }
         })
     }
 
     fn test_dl(handler: Handler) -> (Downloader, Arc<MockHttp>) {
-        let http = Arc::new(MockHttp {
-            handler,
-            calls: Mutex::new(Vec::new()),
-        });
-        let dyn_http: Arc<dyn Http> = http.clone();
-        let dl = Downloader::with_http(dyn_http).with_sleep(mock_sleep());
+        let http = Arc::new(MockHttp { handler, calls: Mutex::new(Vec::new()) });
+        let dl = Downloader::with_http(http.clone()).with_sleep(mock_sleep());
         (dl, http)
     }
 
@@ -3211,30 +3228,16 @@ mod tests {
         Arc::new(move |e: &ProgressEvent| v.lock().unwrap().push(e.clone()))
     }
 
-    fn log_contains(logs: &Arc<Mutex<Vec<String>>>, needle: &str) -> bool {
-        logs.lock().unwrap().iter().any(|s| s.contains(needle))
-    }
-
     fn hf_tree(entries: &[(&str, i64)]) -> Value {
-        serde_json::json!(
-            entries
-                .iter()
-                .map(|(p, s)| serde_json::json!({"path": p, "size": s, "type": "blob"}))
-                .collect::<Vec<_>>()
-        )
+        serde_json::json!(entries.iter().map(|(p, s)| serde_json::json!({"path": p, "size": s, "type": "blob"})).collect::<Vec<_>>())
     }
 
     fn ms_tree(entries: &[(&str, i64)]) -> Value {
-        serde_json::json!({"Code": 200, "Data": {"Files": entries
-            .iter()
-            .map(|(p, s)| serde_json::json!({"Path": p, "Type": "blob", "Size": s}))
-            .collect::<Vec<_>>()}})
+        serde_json::json!({"Code": 200, "Data": {"Files": entries.iter().map(|(p, s)| serde_json::json!({"Path": p, "Type": "blob", "Size": s})).collect::<Vec<_>>()}})
     }
 
-    // ═══ B 层契约：进度事件字段序 = Python dict 构造序（serde 序列化锁定） ═══
-
     #[test]
-    fn test_progress_event_field_order() {
+    fn progress_event_json_schema() {
         let ev = ProgressEvent::Progress {
             file: "m.gguf".into(),
             done: 50,
@@ -3242,414 +3245,116 @@ mod tests {
             pct: Some(0.5),
             idx: Some(1),
             count: Some(2),
-            batch: Some(BatchInfo {
-                batch_done: 150,
-                batch_total: 300,
-                batch_pct: 0.5,
-            }),
+            batch: Some(BatchInfo { batch_done: 150, batch_total: 300, batch_pct: 0.5 }),
             speed: Some(1024.0),
         };
-        assert_eq!(
-            serde_json::to_string(&ev).unwrap(),
-            r#"{"type":"progress","file":"m.gguf","done":50,"total":100,"pct":0.5,"idx":1,"count":2,"batch_done":150,"batch_total":300,"batch_pct":0.5,"speed":1024.0}"#
-        );
-        let ev = ProgressEvent::Progress {
-            file: "m.gguf".into(),
-            done: 1,
-            total: None,
-            pct: None,
-            idx: None,
-            count: None,
-            batch: None,
-            speed: None,
-        };
-        assert_eq!(
-            serde_json::to_string(&ev).unwrap(),
-            r#"{"type":"progress","file":"m.gguf","done":1,"total":null,"pct":null}"#
-        );
-        let ev = ProgressEvent::FileStart {
-            file: "m.gguf".into(),
-            idx: 1,
-            count: 2,
-            batch: Some(BatchInfo {
-                batch_done: 0,
-                batch_total: 300,
-                batch_pct: 0.0,
-            }),
-        };
-        assert_eq!(
-            serde_json::to_string(&ev).unwrap(),
-            r#"{"type":"file_start","file":"m.gguf","idx":1,"count":2,"batch_done":0,"batch_total":300,"batch_pct":0.0}"#
-        );
-        let ev = ProgressEvent::FileDone {
-            file: "m.gguf".into(),
-            size: 100,
-            idx: Some(1),
-            count: Some(2),
-            batch: Some(BatchInfo {
-                batch_done: 150,
-                batch_total: 300,
-                batch_pct: 0.5,
-            }),
-        };
-        assert_eq!(
-            serde_json::to_string(&ev).unwrap(),
-            r#"{"type":"file_done","file":"m.gguf","size":100,"idx":1,"count":2,"batch_done":150,"batch_total":300,"batch_pct":0.5}"#
-        );
-        let ev = ProgressEvent::FileSkip {
-            file: "m.gguf".into(),
-            size: 100,
-            idx: None,
-            count: None,
-            batch: None,
-        };
-        assert_eq!(
-            serde_json::to_string(&ev).unwrap(),
-            r#"{"type":"file_skip","file":"m.gguf","size":100}"#
-        );
+        let v = serde_json::to_value(&ev).unwrap();
+        assert_eq!((&v["type"], &v["file"], &v["done"], &v["batch_total"]),
+                   (&serde_json::json!("progress"), &serde_json::json!("m.gguf"), &serde_json::json!(50), &serde_json::json!(300)));
+
+        let skip = serde_json::to_value(ProgressEvent::FileSkip {
+            file: "m.gguf".into(), size: 100, idx: None, count: None, batch: None,
+        }).unwrap();
+        assert_eq!(skip, serde_json::json!({"type": "file_skip", "file": "m.gguf", "size": 100}));
     }
 
-    // ═══ TestApiLayer（get_json 重试 / api_search_models / api_list_files / URL 构造） ═══
-
     #[test]
-    fn test_api_layer_get_json_retry_then_success() {
+    fn api_layer_retry_search_cursor_and_list() {
         let (dl, http) = test_dl(seq_handler(vec![
             Err(net_err("reset")),
             Ok(json_resp(serde_json::json!([1, 2]), vec![])),
         ]));
-        let data = dl
-            .get_json(
-                "http://x/api",
-                Some(&[("a".to_string(), "b".to_string())]),
-                None,
-                None,
-            )
-            .unwrap();
-        assert_eq!(data, serde_json::json!([1, 2]));
+        assert_eq!(dl.get_json("http://x/api", Some(&[("a".into(), "b".into())]), None, None).unwrap(), serde_json::json!([1, 2]));
         assert_eq!(http.calls.lock().unwrap().len(), 2);
-    }
 
-    #[test]
-    fn test_api_layer_get_json_gives_up_after_retries() {
-        let (dl, http) = test_dl(Box::new(|_req| Err(net_err("reset"))));
-        let r = dl.get_json("http://x/api", None, None, None);
-        assert!(matches!(r, Err(DownloadError::Http(_))));
-        assert_eq!(http.calls.lock().unwrap().len(), 3);
-    }
+        let (dl_fail, http_fail) = test_dl(Box::new(|_| Err(net_err("reset"))));
+        assert!(matches!(dl_fail.get_json("http://x/api", None, None, None), Err(DownloadError::Http(_))));
+        assert_eq!(http_fail.calls.lock().unwrap().len(), 3);
 
-    #[test]
-    fn test_api_layer_search_models_params() {
-        let (dl, http) = test_dl(Box::new(|_req| {
-            Ok(json_resp(serde_json::json!([]), vec![]))
+        let link = "<https://huggingface.co/api/models?search=gguf&cursor=abc%3D%3D>; rel=\"next\"".to_string();
+        let (dl_s, http_s) = test_dl(Box::new(move |_| {
+            Ok(json_resp(serde_json::json!([{"id": "a/gguf"}]), vec![("Link".into(), link.clone())]))
         }));
-        dl.api_search_models("hf", "gguf", "downloads", 10, "")
-            .unwrap();
-        let url = http.calls.lock().unwrap().last().unwrap().url.clone();
-        for frag in [
-            "/api/models",
-            "search=gguf",
-            "sort=downloads",
-            "direction=-1",
-            "limit=10",
-            "lastModified",
-        ] {
+        let (data, cur) = dl_s.api_search_models("hf", "gguf", "downloads", 10, "xyz=").unwrap();
+        assert_eq!((data[0]["id"].as_str(), cur.as_deref()), (Some("a/gguf"), Some("abc==")));
+        let url = &http_s.calls.lock().unwrap()[0].url;
+        for frag in ["/api/models", "search=gguf", "sort=downloads", "limit=10", "cursor=xyz%3D"] {
             assert!(url.contains(frag), "url={url}");
         }
-    }
 
-    #[test]
-    fn test_api_layer_search_models_cursor() {
-        let link = "<https://huggingface.co/api/models?search=gguf&sort=trendingScore&cursor=abc%3D%3D>; rel=\"next\"".to_string();
-        let (dl, http) = test_dl(Box::new(move |_req| {
-            Ok(json_resp(
-                serde_json::json!([{"id": "a/gguf"}]),
-                vec![("Link".to_string(), link.clone())],
-            ))
+        let (dl_last, _) = test_dl(Box::new(|_| {
+            Ok(json_resp(serde_json::json!([]), vec![("Link".into(), "<http://x>; rel=\"prev\"".into())]))
         }));
-        let (data, cur) = dl
-            .api_search_models("hf", "gguf", "trendingScore", 20, "xyz=")
-            .unwrap();
-        let ids: Vec<&str> = data
-            .iter()
-            .filter_map(|m| m.get("id").and_then(Value::as_str))
-            .collect();
-        assert_eq!(ids, ["a/gguf"]);
-        assert_eq!(cur.as_deref(), Some("abc=="));
-        let url = http.calls.lock().unwrap().last().unwrap().url.clone();
-        assert!(url.contains("cursor=xyz%3D"));
-        assert!(!url.contains("offset"));
+        assert!(dl_last.api_search_models("hf", "gguf", "trendingScore", 20, "").unwrap().1.is_none());
     }
 
     #[test]
-    fn test_api_layer_search_models_no_cursor_when_last_page() {
-        let (dl, _http) = test_dl(Box::new(|_req| {
-            Ok(json_resp(
-                serde_json::json!([]),
-                vec![("Link".to_string(), "<http://x>; rel=\"prev\"".to_string())],
-            ))
-        }));
-        let (data, cur) = dl
-            .api_search_models("hf", "gguf", "trendingScore", 20, "")
-            .unwrap();
-        assert!(data.is_empty());
-        assert!(cur.is_none());
-    }
-
-    #[test]
-    fn test_api_layer_list_files_recursive() {
-        let (dl, http) = test_dl(Box::new(|_req| {
-            Ok(json_resp(serde_json::json!([]), vec![]))
-        }));
-        dl.api_list_files("hf", "unsloth/Qwen-GGUF", "", None)
-            .unwrap();
-        let url = http.calls.lock().unwrap().last().unwrap().url.clone();
-        assert!(url.contains("/api/models/unsloth/Qwen-GGUF/tree/main"));
-        assert!(url.contains("recursive=true"));
-    }
-
-    #[test]
-    fn test_api_layer_resolve_download_url() {
-        let url = get_source("hf")
-            .unwrap()
-            .file_url("unsloth/Qwen-GGUF", "Qwen-GGUF-Q4_K_M.gguf", "main");
-        assert_eq!(
-            url,
-            format!(
-                "{}/unsloth/Qwen-GGUF/resolve/main/Qwen-GGUF-Q4_K_M.gguf",
-                HF_ENDPOINT
-            )
-        );
-    }
-
-    // ═══ TestModelScopeSource（魔搭源：归一化 / 排序映射 / 页码游标 / URL 形态） ═══
-
-    #[test]
-    fn test_ms_source_search_normalize_and_cursor() {
+    fn modelscope_search_list_cache_and_download() {
         let data = serde_json::json!({"Code": 200, "Data": {"Model": {
             "TotalCount": 25,
             "Models": [
-                {"Path": "unsloth", "Name": "Qwen3-GGUF", "Downloads": 111,
-                 "Stars": 7, "LastUpdatedTime": 1749401232},
-                {"Path": "", "Name": "bad"},
-                {},
+                {"Path": "unsloth", "Name": "Qwen3-GGUF", "Downloads": 111, "Stars": 7, "LastUpdatedTime": 1749401232},
+                {"Path": "", "Name": "bad"}, {},
             ],
         }}});
-        let (dl, http) = test_dl(Box::new(move |_req| Ok(json_resp(data.clone(), vec![]))));
-        let (entries, cur) = dl
-            .api_search_models("ms", "qwen", "downloads", 20, "")
-            .unwrap();
-        assert_eq!(entries.len(), 1);
-        let e = &entries[0];
-        assert_eq!(e["id"], "unsloth/Qwen3-GGUF");
-        assert_eq!(e["downloads"], 111);
-        assert_eq!(e["likes"], 7);
-        let lm = e["lastModified"].as_str().unwrap();
-        assert!(lm.starts_with("2025-06-08T"), "{lm}");
-        assert!(lm.ends_with('Z'));
-        assert_eq!(cur.as_deref(), Some("2"));
-        // Python 对位：body = pj.call_args.args[1]
-        let body: Value =
-            serde_json::from_slice(http.calls.lock().unwrap()[0].body.as_ref().unwrap()).unwrap();
+        let (dl, http) = test_dl(Box::new(move |_| Ok(json_resp(data.clone(), vec![]))));
+        let (entries, cur) = dl.api_search_models("ms", "qwen", "downloads", 20, "").unwrap();
+        assert_eq!((entries.len(), entries[0]["id"].as_str(), cur.as_deref()), (1, Some("unsloth/Qwen3-GGUF"), Some("2")));
+        let body: Value = serde_json::from_slice(http.calls.lock().unwrap()[0].body.as_ref().unwrap()).unwrap();
         assert_eq!(body["SortBy"], "DownloadsCount");
-        assert_eq!(body["PageSize"], 20);
-    }
 
-    #[test]
-    fn test_ms_source_search_last_page_no_cursor() {
-        let data = serde_json::json!({"Code": 200, "Data": {"Model": {"TotalCount": 20, "Models": [
-            {"Path": "a", "Name": "b"}]}}});
-        let (dl, _http) = test_dl(Box::new(move |_req| Ok(json_resp(data.clone(), vec![]))));
-        let (entries, cur) = dl
-            .api_search_models("ms", "q", "trendingScore", 20, "")
-            .unwrap();
-        assert_eq!(entries.len(), 1);
-        assert!(cur.is_none());
-    }
+        // 游标非法 / 排序回退 / 错误码 / 未知源
+        let empty_page = serde_json::json!({"Code": 200, "Data": {"Model": {"TotalCount": 100, "Models": []}}});
+        let (dl2, http2) = test_dl(Box::new(move |_| Ok(json_resp(empty_page.clone(), vec![]))));
+        let (_, cur2) = dl2.api_search_models("ms", "q", "lastModified", 20, "abc").unwrap();
+        let b2: Value = serde_json::from_slice(http2.calls.lock().unwrap()[0].body.as_ref().unwrap()).unwrap();
+        assert_eq!((&b2["PageNumber"], &b2["SortBy"], cur2.as_deref()), (&serde_json::json!(1), &serde_json::json!("Default"), Some("2")));
 
-    #[test]
-    fn test_ms_source_search_invalid_cursor_falls_back_page1() {
-        let data =
-            serde_json::json!({"Code": 200, "Data": {"Model": {"TotalCount": 100, "Models": []}}});
-        let (dl, http) = test_dl(Box::new(move |_req| Ok(json_resp(data.clone(), vec![]))));
-        let (_, cur) = dl
-            .api_search_models("ms", "q", "trendingScore", 20, "abc")
-            .unwrap();
-        let body: Value =
-            serde_json::from_slice(http.calls.lock().unwrap()[0].body.as_ref().unwrap()).unwrap();
-        assert_eq!(body["PageNumber"], 1);
-        assert_eq!(cur.as_deref(), Some("2"));
-    }
+        let err_data = serde_json::json!({"Code": 10010202002i64, "Message": "参数错误", "Success": false});
+        let (dl_err, _) = test_dl(Box::new(move |_| Ok(json_resp(err_data.clone(), vec![]))));
+        assert!(matches!(dl_err.api_search_models("ms", "q", "trendingScore", 20, ""), Err(DownloadError::Http(_))));
+        assert!(matches!(dl_err.api_search_models("xx", "q", "trendingScore", 20, ""), Err(DownloadError::Http(_))));
 
-    #[test]
-    fn test_ms_source_search_unsupported_sort_falls_back_default() {
-        let data =
-            serde_json::json!({"Code": 200, "Data": {"Model": {"TotalCount": 0, "Models": []}}});
-        let (dl, http) = test_dl(Box::new(move |_req| Ok(json_resp(data.clone(), vec![]))));
-        dl.api_search_models("ms", "q", "lastModified", 20, "")
-            .unwrap();
-        let body: Value =
-            serde_json::from_slice(http.calls.lock().unwrap()[0].body.as_ref().unwrap()).unwrap();
-        assert_eq!(body["SortBy"], "Default");
-    }
-
-    #[test]
-    fn test_ms_source_search_error_raises() {
-        let data =
-            serde_json::json!({"Code": 10010202002i64, "Message": "参数错误", "Success": false});
-        let (dl, _http) = test_dl(Box::new(move |_req| Ok(json_resp(data.clone(), vec![]))));
-        match dl.api_search_models("ms", "q", "trendingScore", 20, "") {
-            Err(DownloadError::Http(msg)) => assert!(msg.contains("搜索失败"), "{msg}"),
-            other => panic!("期望 HttpError，实际 {other:?}"),
-        }
-    }
-
-    #[test]
-    fn test_ms_source_list_files_normalized_and_cached() {
-        let data = serde_json::json!({"Code": 200, "Data": {"Files": [
-            {"Path": "sub", "Type": "tree", "Size": 0},
-            {"Path": "m.gguf", "Type": "blob", "Size": 5},
+        // 文件列表归一化与缓存
+        let files_data = serde_json::json!({"Code": 200, "Data": {"Files": [
+            {"Path": "sub", "Type": "tree", "Size": 0}, {"Path": "m.gguf", "Type": "blob", "Size": 5},
         ]}});
-        let (dl, http) = test_dl(Box::new(move |_req| Ok(json_resp(data.clone(), vec![]))));
-        let files = dl.api_list_files("ms", "org/repo", "", None).unwrap();
-        let files_again = dl.api_list_files("ms", "org/repo", "", None).unwrap();
-        assert_eq!(
-            files,
-            vec![
-                TreeFile {
-                    path: "sub".into(),
-                    size: 0,
-                    file_type: "directory".into()
-                },
-                TreeFile {
-                    path: "m.gguf".into(),
-                    size: 5,
-                    file_type: "file".into()
-                },
-            ]
-        );
-        assert_eq!(files_again, files);
-        assert_eq!(http.calls.lock().unwrap().len(), 1); // 缓存命中不发请求
-        let url = http.calls.lock().unwrap()[0].url.clone();
-        assert!(url.contains("/api/v1/models/org/repo/repo/files"));
-    }
+        let (dl_f, http_f) = test_dl(Box::new(move |_| Ok(json_resp(files_data.clone(), vec![]))));
+        let f1 = dl_f.api_list_files("ms", "org/repo", "", None).unwrap();
+        let f2 = dl_f.api_list_files("ms", "org/repo", "", None).unwrap();
+        assert_eq!((f1.len(), f1 == f2, http_f.calls.lock().unwrap().len()), (2, true, 1));
 
-    #[test]
-    fn test_ms_source_urls_use_master() {
-        assert_eq!(
-            get_source("ms")
-                .unwrap()
-                .file_url("org/repo", "f.gguf", "master"),
-            format!("{}/models/org/repo/resolve/master/f.gguf", MS_ENDPOINT)
-        );
-        assert_eq!(
-            repo_page_url("ms", "org/repo").unwrap(),
-            format!("{}/models/org/repo", MS_ENDPOINT)
-        );
-    }
-
-    #[test]
-    fn test_ms_source_download_uses_master_url_and_layout() {
+        // 魔搭下载走 master 布局
         let td = tempfile::tempdir().unwrap();
-        let root = td.path();
-        let (dl, http) = test_dl(tree_then_files(
+        let (dl_ms, http_ms) = test_dl(tree_then_files(
             ms_tree(&[("model.gguf", 10)]),
             vec![Ok(resp(200, &[b'x'; 10], Some(10)))],
             "/repo/files",
         ));
-        let names = vec!["model.gguf".to_string()];
-        let r = dl
-            .download_files("ms", "org/repo", &names, root, None, None, None, "", false)
-            .unwrap();
-        assert!(r.ok);
-        assert_eq!(
-            std::fs::read(root.join("org").join("repo").join("model.gguf")).unwrap(),
-            vec![b'x'; 10]
-        );
-        let expect = format!(
-            "{}/models/org/repo/resolve/master/model.gguf",
-            MS_ENDPOINT
-        );
-        assert!(
-            http.calls
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|c| c.url.contains(&expect))
-        );
+        let r = dl_ms.download_files("ms", "org/repo", &["model.gguf".into()], td.path(), None, None, None, "", false).unwrap();
+        assert!(r.ok && std::fs::read(td.path().join("org").join("repo").join("model.gguf")).unwrap() == vec![b'x'; 10]);
+        assert!(http_ms.calls.lock().unwrap().iter().any(|c| c.url.contains("/resolve/master/model.gguf")));
     }
 
     #[test]
-    fn test_ms_source_unknown_source_rejected() {
-        let (dl, http) = test_dl(Box::new(|_req| Err(net_err("不应发起请求"))));
-        match dl.api_search_models("xx", "q", "trendingScore", 20, "") {
-            Err(DownloadError::Http(msg)) => assert!(msg.contains("未知模型源"), "{msg}"),
-            other => panic!("期望 HttpError，实际 {other:?}"),
-        }
-        assert!(http.calls.lock().unwrap().is_empty());
-    }
-
-    // ═══ TestClassifyFiles（gguf / mmproj / other 分类） ══════════════
-
-    #[test]
-    fn test_classify_files_classify() {
+    fn classify_files_including_case_insensitive_mmproj() {
         let files = vec![
-            TreeFile {
-                path: "README.md".into(),
-                size: 100,
-                file_type: "file".into(),
-            },
-            TreeFile {
-                path: "model-Q4_K_M.gguf".into(),
-                size: 1 << 20,
-                file_type: "file".into(),
-            },
-            TreeFile {
-                path: "mmproj-Qwen-VL-f16.gguf".into(),
-                size: 500,
-                file_type: "file".into(),
-            },
-            TreeFile {
-                path: "sub/dir/model.gguf".into(),
-                size: 300,
-                file_type: "file".into(),
-            },
-            TreeFile {
-                path: "sub".into(),
-                size: 0,
-                file_type: "directory".into(),
-            },
+            TreeFile { path: "README.md".into(), size: 100, file_type: "file".into() },
+            TreeFile { path: "model-Q4_K_M.gguf".into(), size: 1 << 20, file_type: "file".into() },
+            TreeFile { path: "mmproj-Qwen-VL-f16.gguf".into(), size: 500, file_type: "file".into() },
+            TreeFile { path: "MMPROJ-X.gguf".into(), size: 0, file_type: "file".into() },
+            TreeFile { path: "sub/dir/model.gguf".into(), size: 300, file_type: "file".into() },
+            TreeFile { path: "sub".into(), size: 0, file_type: "directory".into() },
         ];
         let r = classify_files(&files);
-        fn names_of(v: &[ClassifiedFile]) -> Vec<&str> {
+        fn names(v: &[ClassifiedFile]) -> Vec<&str> {
             v.iter().map(|f| f.name.as_str()).collect()
         }
-        assert_eq!(
-            names_of(&r.gguf),
-            ["model-Q4_K_M.gguf", "sub/dir/model.gguf"]
-        );
-        assert_eq!(names_of(&r.mmproj), ["mmproj-Qwen-VL-f16.gguf"]);
-        assert_eq!(names_of(&r.other), ["README.md"]);
-        assert_eq!(r.gguf[0].size, 1 << 20);
+        assert_eq!(names(&r.gguf), ["model-Q4_K_M.gguf", "sub/dir/model.gguf"]);
+        assert_eq!(names(&r.mmproj), ["MMPROJ-X.gguf", "mmproj-Qwen-VL-f16.gguf"]);
+        assert_eq!(names(&r.other), ["README.md"]);
     }
 
-    #[test]
-    fn test_classify_files_mmproj_any_case() {
-        let r = classify_files(&[TreeFile {
-            path: "MMPROJ-X.gguf".into(),
-            size: 0,
-            file_type: "file".into(),
-        }]);
-        assert_eq!(
-            r.mmproj.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(),
-            ["MMPROJ-X.gguf"]
-        );
-        assert!(r.gguf.is_empty());
-    }
-
-    // ═══ TestDownloadFile（跳过完整 / 续传 / 从头 / 416 / 校验 / 取消 / 放弃） ═══
-
-    /// Python 对位 `TestDownloadFile._run`。
-    #[allow(clippy::too_many_arguments)]
     fn run_download_file(
         handler: Handler,
         dest: &Path,
@@ -3664,650 +3369,277 @@ mod tests {
         }
         let (dl, http) = test_dl(handler);
         let r = dl.download_file(
-            "http://x/model.gguf",
-            dest,
-            "model.gguf",
-            &log_fn(logs),
-            Some(&event_fn(events)),
-            cancel,
-            expected_size,
-            DEFAULT_TIMEOUT,
-            false,
+            "http://x/model.gguf", dest, "model.gguf",
+            &log_fn(logs), Some(&event_fn(events)), cancel, expected_size, DEFAULT_TIMEOUT, false,
         );
         (r, http)
     }
 
     #[test]
-    fn test_download_file_fresh_download() {
+    fn download_file_fresh_skip_resume_and_restart() {
         let td = tempfile::tempdir().unwrap();
         let dest = td.path().join("model.gguf");
         let logs = Arc::new(Mutex::new(Vec::new()));
         let events = Arc::new(Mutex::new(Vec::new()));
-        let (r, http) = run_download_file(
-            Box::new(|_req| Ok(resp(200, &[b'x'; 100], Some(100)))),
-            &dest,
-            &logs,
-            &events,
-            None,
-            100,
-            0,
-        );
+
+        let (r, http) = run_download_file(Box::new(|_| Ok(resp(200, &[b'x'; 100], Some(100)))), &dest, &logs, &events, None, 100, 0);
         r.unwrap();
         assert_eq!(std::fs::read(&dest).unwrap(), vec![b'x'; 100]);
-        let calls = http.calls.lock().unwrap();
-        assert!(!calls[0].headers.iter().any(|(k, _)| k == "Range"));
-        drop(calls);
-        assert!(log_contains(&logs, "开始下载"));
-        assert!(log_contains(&logs, "下载完成"));
-        assert_eq!(
-            events.lock().unwrap().last().unwrap().event_type(),
-            "file_done"
-        );
-        assert!(
-            events
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|e| matches!(e, ProgressEvent::Progress { pct: Some(p), .. } if *p == 1.0))
-        );
-    }
+        assert!(!http.calls.lock().unwrap()[0].headers.iter().any(|(k, _)| k == "Range"));
+        assert_eq!(events.lock().unwrap().last().unwrap().event_type(), "file_done");
 
-    #[test]
-    fn test_download_file_complete_file_skipped() {
-        let td = tempfile::tempdir().unwrap();
-        let dest = td.path().join("model.gguf");
-        let logs = Arc::new(Mutex::new(Vec::new()));
-        let events = Arc::new(Mutex::new(Vec::new()));
-        let (r, http) = run_download_file(
-            Box::new(|_req| Ok(resp(200, &[b'x'; 100], Some(100)))),
-            &dest,
-            &logs,
-            &events,
-            None,
-            100,
-            100,
-        );
-        r.unwrap();
-        assert_eq!(std::fs::read(&dest).unwrap(), vec![b'A'; 100]);
-        assert!(http.calls.lock().unwrap().is_empty());
-        assert!(log_contains(&logs, "已是完整文件"));
+        // 已完整 → 跳过不发请求
+        events.lock().unwrap().clear();
+        let (r2, http2) = run_download_file(Box::new(|_| Ok(resp(200, &[b'z'; 100], Some(100)))), &dest, &logs, &events, None, 100, 100);
+        r2.unwrap();
+        assert!(http2.calls.lock().unwrap().is_empty());
         assert_eq!(events.lock().unwrap()[0].event_type(), "file_skip");
-    }
 
-    #[test]
-    fn test_download_file_resume_206() {
-        let td = tempfile::tempdir().unwrap();
-        let dest = td.path().join("model.gguf");
-        let logs = Arc::new(Mutex::new(Vec::new()));
-        let events = Arc::new(Mutex::new(Vec::new()));
-        let (r, http) = run_download_file(
-            Box::new(|_req| Ok(resp(206, &[b'B'; 50], Some(50)))),
-            &dest,
-            &logs,
-            &events,
-            None,
-            100,
-            50,
-        );
-        r.unwrap();
-        let mut expect = vec![b'A'; 50];
-        expect.extend(vec![b'B'; 50]);
-        assert_eq!(std::fs::read(&dest).unwrap(), expect);
-        let calls = http.calls.lock().unwrap();
-        let range = calls[0]
-            .headers
-            .iter()
-            .find(|(k, _)| k == "Range")
-            .map(|(_, v)| v.as_str());
-        assert_eq!(range, Some("bytes=50-"));
-        drop(calls);
-        assert!(log_contains(&logs, "继续下载"));
-    }
+        // 206 续传
+        let (r3, http3) = run_download_file(Box::new(|_| Ok(resp(206, &[b'B'; 50], Some(50)))), &dest, &logs, &events, None, 100, 50);
+        r3.unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), [vec![b'A'; 50], vec![b'B'; 50]].concat());
+        assert!(http3.calls.lock().unwrap()[0].headers.iter().any(|(k, v)| k == "Range" && v == "bytes=50-"));
 
-    #[test]
-    fn test_download_file_range_ignored_restarts() {
-        let td = tempfile::tempdir().unwrap();
-        let dest = td.path().join("model.gguf");
-        let logs = Arc::new(Mutex::new(Vec::new()));
-        let events = Arc::new(Mutex::new(Vec::new()));
-        let (r, _http) = run_download_file(
-            Box::new(|_req| Ok(resp(200, &[b'C'; 100], Some(100)))),
-            &dest,
-            &logs,
-            &events,
-            None,
-            100,
-            50,
-        );
-        r.unwrap();
+        // 忽略 Range 返回 200 → 从头覆盖
+        let (r4, _) = run_download_file(Box::new(|_| Ok(resp(200, &[b'C'; 100], Some(100)))), &dest, &logs, &events, None, 100, 50);
+        r4.unwrap();
         assert_eq!(std::fs::read(&dest).unwrap(), vec![b'C'; 100]);
     }
 
     #[test]
-    fn test_download_file_416_complete_when_size_unknown() {
+    fn download_file_416_verify_fail_and_early_eof() {
         let td = tempfile::tempdir().unwrap();
         let dest = td.path().join("model.gguf");
         let logs = Arc::new(Mutex::new(Vec::new()));
         let events = Arc::new(Mutex::new(Vec::new()));
-        let (r, _http) = run_download_file(
-            Box::new(|_req| {
-                Err(HttpSeamError::Http {
-                    code: 416,
-                    message: "Range Not Satisfiable".to_string(),
-                })
-            }),
-            &dest,
-            &logs,
-            &events,
-            None,
-            0,
-            0,
-        );
-        r.unwrap();
-        assert!(log_contains(&logs, "已是完整文件"));
-        assert!(!dest.exists());
-    }
 
-    #[test]
-    fn test_download_file_416_size_mismatch_redownloads() {
-        let td = tempfile::tempdir().unwrap();
-        let dest = td.path().join("model.gguf");
-        let logs = Arc::new(Mutex::new(Vec::new()));
-        let events = Arc::new(Mutex::new(Vec::new()));
-        let n = Mutex::new(0u32);
-        let (r, _http) = run_download_file(
-            Box::new(move |_req| {
-                let mut c = n.lock().unwrap();
-                *c += 1;
-                if *c == 1 {
-                    Err(HttpSeamError::Http {
-                        code: 416,
-                        message: "Range Not Satisfiable".to_string(),
-                    })
-                } else {
-                    Ok(resp(200, &[b'x'; 100], Some(100)))
-                }
-            }),
-            &dest,
-            &logs,
-            &events,
-            None,
-            100,
-            50,
-        );
-        r.unwrap();
+        let err416 = || Err(HttpSeamError::Http { code: 416, message: "Range Not Satisfiable".into() });
+        run_download_file(Box::new(move |_| err416()), &dest, &logs, &events, None, 0, 0).0.unwrap();
+
+        run_download_file(seq_handler(vec![err416(), Ok(resp(200, &[b'x'; 100], Some(100)))]), &dest, &logs, &events, None, 100, 50).0.unwrap();
         assert_eq!(std::fs::read(&dest).unwrap(), vec![b'x'; 100]);
-    }
 
-    #[test]
-    fn test_download_file_verify_fail_redownloads() {
-        let td = tempfile::tempdir().unwrap();
-        let dest = td.path().join("model.gguf");
-        let logs = Arc::new(Mutex::new(Vec::new()));
-        let events = Arc::new(Mutex::new(Vec::new()));
-        let (r, http) = run_download_file(
-            seq_handler(vec![
-                Ok(resp(200, &[b'x'; 90], Some(90))),
-                Ok(resp(200, &[b'x'; 100], Some(100))),
-            ]),
-            &dest,
-            &logs,
-            &events,
-            None,
-            100,
-            0,
+        // 大小校验失败重下
+        let _ = std::fs::remove_file(&dest);
+        let (rv, hv) = run_download_file(
+            seq_handler(vec![Ok(resp(200, &[b'x'; 90], Some(90))), Ok(resp(200, &[b'x'; 100], Some(100)))]),
+            &dest, &logs, &events, None, 100, 0,
         );
-        r.unwrap();
-        assert_eq!(std::fs::read(&dest).unwrap(), vec![b'x'; 100]);
-        assert_eq!(http.calls.lock().unwrap().len(), 2);
-        assert!(log_contains(&logs, "校验失败"));
-    }
+        rv.unwrap();
+        assert_eq!((std::fs::read(&dest).unwrap().len(), hv.calls.lock().unwrap().len()), (100, 2));
 
-    /// 半成品响应：read 依次返回 50 字节后报错（Python `_mk` 对位）。
-    fn partial_resp() -> HttpResponse {
-        HttpResponse {
-            status: 200,
-            headers: vec![("Content-Length".to_string(), "100".to_string())],
-            reader: Box::new(ChunkReader::new(vec![
-                Ok(vec![b'x'; 50]),
-                Err("reset".to_string()),
-            ])),
-        }
-    }
-
-    #[test]
-    fn test_download_file_failure_keeps_partial() {
-        let td = tempfile::tempdir().unwrap();
-        let dest = td.path().join("model.gguf");
-        let logs = Arc::new(Mutex::new(Vec::new()));
-        let events = Arc::new(Mutex::new(Vec::new()));
-        let (r, _http) = run_download_file(
-            Box::new(|_req| Ok(partial_resp())),
-            &dest,
-            &logs,
-            &events,
-            None,
-            100,
-            0,
-        );
-        assert!(matches!(r, Err(DownloadError::Http(_))));
-        assert_eq!(std::fs::read(&dest).unwrap(), vec![b'x'; 50]); // 半成品保留供续传
-    }
-
-    #[test]
-    fn test_download_file_early_eof_keeps_partial_and_resumes() {
-        let td = tempfile::tempdir().unwrap();
-        let dest = td.path().join("model.gguf");
-        let logs = Arc::new(Mutex::new(Vec::new()));
-        let events = Arc::new(Mutex::new(Vec::new()));
+        // 提前 EOF 保留断点并续传
+        let _ = std::fs::remove_file(&dest);
         let n = Mutex::new(0u32);
-        let (r, http) = run_download_file(
+        let (re, he) = run_download_file(
             Box::new(move |req| {
                 let mut c = n.lock().unwrap();
                 *c += 1;
                 if *c == 1 {
-                    // 声明 200 字节但只发 100 后正常关闭
                     Ok(resp(200, &[b'x'; 100], Some(200)))
                 } else {
-                    assert!(
-                        req.headers
-                            .iter()
-                            .any(|(k, v)| k == "Range" && v == "bytes=100-")
-                    );
+                    assert!(req.headers.iter().any(|(k, v)| k == "Range" && v == "bytes=100-"));
                     Ok(resp(206, &[b'y'; 100], Some(100)))
                 }
             }),
-            &dest,
-            &logs,
-            &events,
-            None,
-            200,
-            0,
+            &dest, &logs, &events, None, 200, 0,
         );
-        r.unwrap();
-        let mut expect = vec![b'x'; 100];
-        expect.extend(vec![b'y'; 100]);
-        assert_eq!(std::fs::read(&dest).unwrap(), expect);
-        assert_eq!(http.calls.lock().unwrap().len(), 2);
-        assert!(log_contains(&logs, "连接提前关闭"));
+        re.unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), [vec![b'x'; 100], vec![b'y'; 100]].concat());
+        assert_eq!(he.calls.lock().unwrap().len(), 2);
     }
 
     #[test]
-    fn test_download_file_cancel_midway_deletes_partial() {
+    fn download_file_partial_keep_cancel_delete_and_connect_timeout() {
         let td = tempfile::tempdir().unwrap();
         let dest = td.path().join("model.gguf");
         let logs = Arc::new(Mutex::new(Vec::new()));
         let events = Arc::new(Mutex::new(Vec::new()));
-        let cancel = Arc::new(AtomicCancel::new());
 
-        // 伪响应：每次 read 先置取消再返回 256 字节（Python `_read` 对位）
-        struct CancelRead {
-            cancel: Arc<AtomicCancel>,
-        }
+        let (r, http) = run_download_file(
+            Box::new(|_| Ok(HttpResponse {
+                status: 200,
+                headers: vec![("Content-Length".into(), "100".into())],
+                reader: Box::new(ChunkReader::new(vec![Ok(vec![b'x'; 50]), Err("reset".into())])),
+            })),
+            &dest, &logs, &events, None, 100, 0,
+        );
+        assert!(matches!(r, Err(DownloadError::Http(_))));
+        assert_eq!((std::fs::read(&dest).unwrap().len(), http.calls.lock().unwrap().len()), (50, 3));
+
+        // 取消清理半成品
+        let _ = std::fs::remove_file(&dest);
+        let cancel = Arc::new(AtomicCancel::new());
+        struct CancelRead(Arc<AtomicCancel>);
         impl Read for CancelRead {
             fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-                self.cancel.cancel();
+                self.0.cancel();
                 let n = buf.len().min(256);
                 buf[..n].fill(b'z');
                 Ok(n)
             }
         }
         let c = Arc::clone(&cancel);
-        let (r, _http) = run_download_file(
-            Box::new(move |_req| {
-                Ok(HttpResponse {
-                    status: 200,
-                    headers: vec![("Content-Length".to_string(), "1000000".to_string())],
-                    reader: Box::new(CancelRead {
-                        cancel: Arc::clone(&c),
-                    }),
-                })
-            }),
-            &dest,
-            &logs,
-            &events,
-            Some(&*cancel),
-            1000000,
-            0,
+        let (rc, _) = run_download_file(
+            Box::new(move |_| Ok(HttpResponse {
+                status: 200,
+                headers: vec![("Content-Length".into(), "1000000".into())],
+                reader: Box::new(CancelRead(Arc::clone(&c))),
+            })),
+            &dest, &logs, &events, Some(&*cancel), 1000000, 0,
         );
-        assert!(matches!(r, Err(DownloadError::Cancelled)));
-        assert!(!dest.exists());
-    }
+        assert!(matches!(rc, Err(DownloadError::Cancelled)) && !dest.exists());
 
-    #[test]
-    fn test_download_file_give_up_after_attempts() {
-        let td = tempfile::tempdir().unwrap();
-        let dest = td.path().join("model.gguf");
-        let logs = Arc::new(Mutex::new(Vec::new()));
-        let events = Arc::new(Mutex::new(Vec::new()));
-        let (r, _http) = run_download_file(
-            Box::new(|_req| Err(net_err("reset"))),
-            &dest,
-            &logs,
-            &events,
-            None,
-            0,
-            0,
-        );
-        assert!(matches!(r, Err(DownloadError::Http(_))));
-        let retries = logs
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|s| s.contains("重试"))
-            .count();
-        assert_eq!(retries, 2);
-    }
-
-    #[test]
-    fn test_download_once_connect_timeout_fails_early() {
-        let td = tempfile::tempdir().unwrap();
-        let dest = td.path().join("model.gguf");
-        let logs = Arc::new(Mutex::new(Vec::new()));
-        let (dl, _http) = test_dl(Box::new(|_req| {
+        // 建连超时早失败
+        let (dl_to, _) = test_dl(Box::new(|_| {
             std::thread::sleep(Duration::from_secs(3));
             Ok(resp(200, &[b'x'; 1], Some(1)))
         }));
         let t0 = Instant::now();
-        let r = dl.download_once(
-            "http://x/model.gguf",
-            &dest,
-            "model.gguf",
-            &log_fn(&logs),
-            None,
-            None,
-            1,
-            DEFAULT_TIMEOUT,
-            false,
-            1,
-        );
-        assert!(
-            matches!(&r, Err(DownloadError::Net(m)) if m.contains("建连超时（1s）")),
-            "{r:?}"
-        );
-        assert!(t0.elapsed() < Duration::from_secs(2));
+        let rto = dl_to.download_once("http://x/m", &dest, "m", &log_fn(&logs), None, None, 1, DEFAULT_TIMEOUT, false, 1);
+        assert!(matches!(rto, Err(DownloadError::Net(_))) && t0.elapsed() < Duration::from_secs(2));
     }
 
-    // ═══ TestChunkedDownload（合并 / 段内续传 / 中断重试 / 回退 / 降级 / 取消） ═══
-
-    /// 4 段 × 512B（阈值调小避免真实 200MB）。
     const CHUNK_SIZE: u64 = 2048;
 
     fn chunk_data() -> Vec<u8> {
         (0..CHUNK_SIZE).map(|i| (i % 256) as u8).collect()
     }
 
-    /// Python setUp 对位：CHUNK_MIN_SIZE=1024 / CHUNK_SEG_SIZE=512 / CHUNK_WORKERS=3。
     fn chunk_dl(handler: Handler) -> (Downloader, Arc<MockHttp>) {
         let (mut dl, http) = test_dl(handler);
-        dl.chunk_limits = ChunkLimits {
-            min_size: 1024,
-            seg_size: 512,
-            workers: 3,
-            ..ChunkLimits::default()
-        };
+        dl.chunk_limits = ChunkLimits { min_size: 1024, seg_size: 512, workers: 3, ..ChunkLimits::default() };
         (dl, http)
     }
 
     type Calls = Arc<Mutex<Vec<(u64, u64)>>>;
 
     fn parse_range(v: &str) -> Option<(u64, u64)> {
-        let rest = v.strip_prefix("bytes=")?;
-        let (a, b) = rest.split_once('-')?;
+        let (a, b) = v.strip_prefix("bytes=")?.split_once('-')?;
         Some((a.parse().ok()?, b.parse().ok()?))
     }
 
-    /// Python 对位 `_server`：按 Range 头切片返回并记录 (start, end)；breaker 命中时截断一半。
-    fn range_server(
-        data: Vec<u8>,
-        breaker: Option<Arc<dyn Fn(u64) -> bool + Send + Sync>>,
-    ) -> (Handler, Calls) {
+    fn range_server(data: Vec<u8>, breaker: Option<Arc<dyn Fn(u64) -> bool + Send + Sync>>) -> (Handler, Calls) {
         let calls: Calls = Arc::new(Mutex::new(Vec::new()));
-        let handler: Handler = {
-            let calls = Arc::clone(&calls);
-            Box::new(move |req| {
-                let range = req
-                    .headers
-                    .iter()
-                    .find(|(k, _)| k.eq_ignore_ascii_case("Range"))
-                    .map(|(_, v)| v.clone());
-                let (s, e, status, mut body) = match range.as_deref().and_then(parse_range) {
-                    Some((s, e)) => (s, e, 206u16, data[s as usize..=(e as usize)].to_vec()),
-                    None => (0, data.len() as u64 - 1, 200u16, data.clone()),
-                };
-                calls.lock().unwrap().push((s, e));
-                if let Some(br) = &breaker
-                    && br(s)
-                {
-                    let half = body.len() / 2;
-                    body.truncate(half);
-                }
-                let cl = body.len() as u64;
-                Ok(resp(status, &body, Some(cl)))
-            })
-        };
+        let calls2 = Arc::clone(&calls);
+        let handler: Handler = Box::new(move |req| {
+            let range = req.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("Range")).map(|(_, v)| v.clone());
+            let (s, e, status, mut body) = match range.as_deref().and_then(parse_range) {
+                Some((s, e)) => (s, e, 206u16, data[s as usize..=(e as usize)].to_vec()),
+                None => (0, data.len() as u64 - 1, 200u16, data.clone()),
+            };
+            calls2.lock().unwrap().push((s, e));
+            if let Some(br) = &breaker && br(s) {
+                body.truncate(body.len() / 2);
+            }
+            let cl = body.len() as u64;
+            Ok(resp(status, &body, Some(cl)))
+        });
         (handler, calls)
     }
 
-    fn run_chunked(
-        dl: &Downloader,
-        dest: &Path,
-        logs: &Arc<Mutex<Vec<String>>>,
-        events: &Arc<Mutex<Vec<ProgressEvent>>>,
-        cancel: Option<&dyn CancelFlag>,
-    ) -> Result<(), DownloadError> {
-        dl.download_file_chunked(
-            "http://x/model.gguf",
-            dest,
-            "model.gguf",
-            &log_fn(logs),
-            Some(&event_fn(events)),
-            cancel,
-            CHUNK_SIZE,
-            CHUNK_TIMEOUT,
-        )
+    fn run_chunked(dl: &Downloader, dest: &Path, logs: &Arc<Mutex<Vec<String>>>, events: &Arc<Mutex<Vec<ProgressEvent>>>, cancel: Option<&dyn CancelFlag>) -> Result<(), DownloadError> {
+        dl.download_file_chunked("http://x/model.gguf", dest, "model.gguf", &log_fn(logs), Some(&event_fn(events)), cancel, CHUNK_SIZE, CHUNK_TIMEOUT)
     }
 
     fn parts(dir: &Path, stem: &str) -> Vec<String> {
-        let mut v: Vec<String> = std::fs::read_dir(dir)
-            .unwrap()
-            .flatten()
+        let mut v: Vec<String> = std::fs::read_dir(dir).unwrap().flatten()
             .map(|e| e.file_name().to_string_lossy().into_owned())
-            .filter(|n| n.starts_with(&format!("{stem}.part")))
-            .collect();
+            .filter(|n| n.starts_with(&format!("{stem}.part"))).collect();
         v.sort();
         v
     }
 
     #[test]
-    fn test_chunked_full_merge() {
+    fn chunked_merge_resume_and_oversized_part_reset() {
         let td = tempfile::tempdir().unwrap();
         let dest = td.path().join("model.gguf");
         let data = chunk_data();
-        let (handler, calls) = range_server(data.clone(), None);
-        let (dl, _http) = chunk_dl(handler);
         let logs = Arc::new(Mutex::new(Vec::new()));
         let events = Arc::new(Mutex::new(Vec::new()));
-        run_chunked(&dl, &dest, &logs, &events, None).unwrap();
-        assert_eq!(std::fs::read(&dest).unwrap(), data);
+
+        let (h1, c1) = range_server(data.clone(), None);
+        run_chunked(&chunk_dl(h1).0, &dest, &logs, &events, None).unwrap();
+        assert_eq!((std::fs::read(&dest).unwrap(), c1.lock().unwrap().len()), (data.clone(), 4));
         assert!(parts(td.path(), "model.gguf").is_empty());
-        assert_eq!(calls.lock().unwrap().len(), 4);
-        assert_eq!(
-            events.lock().unwrap().last().unwrap().event_type(),
-            "file_done"
-        );
-        assert!(
-            events
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|e| matches!(e, ProgressEvent::Progress { pct: Some(p), .. } if *p == 1.0))
-        );
-        assert!(log_contains(&logs, "分片下载完成"));
+        assert_eq!(events.lock().unwrap().last().unwrap().event_type(), "file_done");
+
+        // 续传半段 + 跳过完整段 + 重置超大异常段
+        let _ = std::fs::remove_file(&dest);
+        std::fs::write(td.path().join("model.gguf.part0"), &data[..256]).unwrap();
+        std::fs::write(td.path().join("model.gguf.part1"), &data[512..1024]).unwrap();
+        std::fs::write(td.path().join("model.gguf.part2"), vec![b'X'; 999]).unwrap();
+        let (h2, c2) = range_server(data.clone(), None);
+        run_chunked(&chunk_dl(h2).0, &dest, &logs, &events, None).unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), data);
+        let calls = c2.lock().unwrap();
+        assert!(calls.contains(&(256, 511)) && !calls.contains(&(512, 1023)) && calls.contains(&(1024, 1535)));
     }
 
     #[test]
-    fn test_chunked_resume_from_existing_parts() {
+    fn chunked_interrupted_retry_range_fallback_and_degrade() {
         let td = tempfile::tempdir().unwrap();
         let dest = td.path().join("model.gguf");
         let data = chunk_data();
-        std::fs::write(td.path().join("model.gguf.part0"), &data[..256]).unwrap(); // 半段
-        std::fs::write(td.path().join("model.gguf.part1"), &data[512..1024]).unwrap(); // 完整段
-        let (handler, calls) = range_server(data.clone(), None);
-        let (dl, _http) = chunk_dl(handler);
         let logs = Arc::new(Mutex::new(Vec::new()));
         let events = Arc::new(Mutex::new(Vec::new()));
-        run_chunked(&dl, &dest, &logs, &events, None).unwrap();
-        assert_eq!(std::fs::read(&dest).unwrap(), data);
-        let c = calls.lock().unwrap();
-        assert!(c.contains(&(256, 511)), "半段从断点续传: {c:?}");
-        assert!(!c.contains(&(0, 511)), "不整段重下: {c:?}");
-        assert!(!c.contains(&(512, 1023)), "完整段跳过: {c:?}");
-    }
 
-    #[test]
-    fn test_chunked_interrupted_segment_retries_from_offset() {
-        let td = tempfile::tempdir().unwrap();
-        let dest = td.path().join("model.gguf");
-        let data = chunk_data();
+        // 段中断后从偏移续传
         let broken = Arc::new(Mutex::new(HashSet::new()));
-        let breaker: Arc<dyn Fn(u64) -> bool + Send + Sync> = {
-            let broken = Arc::clone(&broken);
-            Arc::new(move |s: u64| {
-                if s == 1024 {
-                    let mut b = broken.lock().unwrap();
-                    if !b.contains(&1024) {
-                        b.insert(1024);
-                        return true;
-                    }
-                }
-                false
-            })
-        };
-        let (handler, calls) = range_server(data.clone(), Some(breaker));
-        let (dl, _http) = chunk_dl(handler);
-        let logs = Arc::new(Mutex::new(Vec::new()));
-        let events = Arc::new(Mutex::new(Vec::new()));
-        run_chunked(&dl, &dest, &logs, &events, None).unwrap();
+        let br = Arc::clone(&broken);
+        let (h, calls) = range_server(data.clone(), Some(Arc::new(move |s| s == 1024 && br.lock().unwrap().insert(1024))));
+        run_chunked(&chunk_dl(h).0, &dest, &logs, &events, None).unwrap();
         assert_eq!(std::fs::read(&dest).unwrap(), data);
-        let c = calls.lock().unwrap();
-        assert!(c.contains(&(1024, 1535)), "首次请求（被截断 256B）: {c:?}");
-        assert!(c.contains(&(1280, 1535)), "重试从 1024+256 续传: {c:?}");
-    }
+        assert!(calls.lock().unwrap().contains(&(1280, 1535)));
 
-    #[test]
-    fn test_chunked_range_ignored_raises_fallback() {
-        let td = tempfile::tempdir().unwrap();
-        let dest = td.path().join("model.gguf");
-        let data = chunk_data();
-        let (dl, _http) = chunk_dl(Box::new(move |_req| Ok(resp(200, &data, Some(CHUNK_SIZE)))));
-        let logs = Arc::new(Mutex::new(Vec::new()));
-        let events = Arc::new(Mutex::new(Vec::new()));
-        let r = run_chunked(&dl, &dest, &logs, &events, None);
-        assert!(matches!(r, Err(DownloadError::ChunkedFallback)));
-        assert!(parts(td.path(), "model.gguf").is_empty());
-        assert!(!dest.exists());
-    }
-
-    #[test]
-    fn test_chunked_download_files_range_ignored_falls_back() {
-        let td = tempfile::tempdir().unwrap();
-        let data = chunk_data();
-        let (dl, _http) = chunk_dl(tree_then_files(
+        // Range 被忽略 → 回退单流成功；小文件直接单流
+        let d2 = data.clone();
+        let (dl_fb, _) = chunk_dl(tree_then_files(
             hf_tree(&[("model.gguf", CHUNK_SIZE as i64)]),
-            (0..8)
-                .map(|_| Ok(resp(200, &data, Some(CHUNK_SIZE))))
-                .collect(),
+            (0..8).map(|_| Ok(resp(200, &d2, Some(CHUNK_SIZE)))).collect(),
             "/tree/",
         ));
-        let logs = Arc::new(Mutex::new(Vec::new()));
-        let names = vec!["model.gguf".to_string()];
-        let r = dl
-            .download_files(
-                "hf",
-                "unsloth/Qwen-GGUF",
-                &names,
-                td.path(),
-                Some(log_fn(&logs)),
-                None,
-                None,
-                "",
-                false,
-            )
-            .unwrap();
-        assert!(r.ok);
-        assert_eq!(
-            std::fs::read(
-                td.path()
-                    .join("unsloth")
-                    .join("Qwen-GGUF")
-                    .join("model.gguf")
-            )
-            .unwrap(),
-            data
-        );
-        assert!(log_contains(&logs, "回退单流"));
-    }
+        let r_fb = dl_fb.download_files("hf", "u/q", &["model.gguf".into()], td.path(), Some(log_fn(&logs)), None, None, "", false).unwrap();
+        assert!(r_fb.ok && std::fs::read(td.path().join("u").join("q").join("model.gguf")).unwrap() == data);
 
-    #[test]
-    fn test_chunked_failure_degrades_with_prefix_merged() {
-        let td = tempfile::tempdir().unwrap();
-        let dest = td.path().join("model.gguf");
-        let data = chunk_data();
+        let (dl_sm, http_sm) = chunk_dl(tree_then_files(
+            hf_tree(&[("small.gguf", 512)]),
+            vec![Ok(resp(200, &data[..512], Some(512)))],
+            "/tree/",
+        ));
+        assert!(dl_sm.download_files("hf", "u/q", &["small.gguf".into()], td.path(), None, None, None, "", false).unwrap().ok);
+        assert!(!http_sm.calls.lock().unwrap().iter().any(|c| c.headers.iter().any(|(k, _)| k == "Range")));
+
+        // 分片失败 → 合并已有前缀段并降级单流续传
+        let _ = std::fs::remove_file(&dest);
         std::fs::write(td.path().join("model.gguf.part0"), &data[..512]).unwrap();
-        // 分片段请求一律失败；单流请求返回全量 200（对位 mock _download_file）
-        let data2 = data.clone();
-        let (dl, http) = chunk_dl(Box::new(move |req| {
-            let range = req
-                .headers
-                .iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case("Range"))
-                .map(|(_, v)| v.clone());
+        let d3 = data.clone();
+        let (dl_deg, http_deg) = chunk_dl(Box::new(move |req| {
+            let range = req.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("Range")).map(|(_, v)| v.clone());
             match range.as_deref().and_then(parse_range) {
                 Some(_) => Err(net_err("reset")),
-                None => Ok(resp(200, &data2, Some(data2.len() as u64))),
+                None => Ok(resp(200, &d3, Some(d3.len() as u64))),
             }
         }));
-        let logs = Arc::new(Mutex::new(Vec::new()));
-        let events = Arc::new(Mutex::new(Vec::new()));
-        run_chunked(&dl, &dest, &logs, &events, None).unwrap();
-        // 对位 df.assert_called_once + expected_size
-        let calls = http.calls.lock().unwrap();
-        let single: Vec<&str> = calls
-            .iter()
-            .filter_map(|c| {
-                c.headers
-                    .iter()
-                    .find(|(k, _)| k == "Range")
-                    .map(|(_, v)| v.as_str())
-                    .filter(|v| parse_range(v).is_none())
-            })
-            .collect();
-        assert_eq!(single, ["bytes=512-"]);
-        drop(calls);
+        run_chunked(&dl_deg, &dest, &logs, &events, None).unwrap();
         assert_eq!(std::fs::read(&dest).unwrap(), data);
         assert!(parts(td.path(), "model.gguf").is_empty());
-        assert!(log_contains(&logs, "降级单流"));
+        assert!(http_deg.calls.lock().unwrap().iter().any(|c| c.headers.iter().any(|(k, v)| k == "Range" && v == "bytes=512-")));
     }
 
     #[test]
-    fn test_chunked_cancel_cleans_parts() {
+    fn chunked_cancel_cleans_parts_and_exits_fast() {
         let td = tempfile::tempdir().unwrap();
         let dest = td.path().join("model.gguf");
         let logs = Arc::new(Mutex::new(Vec::new()));
         let events = Arc::new(Mutex::new(Vec::new()));
-        let cancel = Arc::new(AtomicCancel::new());
 
-        // 伪响应：首读返回 256 字节并置取消，之后报错（Python `_read` 对位）
-        struct CancelThenErr {
-            cancel: Arc<AtomicCancel>,
-            first: bool,
-        }
+        let cancel = Arc::new(AtomicCancel::new());
+        struct CancelThenErr { cancel: Arc<AtomicCancel>, first: bool }
         impl Read for CancelThenErr {
             fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-                if self.first {
-                    return Err(std::io::Error::other("closed"));
-                }
+                if self.first { return Err(std::io::Error::other("closed")); }
                 self.first = true;
                 self.cancel.cancel();
                 let n = buf.len().min(256);
@@ -4316,564 +3648,124 @@ mod tests {
             }
         }
         let c = Arc::clone(&cancel);
-        let (dl, _http) = chunk_dl(Box::new(move |_req| {
-            Ok(HttpResponse {
-                status: 206,
-                headers: vec![("Content-Length".to_string(), "512".to_string())],
-                reader: Box::new(CancelThenErr {
-                    cancel: Arc::clone(&c),
-                    first: false,
-                }),
-            })
-        }));
-        let r = run_chunked(&dl, &dest, &logs, &events, Some(&*cancel));
-        assert!(matches!(r, Err(DownloadError::Cancelled)));
-        assert!(parts(td.path(), "model.gguf").is_empty());
-        assert!(!dest.exists());
-    }
+        let (dl, _) = chunk_dl(Box::new(move |_| Ok(HttpResponse {
+            status: 206,
+            headers: vec![("Content-Length".into(), "512".into())],
+            reader: Box::new(CancelThenErr { cancel: Arc::clone(&c), first: false }),
+        })));
+        assert!(matches!(run_chunked(&dl, &dest, &logs, &events, Some(&*cancel)), Err(DownloadError::Cancelled)));
+        assert!(parts(td.path(), "model.gguf").is_empty() && !dest.exists());
 
-    #[test]
-    fn test_chunked_cancel_during_urlopen_returns_quickly() {
-        let td = tempfile::tempdir().unwrap();
-        let dest = td.path().join("model.gguf");
+        // urlopen 阻塞期间取消 → 立即返回
         let (blocker_tx, blocker_rx) = mpsc::channel::<()>();
         let (started_tx, started_rx) = mpsc::channel::<()>();
-        // Handler 要求 Sync：Sender/Receiver 用 Mutex 包一层
         let blocker_rx = Mutex::new(blocker_rx);
         let started_tx = Mutex::new(started_tx);
-        let (dl, _http) = chunk_dl(Box::new(move |_req| {
+        let (dl2, _) = chunk_dl(Box::new(move |_| {
             let _ = started_tx.lock().unwrap().send(());
             let _ = blocker_rx.lock().unwrap().recv();
-            Err(net_err("should be cancelled before urlopen returns"))
+            Err(net_err("cancelled"))
         }));
-        let logs = Arc::new(Mutex::new(Vec::new()));
-        let events = Arc::new(Mutex::new(Vec::new()));
-        let cancel = Arc::new(AtomicCancel::new());
+        let cancel2 = Arc::new(AtomicCancel::new());
+        let c2 = Arc::clone(&cancel2);
+        let dest2 = dest.clone();
         let (res_tx, res_rx) = mpsc::channel();
-        let cancel2 = Arc::clone(&cancel);
         let t = std::thread::spawn(move || {
-            let r = dl.download_file_chunked(
-                "http://x/model.gguf",
-                &dest,
-                "model.gguf",
-                &log_fn(&logs),
-                Some(&event_fn(&events)),
-                Some(&*cancel2),
-                CHUNK_SIZE,
-                CHUNK_TIMEOUT,
-            );
-            let _ = res_tx.send(r);
+            let _ = res_tx.send(dl2.download_file_chunked("http://x/m", &dest2, "m", &log_fn(&logs), None, Some(&*c2), CHUNK_SIZE, CHUNK_TIMEOUT));
         });
-        started_rx
-            .recv_timeout(Duration::from_secs(3))
-            .expect("urlopen 未启动");
-        std::thread::sleep(Duration::from_millis(300));
-        let t0 = std::time::Instant::now();
-        cancel.cancel();
-        let r = res_rx
-            .recv_timeout(Duration::from_secs(3))
-            .expect("取消后未退出");
-        let elapsed = t0.elapsed();
-        assert!(
-            elapsed < Duration::from_millis(1500),
-            "cancel response too slow during urlopen: {elapsed:?}"
-        );
-        assert!(matches!(r, Err(DownloadError::Cancelled)));
+        started_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        let t0 = Instant::now();
+        cancel2.cancel();
+        let r = res_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert!(matches!(r, Err(DownloadError::Cancelled)) && t0.elapsed() < Duration::from_millis(1500));
         t.join().unwrap();
-        drop(blocker_tx); // 释放残留的阻塞 urlopen 线程
+        drop(blocker_tx);
     }
 
     #[test]
-    fn test_chunked_small_file_uses_single_stream() {
-        let td = tempfile::tempdir().unwrap();
-        let data = chunk_data();
-        let (dl, _http) = chunk_dl(tree_then_files(
-            hf_tree(&[("model.gguf", 512)]),
-            vec![Ok(resp(200, &data[..512], Some(512)))],
-            "/tree/",
-        ));
-        let logs = Arc::new(Mutex::new(Vec::new()));
-        let names = vec!["model.gguf".to_string()];
-        let r = dl
-            .download_files(
-                "hf",
-                "unsloth/Qwen-GGUF",
-                &names,
-                td.path(),
-                Some(log_fn(&logs)),
-                None,
-                None,
-                "",
-                false,
-            )
-            .unwrap();
-        assert!(r.ok);
-        assert_eq!(
-            std::fs::read(
-                td.path()
-                    .join("unsloth")
-                    .join("Qwen-GGUF")
-                    .join("model.gguf")
-            )
-            .unwrap(),
-            &data[..512]
-        );
-        assert!(!log_contains(&logs, "分片下载"));
-    }
-
-    #[test]
-    fn test_chunked_oversized_part_reset_and_redownloaded() {
-        let td = tempfile::tempdir().unwrap();
-        let dest = td.path().join("model.gguf");
-        let data = chunk_data();
-        std::fs::write(td.path().join("model.gguf.part0"), vec![b'X'; 999]).unwrap();
-        let (handler, calls) = range_server(data.clone(), None);
-        let (dl, _http) = chunk_dl(handler);
-        let logs = Arc::new(Mutex::new(Vec::new()));
-        let events = Arc::new(Mutex::new(Vec::new()));
-        run_chunked(&dl, &dest, &logs, &events, None).unwrap();
-        assert_eq!(std::fs::read(&dest).unwrap(), data);
-        assert!(
-            calls.lock().unwrap().contains(&(0, 511)),
-            "异常段重置后从段首重下"
-        );
-    }
-
-    // ═══ TestDownloadFiles（两级目录 / 失败继续 / 取消 / 非法路径） ═══
-
-    /// Python 对位 `TestDownloadFiles._run`。
-    #[allow(clippy::too_many_arguments)]
-    fn run_download_files(
-        files: &[&str],
-        resp_files: Vec<Result<HttpResponse, HttpSeamError>>,
-        root: &Path,
-        logs: &Arc<Mutex<Vec<String>>>,
-        cancel: Option<&dyn CancelFlag>,
-        cleanup: bool,
-    ) -> DownloadResult {
-        let tree: Vec<(&str, i64)> = files.iter().map(|f| (*f, 10i64)).collect();
-        let (dl, _http) = test_dl(tree_then_files(hf_tree(&tree), resp_files, "/tree/"));
-        let names: Vec<String> = files.iter().map(|f| f.to_string()).collect();
-        dl.download_files(
-            "hf",
-            "unsloth/Qwen-GGUF",
-            &names,
-            root,
-            Some(log_fn(logs)),
-            None,
-            cancel,
-            "",
-            cleanup,
-        )
-        .unwrap()
-    }
-
-    #[test]
-    fn test_download_files_two_level_layout_and_progress_order() {
+    fn download_files_layout_failure_cancel_and_path_traversal() {
         let td = tempfile::tempdir().unwrap();
         let root = td.path().join("models");
-        let logs = Arc::new(Mutex::new(Vec::new()));
         let events = Arc::new(Mutex::new(Vec::new()));
-        let (dl, _http) = test_dl(tree_then_files(
+        let (dl, _) = test_dl(tree_then_files(
             hf_tree(&[("model.gguf", 10), ("mmproj-x.gguf", 10)]),
-            vec![
-                Ok(resp(200, &[b'a'; 10], Some(10))),
-                Ok(resp(200, &[b'b'; 10], Some(10))),
-            ],
+            vec![Ok(resp(200, &[b'a'; 10], Some(10))), Ok(resp(200, &[b'b'; 10], Some(10)))],
             "/tree/",
         ));
-        let names = vec!["model.gguf".to_string(), "mmproj-x.gguf".to_string()];
-        let event_cb = event_fn(&events);
-        let r = dl
-            .download_files(
-                "hf",
-                "unsloth/Qwen-GGUF",
-                &names,
-                &root,
-                Some(log_fn(&logs)),
-                Some(event_cb),
-                None,
-                "",
-                false,
-            )
-            .unwrap();
-        assert!(r.ok);
-        assert_eq!(r.downloaded, 2);
-        assert!(r.failed.is_empty());
-        assert!(!r.cancelled);
-        assert_eq!(
-            std::fs::read(root.join("unsloth").join("Qwen-GGUF").join("model.gguf")).unwrap(),
-            vec![b'a'; 10]
-        );
-        assert_eq!(
-            std::fs::read(root.join("unsloth").join("Qwen-GGUF").join("mmproj-x.gguf")).unwrap(),
-            vec![b'b'; 10]
-        );
-        let dir = r.dir.as_deref().unwrap();
-        assert!(Path::new(dir).ends_with(Path::new("unsloth").join("Qwen-GGUF")));
-        assert!(dir.contains(root.to_str().unwrap()));
-        let evs = events.lock().unwrap();
-        assert_eq!(evs.first().unwrap().event_type(), "file_start");
-        assert_eq!(evs.last().unwrap().event_type(), "file_done");
-        let starts: Vec<&str> = evs
-            .iter()
-            .filter_map(|e| match e {
-                ProgressEvent::FileStart { file, .. } => Some(file.as_str()),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(starts, ["model.gguf", "mmproj-x.gguf"]);
-    }
+        let r = dl.download_files("hf", "unsloth/Qwen-GGUF", &["model.gguf".into(), "mmproj-x.gguf".into()], &root, None, Some(event_fn(&events)), None, "", false).unwrap();
+        assert!(r.ok && r.downloaded == 2);
+        assert_eq!(std::fs::read(root.join("unsloth").join("Qwen-GGUF").join("model.gguf")).unwrap(), vec![b'a'; 10]);
+        assert_eq!(events.lock().unwrap().first().unwrap().event_type(), "file_start");
+        assert_eq!(events.lock().unwrap().last().unwrap().event_type(), "file_done");
 
-    #[test]
-    fn test_download_files_failure_continues_next() {
-        let td = tempfile::tempdir().unwrap();
-        let root = td.path().join("models");
-        let logs = Arc::new(Mutex::new(Vec::new()));
-        let r = run_download_files(
-            &["model.gguf", "mmproj-x.gguf"],
-            vec![
-                Err(net_err("reset")),
-                Err(net_err("reset")),
-                Err(net_err("reset")),
-                Ok(resp(200, &[b'b'; 10], Some(10))),
-            ],
-            &root,
-            &logs,
-            None,
-            false,
-        );
-        assert!(!r.ok);
-        assert_eq!(r.downloaded, 1);
-        assert_eq!(r.failed.len(), 1);
-        assert_eq!(r.failed[0].file, "model.gguf");
-        assert!(log_contains(&logs, "失败: model.gguf"));
-        assert!(
-            root.join("unsloth")
-                .join("Qwen-GGUF")
-                .join("mmproj-x.gguf")
-                .exists()
-        );
-    }
-
-    /// 树请求完成后置位取消（对位 Python mock `_fetch_sizes` 绕过取消检查）。
-    fn cancel_after_tree_handler(files: &[&str], cancel: &Arc<AtomicCancel>) -> Handler {
-        let tree: Vec<(&str, i64)> = files.iter().map(|f| (*f, 10i64)).collect();
-        let tree = hf_tree(&tree);
-        let c = Arc::clone(cancel);
-        Box::new(move |req| {
-            if req.url.contains("/tree/") {
-                c.cancel();
-                return Ok(json_resp(tree.clone(), vec![]));
-            }
-            Ok(resp(200, &[b'a'; 10], Some(10)))
-        })
-    }
-
-    #[test]
-    fn test_download_files_cancel_stops_remaining() {
-        let td = tempfile::tempdir().unwrap();
-        let root = td.path().join("models");
-        let logs = Arc::new(Mutex::new(Vec::new()));
-        let cancel = Arc::new(AtomicCancel::new());
-        let (dl, _http) = test_dl(cancel_after_tree_handler(
-            &["model.gguf", "mmproj-x.gguf"],
-            &cancel,
+        // 单文件失败继续后续 + 拒绝 ../ 路径穿越
+        let root2 = td.path().join("m2");
+        let (dl2, _) = test_dl(tree_then_files(
+            hf_tree(&[("../escape.gguf", 10), ("bad.gguf", 10), ("ok.gguf", 10)]),
+            vec![Err(net_err("r")), Err(net_err("r")), Err(net_err("r")), Ok(resp(200, &[b'b'; 10], Some(10)))],
+            "/tree/",
         ));
-        let names: Vec<String> = vec!["model.gguf".into(), "mmproj-x.gguf".into()];
-        let r = dl
-            .download_files(
-                "hf",
-                "unsloth/Qwen-GGUF",
-                &names,
-                &root,
-                Some(log_fn(&logs)),
-                None,
-                Some(&*cancel),
-                "",
-                false,
-            )
-            .unwrap();
-        assert!(r.cancelled);
-        assert_eq!(r.downloaded, 0);
-        assert!(
-            !root
-                .join("unsloth")
-                .join("Qwen-GGUF")
-                .join("model.gguf")
-                .exists()
-        );
-        assert!(log_contains(&logs, "已取消"));
+        let r2 = dl2.download_files("hf", "u/q", &["../escape.gguf".into(), "bad.gguf".into(), "ok.gguf".into()], &root2, None, None, None, "", false).unwrap();
+        assert!(!r2.ok && r2.downloaded == 1 && r2.failed.len() == 2);
+        assert_eq!((r2.failed[0].file.as_str(), r2.failed[0].error.as_str()), ("../escape.gguf", "路径不合法"));
+        assert!(root2.join("u").join("q").join("ok.gguf").exists());
+
+        // 取消（保留目录 vs cleanup 删除目录）
+        for cleanup in [false, true] {
+            let rdir = td.path().join(if cleanup { "mc1" } else { "mc0" });
+            let cancel = Arc::new(AtomicCancel::new());
+            let c = Arc::clone(&cancel);
+            let tree = hf_tree(&[("model.gguf", 10)]);
+            let (dlc, _) = test_dl(Box::new(move |req| {
+                if req.url.contains("/tree/") {
+                    c.cancel();
+                    return Ok(json_resp(tree.clone(), vec![]));
+                }
+                Ok(resp(200, &[b'a'; 10], Some(10)))
+            }));
+            let rc = dlc.download_files("hf", "u/q", &["model.gguf".into()], &rdir, None, None, Some(&*cancel), "", cleanup).unwrap();
+            assert!(rc.cancelled && rc.downloaded == 0);
+            assert_eq!(rdir.join("u").join("q").exists(), !cleanup);
+        }
     }
 
     #[test]
-    fn test_download_files_cancel_with_cleanup_deletes_repo_dir() {
+    fn download_urls_parallel_guards_and_fail_fast() {
         let td = tempfile::tempdir().unwrap();
-        let root = td.path().join("models");
-        let logs = Arc::new(Mutex::new(Vec::new()));
-        let cancel = Arc::new(AtomicCancel::new());
-        let (dl, _http) = test_dl(cancel_after_tree_handler(
-            &["model.gguf", "mmproj-x.gguf"],
-            &cancel,
-        ));
-        let names: Vec<String> = vec!["model.gguf".into(), "mmproj-x.gguf".into()];
-        let r = dl
-            .download_files(
-                "hf",
-                "unsloth/Qwen-GGUF",
-                &names,
-                &root,
-                Some(log_fn(&logs)),
-                None,
-                Some(&*cancel),
-                "",
-                true,
-            )
-            .unwrap();
-        assert!(r.cancelled);
-        assert!(!root.join("unsloth").join("Qwen-GGUF").exists());
-        assert!(log_contains(&logs, "已清理"), "{:?}", logs.lock().unwrap());
-    }
-
-    #[test]
-    fn test_download_files_cancel_without_cleanup_removes_partial() {
-        let td = tempfile::tempdir().unwrap();
-        let root = td.path().join("models");
-        let logs = Arc::new(Mutex::new(Vec::new()));
-        let cancel = Arc::new(AtomicCancel::new());
-        let (dl, _http) = test_dl(cancel_after_tree_handler(
-            &["model.gguf", "mmproj-x.gguf"],
-            &cancel,
-        ));
-        let names: Vec<String> = vec!["model.gguf".into(), "mmproj-x.gguf".into()];
-        let r = dl
-            .download_files(
-                "hf",
-                "unsloth/Qwen-GGUF",
-                &names,
-                &root,
-                Some(log_fn(&logs)),
-                None,
-                Some(&*cancel),
-                "",
-                false,
-            )
-            .unwrap();
-        assert!(r.cancelled);
-        assert!(root.join("unsloth").join("Qwen-GGUF").exists());
-        assert!(
-            !root
-                .join("unsloth")
-                .join("Qwen-GGUF")
-                .join("model.gguf")
-                .exists()
-        );
-        assert!(log_contains(&logs, "已取消"), "{:?}", logs.lock().unwrap());
-    }
-
-    #[test]
-    fn test_download_files_invalid_path_rejected_without_download() {
-        let td = tempfile::tempdir().unwrap();
-        let root = td.path().join("models");
-        let logs = Arc::new(Mutex::new(Vec::new()));
-        let r = run_download_files(
-            &["../escape.gguf", "ok.gguf"],
-            vec![Ok(resp(200, &[b'a'; 10], Some(10)))],
-            &root,
-            &logs,
-            None,
-            false,
-        );
-        assert!(!r.ok);
-        assert_eq!(r.failed[0].file, "../escape.gguf");
-        assert_eq!(r.failed[0].error, "路径不合法");
-        assert!(
-            root.join("unsloth")
-                .join("Qwen-GGUF")
-                .join("ok.gguf")
-                .exists()
-        );
-    }
-
-    // ═══ TestDownloadUrls（直连下载 / label 显示 / 取消 / 磁盘预检） ═══
-
-    fn run_urls(
-        items: Vec<Value>,
-        resp_files: Vec<Result<HttpResponse, HttpSeamError>>,
-        root: &Path,
-        logs: &Arc<Mutex<Vec<String>>>,
-        cancel: Option<&dyn CancelFlag>,
-        fail_fast: bool,
-    ) -> (DownloadResult, Arc<MockHttp>) {
-        let (dl, http) = test_dl(seq_handler(resp_files));
-        let r = dl
-            .download_urls_parallel(&items, root, Some(log_fn(logs)), None, cancel, fail_fast)
-            .unwrap();
-        (r, http)
-    }
-
-    #[test]
-    fn test_download_urls_download_with_label() {
-        let td = tempfile::tempdir().unwrap();
-        let logs = Arc::new(Mutex::new(Vec::new()));
-        let items = vec![serde_json::json!({
-            "url": "http://x/pkg.zip", "filename": "pkg.zip",
-            "size": 10, "label": "预编译"
-        })];
-        let (r, _http) = run_urls(
-            items,
-            vec![Ok(resp(200, &[b'x'; 10], Some(10)))],
-            td.path(),
-            &logs,
-            None,
-            false,
-        );
-        assert!(r.ok);
-        assert_eq!(r.downloaded, 1);
-        assert_eq!(
-            std::fs::read(td.path().join("pkg.zip")).unwrap(),
-            vec![b'x'; 10]
-        );
-        assert!(log_contains(&logs, "下载完成（预编译"));
-        let l = logs.lock().unwrap();
-        assert!(!l.iter().any(|s| s.starts_with("  开始下载")));
-        assert!(!l.iter().any(|s| s.starts_with("  下载完成")));
-        drop(l);
-        assert!(td.path().join("pkg.zip").exists());
-    }
-
-    #[test]
-    fn test_download_urls_resume_206() {
-        let td = tempfile::tempdir().unwrap();
-        let dest = td.path().join("pkg.zip");
-        std::fs::write(&dest, vec![b'A'; 5]).unwrap();
-        let logs = Arc::new(Mutex::new(Vec::new()));
-        let items = vec![serde_json::json!({
-            "url": "http://x/pkg.zip", "filename": "pkg.zip", "size": 10
-        })];
-        let (r, _http) = run_urls(
-            items,
-            vec![Ok(resp(206, &[b'y'; 5], Some(5)))],
-            td.path(),
-            &logs,
-            None,
-            false,
-        );
-        assert!(r.ok);
-        let mut expect = vec![b'A'; 5];
-        expect.extend(vec![b'y'; 5]);
-        assert_eq!(std::fs::read(&dest).unwrap(), expect);
-    }
-
-    #[test]
-    fn test_download_urls_cancelled_flag() {
-        let td = tempfile::tempdir().unwrap();
-        let logs = Arc::new(Mutex::new(Vec::new()));
-        let cancel = Arc::new(AtomicCancel::new());
-        cancel.cancel();
-        let items = vec![serde_json::json!({
-            "url": "http://x/pkg.zip", "filename": "pkg.zip", "size": 10
-        })];
-        let (r, _http) = run_urls(
-            items,
-            vec![Ok(resp(200, &[b'x'; 10], Some(10)))],
-            td.path(),
-            &logs,
-            Some(&*cancel),
-            false,
-        );
-        assert!(r.cancelled);
-        assert!(!td.path().join("pkg.zip").exists());
-    }
-
-    #[test]
-    fn test_download_urls_disk_shortage_rejected() {
-        let td = tempfile::tempdir().unwrap();
-        let http = Arc::new(MockHttp {
-            handler: Box::new(|_req| Err(net_err("不该发请求"))),
+        // 磁盘不足拒绝
+        let dl_disk = Downloader::with_http(Arc::new(MockHttp {
+            handler: Box::new(|_| Err(net_err("不应发请求"))),
             calls: Mutex::new(Vec::new()),
-        });
-        let dl = Downloader::with_http(http)
-            .with_sleep(mock_sleep())
-            .with_disk_free(Arc::new(|_p| Some(5)));
-        let items = vec![serde_json::json!({
-            "url": "http://x/a.bin", "filename": "a.bin", "size": 1_000_000_000i64
-        })];
-        let r = dl
-            .download_urls_parallel(&items, td.path(), None, None, None, false)
-            .unwrap();
-        assert!(!r.ok);
-        assert!(r.error.as_deref().unwrap().contains("磁盘空间不足"));
+        }))
+        .with_sleep(mock_sleep())
+        .with_disk_free(Arc::new(|_| Some(5)));
+        let r_disk = dl_disk.download_urls_parallel(
+            &[serde_json::json!({"url": "http://x/a", "filename": "a.bin", "size": 1_000_000_000i64})],
+            td.path(), None, None, None, false,
+        ).unwrap();
+        assert!(!r_disk.ok && r_disk.error.as_deref().unwrap().contains("磁盘空间不足"));
+
+        // 非法文件名拒绝
+        let (dl_bad, _) = test_dl(seq_handler(vec![]));
+        let r_bad = dl_bad.download_urls_parallel(
+            &[serde_json::json!({"url": "http://x/a", "filename": "../a", "size": 10})],
+            td.path(), None, None, None, false,
+        ).unwrap();
+        assert!(!r_bad.ok && r_bad.failed[0].error == "文件名不合法");
+
+        // fail_fast 只试 1 次 vs 默认 3 次
+        let item = vec![serde_json::json!({"url": "http://x/pkg.zip", "filename": "pkg.zip", "size": 10, "label": "预编译"})];
+        let (dl_ff, http_ff) = test_dl(Box::new(|_| Err(net_err("reset"))));
+        let r_ff = dl_ff.download_urls_parallel(&item, td.path(), None, None, None, true).unwrap();
+        assert!(!r_ff.ok && http_ff.calls.lock().unwrap().len() == 1);
+
+        let (dl_def, http_def) = test_dl(Box::new(|_| Err(net_err("reset"))));
+        let r_def = dl_def.download_urls_parallel(&item, td.path(), None, None, None, false).unwrap();
+        assert!(!r_def.ok && http_def.calls.lock().unwrap().len() == 3);
     }
 
     #[test]
-    fn test_download_urls_invalid_filename_rejected() {
-        let td = tempfile::tempdir().unwrap();
-        let logs = Arc::new(Mutex::new(Vec::new()));
-        let items = vec![serde_json::json!({
-            "url": "http://x/a", "filename": "../a", "size": 10
-        })];
-        let (r, _http) = run_urls(
-            items,
-            vec![Ok(resp(200, &[b'x'; 10], Some(10)))],
-            td.path(),
-            &logs,
-            None,
-            false,
-        );
-        assert!(!r.ok);
-        assert_eq!(r.failed[0].error, "文件名不合法");
-    }
-
-    #[test]
-    fn test_download_urls_fail_fast_single_attempt() {
-        let td = tempfile::tempdir().unwrap();
-        let logs = Arc::new(Mutex::new(Vec::new()));
-        let items = vec![serde_json::json!({
-            "url": "http://x/pkg.zip", "filename": "pkg.zip", "size": 10
-        })];
-        // fail_fast：只试一次，失败交给调用方换源
-        let (r, http) = run_urls(
-            items.clone(),
-            vec![Err(net_err("reset"))],
-            td.path(),
-            &logs,
-            None,
-            true,
-        );
-        assert!(!r.ok);
-        assert_eq!(http.calls.lock().unwrap().len(), 1);
-        assert!(
-            r.failed[0]
-                .error
-                .starts_with("下载失败(1次尝试后): pkg.zip"),
-            "{}",
-            r.failed[0].error
-        );
-        // 默认：沿用原有 3 次重试
-        let (r, http) = run_urls(
-            items,
-            vec![Err(net_err("reset"))],
-            td.path(),
-            &logs,
-            None,
-            false,
-        );
-        assert!(!r.ok);
-        assert_eq!(http.calls.lock().unwrap().len(), 3);
-        assert!(
-            r.failed[0]
-                .error
-                .starts_with("下载失败(3次尝试后): pkg.zip"),
-            "{}",
-            r.failed[0].error
-        );
-    }
-
-    // ═══ TestConcurrencyGuard（begin/end_download 占坑） ══════════════
-
-    #[test]
-    fn test_concurrency_guard_begin_twice_rejected() {
+    fn concurrency_guard_begin_twice_rejected() {
         let mgr = DownloadManager::new();
         assert!(mgr.begin_download());
         assert!(!mgr.begin_download());

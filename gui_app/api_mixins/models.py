@@ -33,20 +33,15 @@ class ModelDownloadMixin:
 
     def model_open_repo(self, source: str = "hf", repo_id: str = "") -> Dict[str, Any]:
         """用默认浏览器打开仓库页面（查看模型介绍）。"""
-        import webbrowser
         from .. import models_downloader
+        from ..env import open_browser_url
         if not models_downloader.is_safe_relpath(repo_id):
             return {"ok": False, "error": "仓库名不合法"}
         try:
             url = models_downloader.repo_page_url(_norm_source(source), repo_id)
         except Exception as e:
             return {"ok": False, "error": str(e)}
-        try:
-            if not webbrowser.open(url):
-                return {"ok": False, "error": "打开浏览器失败"}
-            return {"ok": True, "url": url}
-        except Exception as e:
-            return {"ok": False, "error": f"打开浏览器失败: {e}"}
+        return open_browser_url(url)
 
     def model_repo_files(self, source: str = "hf", repo_id: str = "") -> Dict[str, Any]:
         """获取仓库文件列表并按 gguf / mmproj 分类。"""
@@ -67,14 +62,14 @@ class ModelDownloadMixin:
         """下载勾选的模型文件到模型文件夹（作者/仓库名两级目录）。"""
         from .. import models_downloader
         from ..llama_cpp import get_models_dir
-        from .experimental import _install_slot
+        from ..task_locks import install_slot
 
         files = files or []
         if not repo_id:
             return {"ok": False, "error": "未指定仓库"}
         if not files:
             return {"ok": False, "error": "未选择任何文件"}
-        with _install_slot(clear_stop=False) as ok:
+        with install_slot(clear_stop=False) as ok:
             if not ok:
                 return {"ok": False, "busy": True, "error": "已有模块正在安装，请等待完成后再试"}
             if not models_downloader.begin_download():

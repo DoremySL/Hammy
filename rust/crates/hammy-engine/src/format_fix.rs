@@ -3,20 +3,19 @@
 use std::collections::HashSet;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 
 use log::{info, warn};
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::collector::{_SKIP_DIRS, mpegts_packet_size};
-use crate::dedup::DUPLICATES_DIR;
+use crate::collector::mpegts_packet_size;
 use crate::dependencies::FFmpegTools;
-use crate::env::CREATE_NO_WINDOW;
+use crate::env::{DUPLICATES_DIR, SKIP_DIRS, WEAK_CONTAINER_EXTS};
 use crate::failed::move_with_companion;
-use crate::naming::{CollisionStatus, resolve_collision};
+use crate::naming::{CollisionStatus, MAX_COLLISION_SUFFIX, resolve_collision};
 use crate::similarity::{AtomicCancel, CancelFlag};
+use crate::subprocess::run_subprocess_with_cancel;
 use crate::utils::{
     is_junction, normcase_normpath, path_exists, path_stat, py_path_str, rename_file, to_long_path,
 };
@@ -40,20 +39,18 @@ const _MATROSKA_FAMILY: &str = "matroska,webm";
 const _MP4_LIKE_EXTS: [&str; 4] = [".mp4", ".mov", ".m4v", ".3gp"];
 
 /// 弱索引封装：处理前先转封装为有索引容器
-pub const CONVERT_EXTS: [&str; 7] = [".ts", ".mts", ".m2ts", ".mpg", ".mpeg", ".vob", ".flv"];
-const _WEAK_FORMATS: [&str; 3] = ["mpegts", "mpeg", "flv"];
+pub const CONVERT_EXTS: &[&str] = WEAK_CONTAINER_EXTS;
+const _WEAK_FORMATS: [&str; 5] = ["mpegts", "mpeg", "flv", "vob", "mpegvideo"];
 
-/// `_run` 的结果（Python CompletedProcess 对位；文本已按 utf-8 replace 解码）。
 struct Completed {
     returncode: i32,
     stdout: String,
     stderr: String,
 }
 
-/// 格式修复器：取消标志 + 活跃子进程表（Python 模块级全局的对位）。
+/// 格式修复器：持有取消标志，所有子进程统一走全局子进程表与 Job Object。
 pub struct FormatFixer {
     cancel: AtomicCancel,
-    procs: Mutex<Vec<Arc<Mutex<Child>>>>,
 }
 
 impl Default for FormatFixer {
@@ -66,144 +63,33 @@ impl FormatFixer {
     pub fn new() -> Self {
         Self {
             cancel: AtomicCancel::new(),
-            procs: Mutex::new(Vec::new()),
         }
     }
 
-    /// 取消全部进行中的探测/remux（Python `request_cancel` 对位）。
     pub fn request_cancel(&self) {
         self.cancel.cancel();
-        let procs: Vec<_> = {
-            let mut p = self.procs.lock().unwrap_or_else(|e| e.into_inner());
-            std::mem::take(&mut *p)
-        };
-        for proc in procs {
-            let mut c = proc.lock().unwrap_or_else(|e| e.into_inner());
-            if c.try_wait().map(|s| s.is_none()).unwrap_or(false) {
-                let _ = c.kill();
-            }
-        }
     }
 
-    /// 复位取消标志（Python `reset_cancel` 对位）。
     pub fn reset_cancel(&self) {
         self.cancel.reset();
     }
 
-    /// Python 对位 `_run`：取消/spawn 失败返回 None；超时 kill 后仍返回结果；utf-8 replace 解码。
     fn run(&self, cmd: &[String], timeout: f64) -> Option<Completed> {
         if self.cancel.is_cancelled() {
             return None;
         }
-        let (prog, args) = cmd.split_first()?;
-        let mut command = Command::new(prog);
-        command
-            .args(args)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            command.creation_flags(CREATE_NO_WINDOW);
-        }
-        let mut child = match command.spawn() {
-            Ok(c) => c,
+        let (rc, out, err) = match run_subprocess_with_cancel(cmd, timeout, &self.cancel) {
+            Ok(v) => v,
             Err(e) => {
                 warn!("格式修复: 启动子进程失败: {e}");
                 return None;
             }
         };
-        let stdout_pipe = child.stdout.take();
-        let stderr_pipe = child.stderr.take();
-        let out_handle = std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            if let Some(mut p) = stdout_pipe {
-                let _ = p.read_to_end(&mut buf);
-            }
-            String::from_utf8_lossy(&buf).to_string()
-        });
-        let err_handle = std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            if let Some(mut p) = stderr_pipe {
-                let _ = p.read_to_end(&mut buf);
-            }
-            String::from_utf8_lossy(&buf).to_string()
-        });
-        let child = Arc::new(Mutex::new(child));
-        self.procs
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(child.clone());
-
-        // communicate(timeout) 对位：阻塞至管道 EOF 或超时
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs_f64(timeout);
-        let mut returncode: Option<i32> = None;
-        let mut comm_failed = false;
-        let mut timed_out = false;
-        loop {
-            let rc = child.lock().unwrap_or_else(|e| e.into_inner()).try_wait();
-            match rc {
-                Ok(Some(code)) => {
-                    returncode = Some(code.code().unwrap_or(1));
-                    break;
-                }
-                Ok(None) => {
-                    if self.cancel.is_cancelled() {
-                        // 取消：立即终止子进程（Python run_subprocess_with_cancel 对位）
-                        let _ = child.lock().unwrap_or_else(|e| e.into_inner()).kill();
-                        comm_failed = true;
-                        break;
-                    }
-                    if std::time::Instant::now() > deadline {
-                        // TimeoutExpired → kill → communicate(5) → Python 侧返回 (None, None, None)
-                        let _ = child.lock().unwrap_or_else(|e| e.into_inner()).kill();
-                        let grace = std::time::Instant::now() + std::time::Duration::from_secs(5);
-                        loop {
-                            let rc = child
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .try_wait()
-                                .ok()
-                                .flatten();
-                            if let Some(code) = rc {
-                                returncode = Some(code.code().unwrap_or(1));
-                                break;
-                            }
-                            if std::time::Instant::now() > grace {
-                                break;
-                            }
-                            std::thread::sleep(std::time::Duration::from_millis(50));
-                        }
-                        timed_out = true;
-                        break;
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(50));
-                }
-                Err(_) => {
-                    // Python 对位 communicate 抛 OSError → 返回 None
-                    comm_failed = true;
-                    break;
-                }
-            }
-        }
-        // 从进程表摘除（按指针身份）
-        {
-            let key = Arc::as_ptr(&child) as usize;
-            let mut p = self.procs.lock().unwrap_or_else(|e| e.into_inner());
-            p.retain(|c| Arc::as_ptr(c) as usize != key);
-        }
-        if self.cancel.is_cancelled() {
-            return None;
-        }
-        if comm_failed || timed_out {
-            return None;
-        }
-        let stdout = out_handle.join().unwrap_or_default();
-        let stderr = err_handle.join().unwrap_or_default();
+        let code = rc?;
         Some(Completed {
-            returncode: returncode.unwrap_or(1),
-            stdout,
-            stderr,
+            returncode: code,
+            stdout: String::from_utf8_lossy(&out.unwrap_or_default()).to_string(),
+            stderr: String::from_utf8_lossy(&err.unwrap_or_default()).to_string(),
         })
     }
 
@@ -482,7 +368,7 @@ fn walk_for_extensionless(root: &str, candidates: &mut Vec<String>, seen: &mut H
         .file_name()
         .map(|n| n.to_string_lossy().to_lowercase())
         .unwrap_or_default();
-    if _SKIP_DIRS.contains(&root_name.as_str()) {
+    if SKIP_DIRS.contains(&root_name.as_str()) {
         return;
     }
     let mut dirs: Vec<(String, PathBuf)> = Vec::new();
@@ -493,12 +379,20 @@ fn walk_for_extensionless(root: &str, candidates: &mut Vec<String>, seen: &mut H
     for entry in rd.flatten() {
         let Ok(ft) = entry.file_type() else { continue };
         let name = entry.file_name().to_string_lossy().to_string();
-        if ft.is_dir() {
-            // Python os.walk：符号链接目录不跟随，junction 按目录递归
-            if ft.is_symlink() && !is_junction(entry.path()) {
-                continue;
+        let is_link = ft.is_symlink();
+        let junction = is_link && is_junction(entry.path());
+        let is_dir = if is_link {
+            junction
+                || std::fs::metadata(entry.path())
+                    .map(|m| m.is_dir())
+                    .unwrap_or(false)
+        } else {
+            ft.is_dir()
+        };
+        if is_dir {
+            if !is_link || junction {
+                dirs.push((name, entry.path()));
             }
-            dirs.push((name, entry.path()));
         } else {
             files.push(name);
         }
@@ -583,7 +477,7 @@ impl FormatFixer {
             &crate::naming::path_stem(p),
             ext,
             &to_long_path(path),
-            100,
+            MAX_COLLISION_SUFFIX,
         );
         if status != CollisionStatus::Ok {
             return (None, "目标重名无法避让".to_string());
@@ -613,7 +507,13 @@ impl FormatFixer {
         container: &str,
     ) -> RemuxResult {
         let ext = if container == "mp4" { ".mp4" } else { ".mkv" };
-        let (target, status) = resolve_collision(dest_dir, stem, ext, &to_long_path(src), 100);
+        let (target, status) = resolve_collision(
+            dest_dir,
+            stem,
+            ext,
+            &to_long_path(src),
+            MAX_COLLISION_SUFFIX,
+        );
         if status != CollisionStatus::Ok {
             return RemuxResult {
                 ok: false,
@@ -666,9 +566,7 @@ impl FormatFixer {
                 out.reason = "已取消".to_string();
                 return Ok(());
             }
-            let ok_file = std::fs::metadata(&tmp)
-                .map(|m| m.len() > 0)
-                .unwrap_or(false);
+            let ok_file = path_stat(&tmp).map(|m| m.len() > 0).unwrap_or(false);
             let Some(r) = r else {
                 out.reason = "ffmpeg 转换失败".to_string();
                 return Ok(());
@@ -702,7 +600,7 @@ impl FormatFixer {
         if let Err(e) = result {
             out.reason = e;
         }
-        let _ = std::fs::remove_file(&tmp);
+        let _ = std::fs::remove_file(to_long_path(&tmp));
         out
     }
 
@@ -726,7 +624,7 @@ impl FormatFixer {
             .and_then(|p| p.file_name())
             .map(|n| n.to_string_lossy().to_lowercase())
             .unwrap_or_default();
-        if _SKIP_DIRS.contains(&parent_name.as_str()) {
+        if SKIP_DIRS.contains(&parent_name.as_str()) {
             out.reason = "文件位于排除目录内".to_string();
             return out;
         }

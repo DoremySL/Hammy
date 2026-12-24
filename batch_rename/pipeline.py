@@ -7,12 +7,12 @@ from typing import List, Optional, Dict, Any, Callable, Set
 from concurrent.futures import ThreadPoolExecutor, as_completed, wait, FIRST_COMPLETED, Future
 
 from .config import Config, OpenAIClient
-from .env import SEP_INDENT, logger
+from .env import logger
 from .utils import retry_hint, print_summary
 from .naming import rename_video, build_new_stem
 from .video import probe_and_extract_keyframes
 from .ai import analyze_frames, is_context_error
-from .stats import PipelineStats, _AI_FAILURE_THRESHOLD, _CIRCUIT_WINDOW_SEC
+from .stats import AI_FAILURE_THRESHOLD, CIRCUIT_WINDOW_SEC, PipelineStats
 from .collector import VideoCollector
 from .types import Frame
 from .failed import move_to_failed
@@ -97,7 +97,6 @@ class TaskContext:
                  tagger_general_hits: Optional[List[Dict[str, str]]] = None):
         self.vp = vp
         self.index = index
-        self.aux_stages = frozenset(aux_stages or ())
         self.info: Dict[str, Any] = {}
         self.frames: Optional[List[Frame]] = None   # None = 抽帧失败
         # LLM 组 prompt 用的辅助上下文（辅助 worker 完成时回填；prefill 直接携带）
@@ -114,7 +113,7 @@ class TaskContext:
         self.aux_release: Optional[Callable[[], None]] = None
         self.on_ready: Optional[Callable[["TaskContext"], None]] = None
         self.queued = False  # 已实际进入 ready 队列（closer 关闭条件）
-        self._stages_left = {"frames", *self.aux_stages}
+        self._stages_left = {"frames", *(aux_stages or ())}
         self._lock = threading.Lock()
         self._released = False
         self._delivered = False
@@ -197,21 +196,26 @@ class FrameProducer:
         """缓存额度归位（TaskContext.release 触发，无参钩子）。"""
         self._cache_sem.release()
 
-    def _submit_frame_task(self, exec_: ThreadPoolExecutor,
-                           ctx: TaskContext) -> Optional[Future]:
-        """获取缓存额度后提交抽帧任务；停止或额度等待超限返回 None。"""
+    def _acquire_sem(self, sem: threading.Semaphore, label: str) -> bool:
         deadline = time.time() + self._ai_secs
         while True:
             if self.stop_event.is_set():
-                return None
-            if self._cache_sem.acquire(blocking=False):
-                ctx.cache_slot = True
-                return exec_.submit(self._extract_ctx, ctx)
+                return False
+            if sem.acquire(blocking=False):
+                return True
             if time.time() > deadline:
-                logger.error(f"帧缓存额度等待超过 {self._ai_secs:.0f} 秒，强制停止管线。")
+                logger.error(f"{label}等待超过 {self._ai_secs:.0f} 秒，强制停止管线。")
                 self.stop_event.set()
-                return None
+                return False
             self.stop_event.wait(0.1)
+
+    def _submit_frame_task(self, exec_: ThreadPoolExecutor,
+                           ctx: TaskContext) -> Optional[Future]:
+        """获取缓存额度后提交抽帧任务；停止或额度等待超限返回 None。"""
+        if not self._acquire_sem(self._cache_sem, "帧缓存额度"):
+            return None
+        ctx.cache_slot = True
+        return exec_.submit(self._extract_ctx, ctx)
 
     def _extract_ctx(self, ctx: TaskContext) -> None:
         """抽帧 worker 主体：抽帧 → 写入上下文 → frames 阶段终态。"""
@@ -228,8 +232,7 @@ class FrameProducer:
             # 抽帧失败也是 frames 阶段终态（交付后由 LLM 侧 frame_error 处理）
             ctx.complete_stage("frames")
 
-    def _collect(self, future: Future, ctx: TaskContext, tagger_queue,
-                 aux_sem=None) -> None:
+    def _collect(self, ctx: TaskContext, tagger_queue, aux_sem=None) -> None:
         """单个抽帧 future 完成：需要标签推理的送 tagger 队列，其余就地终态。"""
         if self.stop_event.is_set():
             return
@@ -247,18 +250,10 @@ class FrameProducer:
 
     def _acquire_aux_slot(self, ctx: TaskContext, aux_sem) -> bool:
         """run-ahead 额度：集成 Tagger 只领先 LLM 消费有限个，消费后归还。"""
-        deadline = time.time() + self._ai_secs
-        while True:
-            if self.stop_event.is_set():
-                return False
-            if aux_sem.acquire(blocking=False):
-                ctx.aux_slot = True
-                return True
-            if time.time() > deadline:
-                logger.error(f"辅助限速额度等待超过 {self._ai_secs:.0f} 秒，强制停止管线。")
-                self.stop_event.set()
-                return False
-            self.stop_event.wait(0.1)
+        if not self._acquire_sem(aux_sem, "辅助限速额度"):
+            return False
+        ctx.aux_slot = True
+        return True
 
     def run(self, tagger_queue=None, aux_sem=None):
         """并发抽帧全部上下文；tagger_queue 非空时成功任务按完成顺序送入队列。"""
@@ -280,10 +275,10 @@ class FrameProducer:
                     if len(futures) >= frame_workers * _FRAME_PENDING_FACTOR:
                         done, _ = wait(futures.keys(), return_when=FIRST_COMPLETED)
                         for f in done:
-                            self._collect(f, futures.pop(f), tagger_queue, aux_sem)
+                            self._collect(futures.pop(f), tagger_queue, aux_sem)
                 if futures and not self.stop_event.is_set():
                     for future in as_completed(list(futures.keys())):
-                        self._collect(future, futures.pop(future), tagger_queue, aux_sem)
+                        self._collect(futures.pop(future), tagger_queue, aux_sem)
                 elif futures:
                     # f.cancel() 只取消未开始任务，运行中的抽帧靠内部轮询 stop 退出
                     for f in futures:
@@ -349,7 +344,6 @@ class AIWorker:
                              thumb_lookup=thumb_lookup)
 
         if status == "ok":
-            # 增强模式（recalled ≥ 0）追加召回数：词面+向量去重后的候选关键词数
             rag_suffix = _rag_suffix(recalled)
             if recalled_keywords:
                 logger.debug(f"{name} 召回关键词: {'、'.join(recalled_keywords)}")
@@ -359,46 +353,37 @@ class AIWorker:
         else:
             return f"{name} — 重命名失败{_MOVE_FAILED_HINT}"
 
+    def _record_error(self, vp: str, status: str, scenario: str, category: str) -> bool:
+        self.stats.inc("error")
+        self.stats.add_error_file(vp)
+        tripped = self.stats.record_failure(self.stop_event, scenario, category=category)
+        self._emit_file_done(vp, vp, status, {})
+        return tripped
+
     def _handle_failure(self, vp: str, retries: int, err_msg: str, error_kind: str) -> str:
         name = Path(vp).name
         ctx_error = is_context_error(err_msg)
         if ctx_error:
             self.stats.show_context_warning(self.config)
-        self.stats.inc("error")
-        self.stats.add_error_file(vp)
-        tripped = self.stats.record_failure(self.stop_event, "处理失败", category="ai")
-        if tripped:
+        if self._record_error(vp, "error", "处理失败", "ai"):
             if ctx_error:
                 logger.critical("原因: 模型上下文不足或配置错误。")
             else:
                 logger.critical("原因: AI 服务可能已崩溃或无响应。")
-        # 失败回调：status="error"，new_path=原路径，info/title/plot/tags 为空
-        self._emit_file_done(vp, vp, "error", {})
         msg = f"{name} — AI失败{retry_hint(retries)}{_MOVE_FAILED_HINT}"
-        # 格式类错误（JSON 解析失败 / 空内容）给用户提示
         if error_kind in ("format", "empty"):
             msg += f"（提示：{err_msg}）"
         return msg
 
     def _handle_frame_error(self, vp: str) -> str:
         """抽帧失败处理：更新统计 + 触发回调，返回展示消息。"""
-        name = Path(vp).name
-        self.stats.inc("error")
-        self.stats.add_error_file(vp)
-        self.stats.record_failure(self.stop_event, "抽帧失败", category="frame")
-        # 抽帧失败回调：status="frame_error"
-        self._emit_file_done(vp, vp, "frame_error", {})
-        return f"{name} — 抽帧失败{_MOVE_FAILED_HINT}"
+        self._record_error(vp, "frame_error", "抽帧失败", "frame")
+        return f"{Path(vp).name} — 抽帧失败{_MOVE_FAILED_HINT}"
 
     def _handle_unexpected_error(self, vp: str, e: Exception) -> str:
         """意外异常处理：更新统计 + 触发回调，返回展示消息。"""
-        name = Path(vp).name
-        self.stats.inc("error")
-        self.stats.add_error_file(vp)
-        self.stats.record_failure(self.stop_event, "处理异常", category="ai")
-        # 处理异常回调
-        self._emit_file_done(vp, vp, "error", {})
-        return f"{name} — {e}{_MOVE_FAILED_HINT}"
+        self._record_error(vp, "error", "处理异常", "ai")
+        return f"{Path(vp).name} — {e}{_MOVE_FAILED_HINT}"
 
     def _process_task(self, ctx: TaskContext) -> None:
         # 停止时已出队的任务不处理，计入 cancelled（保证计数可核对）
@@ -425,6 +410,9 @@ class AIWorker:
                         slot_id=self.slot_id,
                         term_recall=self.term_recall,
                     )
+                    if result.error_kind == "cancel":
+                        self.stats.inc_cancelled()
+                        return
                     if result.title:
                         if result.thumb_time:
                             ctx.info["thumb_time"] = result.thumb_time
@@ -442,7 +430,7 @@ class AIWorker:
             ctx.release()
         current, total = self.stats.inc_done()
         if display_msg:
-            logger.info(f"{SEP_INDENT}[{current}/{total}] {display_msg}")
+            logger.info(f"[{current}/{total}] {display_msg}")
 
     def run(self):
         try:
@@ -493,7 +481,6 @@ class BatchPipeline:
                  aux_workers: Optional[List[Any]] = None,
                  prefill: Optional[Dict[str, Dict[str, Any]]] = None,
                  llama_gate: Optional[Callable[[], bool]] = None):
-        self.paths = paths
         self.config = config
         self.client = client
         self.stop_event = stop_event
@@ -502,32 +489,25 @@ class BatchPipeline:
         self.llama_gate = llama_gate
         self.aux_stages = set(aux_stages or ())
         self.aux_workers = aux_workers or []
-        self._prefill = prefill or {}
         self.tagger_queue: Optional[queue.Queue] = None
         self.aux_sem: Optional[threading.Semaphore] = None  # Tagger run-ahead 限速
-        self.producer: Optional[FrameProducer] = None
         self.producer_done = threading.Event()  # 抽帧生产者收尾信号
-        # 两轮耗时估算：enhanced 且向量后端可用（不可用时增强档降级为单轮）
-        self._two_round = term_recall is not None and term_recall.mode == "enhanced" \
-            and term_recall.has_dense
+        self._two_round = bool(term_recall and term_recall.has_dense)
         # 暴露 stats 给外部（GUI 完成后读取真实计数）
         self.stats: Optional[PipelineStats] = None
-        self._videos: List[str] = []
-        self.contexts: List[TaskContext] = []
+        self._videos: List[str] = VideoCollector.collect(paths)
+        self.contexts: List[TaskContext] = self._build_contexts(self._videos, prefill or {})
         self._start_time: float = 0.0
-        # 构造期收集视频并建上下文；调用方可在 run() 前预完成辅助阶段
-        self._videos = VideoCollector.collect(paths)
-        self.contexts = self._build_contexts(self._videos)
 
-    def _build_contexts(self, videos: List[str]) -> List[TaskContext]:
+    def _build_contexts(self, videos: List[str],
+                        prefill: Dict[str, Dict[str, Any]]) -> List[TaskContext]:
         return [TaskContext(vp=vp, index=i, aux_stages=self.aux_stages,
-                            extra_meta=(self._prefill.get(vp) or {}).get("extra_meta", ""),
-                            tagger_hits=(self._prefill.get(vp) or {}).get("tagger_hits"),
-                            tagger_general_hits=(self._prefill.get(vp) or {}).get("tagger_general_hits"))
+                            extra_meta=(prefill.get(vp) or {}).get("extra_meta", ""),
+                            tagger_hits=(prefill.get(vp) or {}).get("tagger_hits"),
+                            tagger_general_hits=(prefill.get(vp) or {}).get("tagger_general_hits"))
                 for i, vp in enumerate(videos)]
 
     def run(self):
-        # 先校验配置
         self.config.validate()
         stats = self._discover_and_filter()
         self.stats = stats  # 暴露给外部读取
@@ -536,29 +516,28 @@ class BatchPipeline:
         try:
             self._run_workers(stats)
         finally:
-            # 无论是否正常结束都必须收尾（移动失败文件 + 输出报告）
             self._cleanup(stats)
 
     def _discover_and_filter(self):
         """返回 PipelineStats（视频已在构造期收集）；无可处理视频时返回 None。"""
         videos = self._videos
         if not videos:
-            logger.info(f"\n{SEP_INDENT}未找到待重命名的视频文件")
+            logger.info("未找到待重命名的视频文件")
             return None
 
         n = len(videos)
         stats = PipelineStats(total=n)
 
         # 熔断阈值：下限防偶发失败误熔断（-np=1 连续2次太敏感），上限防大并发迟迟不熔断
-        stats.ai_failure_threshold = max(3, min(self.config.ai_workers + 1, _AI_FAILURE_THRESHOLD))
+        stats.ai_failure_threshold = max(3, min(self.config.ai_workers + 1, AI_FAILURE_THRESHOLD))
 
         # 失败窗口 = 连续失败所需轮数 × 每轮耗时，下限取熔断器基础窗口
         cycles_needed = (stats.ai_failure_threshold + self.config.ai_workers - 1) // self.config.ai_workers
         per_failure = _max_ai_seconds_per_video(self.config)
-        stats.ai_window_sec = max(float(_CIRCUIT_WINDOW_SEC), cycles_needed * per_failure)
+        stats.ai_window_sec = max(float(CIRCUIT_WINDOW_SEC), cycles_needed * per_failure)
 
-        logger.info(f"{SEP_INDENT}正在自动重命名：{n}个视频")
-        logger.info(f"{SEP_INDENT}正在提取关键帧发送AI分析，请耐心等待\n")
+        logger.info(f"正在自动重命名：{n}个视频")
+        logger.info("正在提取关键帧发送AI分析，请耐心等待")
 
         return stats
 
@@ -569,6 +548,7 @@ class BatchPipeline:
 
     def _run_workers(self, stats):
         """启动辅助 worker + 抽帧生产者 + 就绪队列收尾 + AI 消费者。"""
+        self._start_time = time.time()
         videos = self._videos
         ai_max_per_video = _ai_seconds_per_video(self.config, self._two_round)
         slots = max(0, int(self.config.llama_slots))
@@ -581,11 +561,10 @@ class BatchPipeline:
                         if "tagger" in self.aux_stages else None)
         producer = FrameProducer(self.contexts, self.config, self.stop_event,
                                  ai_secs=ai_max_per_video)
-        self.producer = producer
 
         def _put_ready(ctx: TaskContext) -> None:
             """阶段全终态 → 进入 LLM 就绪队列；停止/超限直接计取消。"""
-            deadline = time.time() + _max_ai_seconds_per_video(self.config)
+            deadline = time.time() + ai_max_per_video
             while not self.stop_event.is_set():
                 try:
                     ready_queue.put(ctx, timeout=0.5)
@@ -666,7 +645,7 @@ class BatchPipeline:
         for t in worker_threads:
             t.start()
 
-        start_time = time.time()
+        self._start_time = time.time()
         per_thread_timeout = max(_MIN_JOIN_TIMEOUT_SEC,
             (len(videos) / max(1, self.config.ai_workers)) * ai_max_per_video * _JOIN_SLACK_FACTOR)
         # 所有线程共享一个总 deadline（closer 随交付/停止退出，不参与 hung 判定）
@@ -694,8 +673,6 @@ class BatchPipeline:
             if not ctx.delivered:
                 stats.inc_cancelled()
                 ctx.release()
-
-        self._start_time = start_time
 
     def _cleanup(self, stats):
         """移动失败文件 + 输出报告。"""

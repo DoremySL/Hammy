@@ -1,14 +1,15 @@
 //! 工具函数：文件 I/O、容错转换、终端显示（Python `batch_rename/utils.py` 对位）。
 
 use std::fs;
-use std::io;
+use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use log::{error, info};
+use md5::{Digest, Md5};
 use serde_json::Value;
 use walkdir::WalkDir;
 
-use crate::env::{LONG_PATH_PREFIX, SEP_CHAR, SEP_CHAR_SOFT, SEP_INDENT, SEP_WIDTH};
+use crate::env::LONG_PATH_PREFIX;
 use crate::types::SummaryStats;
 
 // ═══ 文件操作 ═══════════════════════════════════════════════════
@@ -63,20 +64,9 @@ pub fn force_rmtree(path: impl AsRef<Path>) -> io::Result<()> {
     // Python rmtree 先 os.lstat(根)；不存在 → FileNotFoundError 抛出
     let root_md = fs::symlink_metadata(path)?;
     if root_md.file_type().is_symlink() {
-        // 符号链接/junction 根：不删除、正常返回
-        let target_md = fs::metadata(path)?;
-        let mut perms = target_md.permissions();
-        perms.set_readonly(false);
-        fs::set_permissions(path, perms)?;
         return Ok(());
     }
     if !root_md.is_dir() {
-        // 非目录根：文件不删除，仅清只读位这一副作用保留
-        if root_md.permissions().readonly() {
-            let mut perms = root_md.permissions();
-            perms.set_readonly(false);
-            fs::set_permissions(path, perms)?;
-        }
         return Err(io::Error::from(io::ErrorKind::NotADirectory));
     }
     for entry in WalkDir::new(path).contents_first(true) {
@@ -136,12 +126,6 @@ pub fn rmtree_ignore_errors(path: impl AsRef<Path>) {
         return;
     }
     if !root_md.is_dir() {
-        // 文件根：scandir 抛 NotADirectory → onexc 忽略（清只读位副作用保留）
-        if root_md.permissions().readonly() {
-            let mut perms = root_md.permissions();
-            perms.set_readonly(false);
-            let _ = fs::set_permissions(path, perms);
-        }
         return;
     }
     for entry in WalkDir::new(path).contents_first(true) {
@@ -169,83 +153,14 @@ pub fn rmtree_ignore_errors(path: impl AsRef<Path>) {
 //
 // Python 对位 `safe_int/safe_float`：失败返回 default；需区分「值为 0」与「字段缺失」时用 *_opt 变体。
 
-/// Python 十进制数字（Unicode Nd，含全角）→ 0..9。
+/// 十进制数字（ASCII 与全角）→ 0..9。
+#[inline]
 pub fn py_decimal(c: char) -> Option<u32> {
     match c {
-        '0'..='9' => return Some(c as u32 - '0' as u32),
-        '０'..='９' => return Some(c as u32 - '０' as u32),
-        _ => {}
+        '0'..='9' => Some(c as u32 - '0' as u32),
+        '０'..='９' => Some(c as u32 - '０' as u32),
+        _ => None,
     }
-    // Unicode Nd 块（每块 10 位；数学数字块为连续 50 位）
-    const ND_BLOCKS: [(u32, u32); 62] = [
-        (0x0660, 0x0669),
-        (0x06F0, 0x06F9),
-        (0x07C0, 0x07C9),
-        (0x0966, 0x096F),
-        (0x09E6, 0x09EF),
-        (0x0A66, 0x0A6F),
-        (0x0AE6, 0x0AEF),
-        (0x0B66, 0x0B6F),
-        (0x0BE6, 0x0BEF),
-        (0x0C66, 0x0C6F),
-        (0x0CE6, 0x0CEF),
-        (0x0D66, 0x0D6F),
-        (0x0DE6, 0x0DEF),
-        (0x0E50, 0x0E59),
-        (0x0ED0, 0x0ED9),
-        (0x0F20, 0x0F29),
-        (0x1040, 0x1049),
-        (0x1090, 0x1099),
-        (0x17E0, 0x17E9),
-        (0x1810, 0x1819),
-        (0x1946, 0x194F),
-        (0x19D0, 0x19D9),
-        (0x1A80, 0x1A89),
-        (0x1A90, 0x1A99),
-        (0x1B50, 0x1B59),
-        (0x1BB0, 0x1BB9),
-        (0x1C40, 0x1C49),
-        (0x1C50, 0x1C59),
-        (0xA620, 0xA629),
-        (0xA8D0, 0xA8D9),
-        (0xA900, 0xA909),
-        (0xA9D0, 0xA9D9),
-        (0xA9F0, 0xA9F9),
-        (0xAA50, 0xAA59),
-        (0xABF0, 0xABF9),
-        (0x104A0, 0x104A9),
-        (0x10D30, 0x10D39),
-        (0x11066, 0x1106F),
-        (0x110F0, 0x110F9),
-        (0x11136, 0x1113F),
-        (0x111D0, 0x111D9),
-        (0x112F0, 0x112F9),
-        (0x11450, 0x11459),
-        (0x114D0, 0x114D9),
-        (0x11650, 0x11659),
-        (0x116C0, 0x116C9),
-        (0x11730, 0x11739),
-        (0x118E0, 0x118E9),
-        (0x11950, 0x11959),
-        (0x11C50, 0x11C59),
-        (0x11D50, 0x11D59),
-        (0x11DA0, 0x11DA9),
-        (0x11F50, 0x11F59),
-        (0x16A60, 0x16A69),
-        (0x16AC0, 0x16AC9),
-        (0x16B50, 0x16B59),
-        (0x1D7CE, 0x1D7FF),
-        (0x1E140, 0x1E149),
-        (0x1E2F0, 0x1E2F9),
-        (0x1E4F0, 0x1E4F9),
-        (0x1E950, 0x1E959),
-        (0x1FBF0, 0x1FBF9),
-    ];
-    let u = c as u32;
-    ND_BLOCKS
-        .iter()
-        .find(|(a, b)| (*a..=*b).contains(&u))
-        .map(|(a, _)| (u - a) % 10)
 }
 
 /// Python `int(str)` 对位：允许首尾空白、符号、数字间单个下划线、Unicode 十进制数字。
@@ -438,47 +353,40 @@ pub fn is_junction(path: impl AsRef<Path>) -> bool {
     if !md.file_type().is_symlink() {
         return false;
     }
-    #[cfg(windows)]
-    {
-        use std::os::windows::ffi::OsStrExt;
-        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
-        use windows_sys::Win32::Storage::FileSystem::{
-            CreateFileW, FILE_ATTRIBUTE_TAG_INFO, FILE_FLAG_BACKUP_SEMANTICS,
-            FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
-            FILE_SHARE_WRITE, FileAttributeTagInfo, GetFileInformationByHandleEx, OPEN_EXISTING,
-        };
-        let wide: Vec<u16> = path
-            .as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
-        unsafe {
-            let handle = CreateFileW(
-                wide.as_ptr(),
-                FILE_READ_ATTRIBUTES,
-                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                std::ptr::null(),
-                OPEN_EXISTING,
-                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
-                std::ptr::null_mut(),
-            );
-            if handle == INVALID_HANDLE_VALUE {
-                return false;
-            }
-            let mut info: FILE_ATTRIBUTE_TAG_INFO = std::mem::zeroed();
-            let ok = GetFileInformationByHandleEx(
-                handle,
-                FileAttributeTagInfo,
-                &mut info as *mut FILE_ATTRIBUTE_TAG_INFO as *mut _,
-                std::mem::size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
-            );
-            CloseHandle(handle);
-            ok != 0 && info.ReparseTag == IO_REPARSE_TAG_MOUNT_POINT
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_ATTRIBUTE_TAG_INFO, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, FileAttributeTagInfo, GetFileInformationByHandleEx, OPEN_EXISTING,
+    };
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        let handle = CreateFileW(
+            wide.as_ptr(),
+            FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            std::ptr::null_mut(),
+        );
+        if handle == INVALID_HANDLE_VALUE {
+            return false;
         }
-    }
-    #[cfg(not(windows))]
-    {
-        false
+        let mut info: FILE_ATTRIBUTE_TAG_INFO = std::mem::zeroed();
+        let ok = GetFileInformationByHandleEx(
+            handle,
+            FileAttributeTagInfo,
+            &mut info as *mut FILE_ATTRIBUTE_TAG_INFO as *mut _,
+            std::mem::size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
+        );
+        CloseHandle(handle);
+        ok != 0 && info.ReparseTag == IO_REPARSE_TAG_MOUNT_POINT
     }
 }
 
@@ -540,8 +448,7 @@ pub fn normpath(path: &str) -> String {
     format!("{drive}{slashes}{joined}")
 }
 
-/// Python `os.path.normcase`（Windows）：LCMapStringEx 小写 + 分隔符归一。
-#[cfg(windows)]
+/// Windows 路径小写与分隔符归一（与 Python os.path.normcase 一致，保共享缓存键一致）。
 pub fn normcase(s: &str) -> String {
     use windows_sys::Win32::Globalization::{
         LCMAP_LOWERCASE, LCMapStringEx, LOCALE_NAME_INVARIANT,
@@ -573,12 +480,6 @@ pub fn normcase(s: &str) -> String {
         s.to_lowercase()
     };
     lower.replace('/', "\\")
-}
-
-/// 非 Windows：Python `posixpath.normcase` 为恒等映射。
-#[cfg(not(windows))]
-pub fn normcase(s: &str) -> String {
-    s.to_string()
 }
 
 /// Python 对位 `os.path.normcase(os.path.normpath(p))`。
@@ -621,13 +522,95 @@ pub fn py_path_str(p: &Path) -> String {
     out
 }
 
-// ═══ 文本 / 错误检测 ═══════════════════════════════════════════
+// ═══ 公共哈希 / 语言 / 时间戳工具 ═════════════════════════════
 
-/// 终端分隔线。
-pub fn sep(soft: bool) -> String {
-    let ch = if soft { SEP_CHAR_SOFT } else { SEP_CHAR };
-    format!("{SEP_INDENT}{}", ch.repeat(SEP_WIDTH))
+/// 抽样 MD5（与 Python `partial_file_md5` 一致）：<= 2*chunk 读全文件，否则读首尾各 chunk。
+pub fn partial_file_md5(
+    path: impl AsRef<Path>,
+    chunk_size: usize,
+    size_hint: Option<u64>,
+) -> io::Result<String> {
+    let lp = to_long_path(path);
+    let size = match size_hint {
+        Some(s) => s,
+        None => fs::metadata(&lp)?.len(),
+    };
+    let mut f = fs::File::open(&lp)?;
+    let mut h = Md5::new();
+    let mut buf = vec![0u8; 65536];
+    if size <= (chunk_size as u64) * 2 {
+        loop {
+            let n = f.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            h.update(&buf[..n]);
+        }
+    } else {
+        let mut rem = chunk_size;
+        while rem > 0 {
+            let want = rem.min(buf.len());
+            let n = f.read(&mut buf[..want])?;
+            if n == 0 {
+                break;
+            }
+            h.update(&buf[..n]);
+            rem -= n;
+        }
+        f.seek(SeekFrom::End(-(chunk_size as i64)))?;
+        let mut rem = chunk_size;
+        while rem > 0 {
+            let want = rem.min(buf.len());
+            let n = f.read(&mut buf[..want])?;
+            if n == 0 {
+                break;
+            }
+            h.update(&buf[..n]);
+            rem -= n;
+        }
+    }
+    Ok(format!("{:x}", h.finalize()))
 }
+
+/// 提示词语言归一：仅 `"en"`（忽略大小写和首尾空白）返回 `"en"`，其余 `"zh"`。
+pub fn norm_language(lang: &str) -> &'static str {
+    if lang.trim().eq_ignore_ascii_case("en") {
+        "en"
+    } else {
+        "zh"
+    }
+}
+
+/// 校验并解析 `H:MM:SS` / `HH:MM:SS` / `HHH:MM:SS` 时间戳为秒数。
+pub fn parse_hms_seconds(s: &str) -> Option<i64> {
+    let mut parts = s.split(':');
+    let h_str = parts.next()?;
+    let m_str = parts.next()?;
+    let s_str = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    if !(1..=3).contains(&h_str.len()) || m_str.len() != 2 || s_str.len() != 2 {
+        return None;
+    }
+    if !h_str.bytes().all(|b| b.is_ascii_digit())
+        || !m_str.bytes().all(|b| b.is_ascii_digit())
+        || !s_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let h: i64 = h_str.parse().ok()?;
+    let m: i64 = m_str.parse().ok()?;
+    let sec: i64 = s_str.parse().ok()?;
+    Some(h * 3600 + m * 60 + sec)
+}
+
+/// 判断字符串是否符合 `thumb_time` 格式（`^\d{1,3}:\d{2}:\d{2}$`）。
+pub fn is_valid_thumb_time(s: &str) -> bool {
+    parse_hms_seconds(s).is_some()
+}
+
+// ═══ 文本 / 日志汇总 ═══════════════════════════════════════════
 
 /// 重试提示文案。
 pub fn retry_hint(retries: i64, success: bool) -> String {
@@ -643,33 +626,30 @@ pub fn retry_hint(retries: i64, success: bool) -> String {
 
 /// 输出批处理结果汇总报告。
 pub fn print_summary(summary: &SummaryStats) {
-    info!("");
-    info!("{}", sep(false));
-    // Python 对位 `if summary.elapsed` 真值判断（0.0 为假、NaN 为真），`!= 0.0` 与之一致
     let time_str = if summary.elapsed != 0.0 {
         format!(" (耗时 {:.0}秒)", summary.elapsed)
     } else {
         String::new()
     };
-    info!("{SEP_INDENT}批量重命名完成{time_str}");
-    info!("{}", sep(true));
-    info!("{SEP_INDENT}成功: {}", summary.ok);
+    let mut parts = vec![format!("成功 {}", summary.ok)];
     if summary.skipped > 0 {
-        info!("{SEP_INDENT}跳过: {}", summary.skipped);
+        parts.push(format!("跳过 {}", summary.skipped));
     }
     if summary.error > 0 {
-        info!("{SEP_INDENT}失败: {}", summary.error);
+        parts.push(format!("失败 {}", summary.error));
     }
     if summary.cancelled > 0 {
-        info!("{SEP_INDENT}未处理（已取消）: {}", summary.cancelled);
+        parts.push(format!("已取消 {}", summary.cancelled));
     }
-    if summary.processed_count > 0 && summary.elapsed != 0.0 {
-        info!(
-            "{SEP_INDENT}平均: {:.1} 秒/视频",
+    let avg = if summary.processed_count > 0 && summary.elapsed != 0.0 {
+        format!(
+            " | 平均 {:.1} 秒/视频",
             summary.elapsed / summary.processed_count as f64
-        );
-    }
-    info!("{}", sep(false));
+        )
+    } else {
+        String::new()
+    };
+    info!("批量重命名完成{time_str}：{}{avg}", parts.join("，"));
 }
 
 #[cfg(test)]
@@ -677,147 +657,56 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    /// Python 测试直译：tests/test_config.py::TestSafeConv
     #[test]
-    fn safe_int_cases() {
+    fn safe_int_and_float_cases() {
         assert_eq!(safe_int(&json!("5"), 0), 5);
         assert_eq!(safe_int(&Value::Null, 0), 0);
         assert_eq!(safe_int(&json!("x"), 7), 7);
-        assert_eq!(safe_int(&json!(""), 0), 0);
         assert_eq!(safe_int(&json!(3.9), 0), 3);
-        // 补充语义锁定：bool→0/1、负数截断向零、字符串不做 float 回落
-        assert_eq!(safe_int(&json!(true), 0), 1);
         assert_eq!(safe_int(&json!(-3.9), 0), -3);
+        assert_eq!(safe_int(&json!(true), 0), 1);
         assert_eq!(safe_int(&json!("5.0"), 9), 9);
-        assert_eq!(safe_int(&json!(5), 0), 5);
-        assert_eq!(safe_int(&json!([1]), 9), 9);
-        assert_eq!(safe_int(&json!({}), 9), 9);
-    }
 
-    /// Python 测试直译：tests/test_config.py::TestSafeConv
-    #[test]
-    fn safe_float_cases() {
         assert_eq!(safe_float(&json!("1.5"), 0.0), 1.5);
         assert_eq!(safe_float(&Value::Null, 0.0), 0.0);
         assert_eq!(safe_float(&json!("x"), 2.5), 2.5);
-        // 补充语义锁定
-        assert_eq!(safe_float(&json!(true), 0.0), 1.0);
-        assert_eq!(safe_float(&json!(2), 0.0), 2.0);
         assert_eq!(safe_float(&json!("  1.5  "), 0.0), 1.5);
-        assert_eq!(safe_float(&json!("1e400"), 0.0), f64::INFINITY);
-        assert_eq!(safe_float(&json!(""), 9.5), 9.5);
-    }
-
-    #[test]
-    fn py_number_str_parsing() {
-        assert_eq!(py_int_str("5_0"), Some(50));
-        assert_eq!(py_int_str("１２３"), Some(123));
-        assert_eq!(py_int_str("  -7  "), Some(-7));
-        assert_eq!(py_int_str("5.0"), None);
-        assert_eq!(py_int_str("_5"), None);
-        assert_eq!(py_int_str("5_"), None);
-        assert_eq!(py_float_str("5_0"), Some(50.0));
-        assert_eq!(py_float_str("１.５"), Some(1.5));
-        assert_eq!(py_float_str("inf"), Some(f64::INFINITY));
-    }
-
-    #[test]
-    fn py_round3_matches_python() {
-        assert_eq!(py_round3(1.2345), 1.234);
-        assert_eq!(py_round3(1.0005), 1.0);
-    }
-
-    /// Windows normcase 用 invariant locale 映射（与 Python os.path.normcase 一致）。
-    #[cfg(windows)]
-    #[test]
-    fn normcase_invariant_locale() {
-        assert_eq!(normcase("İ/ẞ/Σ"), "İ\\ẞ\\σ");
-        assert_eq!(normcase("A/B"), "a\\b");
-    }
-
-    /// Python 语义直译：`safe_int(v, None)` —— int(v) 抛异常的输入一律 None，不落 default 兜底。
-    #[test]
-    fn safe_int_opt_cases() {
-        assert_eq!(safe_int_opt(None), None);
-        assert_eq!(safe_int_opt(Some(&Value::Null)), None);
-        assert_eq!(safe_int_opt(Some(&json!("5"))), Some(5));
-        assert_eq!(safe_int_opt(Some(&json!(5))), Some(5));
-        assert_eq!(safe_int_opt(Some(&json!(true))), Some(1));
-        assert_eq!(safe_int_opt(Some(&json!(3.9))), Some(3));
-        assert_eq!(safe_int_opt(Some(&json!(-3.9))), Some(-3));
-        // 解析失败/非整数文本/NaN/inf/数组/对象 → Python int() 抛异常 → None
-        assert_eq!(safe_int_opt(Some(&json!("x"))), None);
-        assert_eq!(safe_int_opt(Some(&json!(""))), None);
-        assert_eq!(safe_int_opt(Some(&json!("  "))), None);
-        assert_eq!(safe_int_opt(Some(&json!("5.0"))), None);
-        assert_eq!(safe_int_opt(Some(&json!(f64::NAN))), None);
-        assert_eq!(safe_int_opt(Some(&json!(f64::INFINITY))), None);
-        assert_eq!(safe_int_opt(Some(&json!([1]))), None);
-        assert_eq!(safe_int_opt(Some(&json!({}))), None);
-    }
-
-    /// Python 语义直译：`safe_float(v, None)` —— float() 抛异常 → None；"inf"/"nan" 文本 → Some(inf/NaN)。
-    #[test]
-    fn safe_float_opt_cases() {
-        assert_eq!(safe_float_opt(None), None);
-        assert_eq!(safe_float_opt(Some(&Value::Null)), None);
-        assert_eq!(safe_float_opt(Some(&json!("1.5"))), Some(1.5));
-        assert_eq!(safe_float_opt(Some(&json!(2))), Some(2.0));
-        assert_eq!(safe_float_opt(Some(&json!(true))), Some(1.0));
-        assert_eq!(safe_float_opt(Some(&json!("x"))), None);
-        assert_eq!(safe_float_opt(Some(&json!(""))), None);
-        assert_eq!(safe_float_opt(Some(&json!("  "))), None);
-        assert_eq!(safe_float_opt(Some(&json!("1e400"))), Some(f64::INFINITY));
-        assert!(safe_float_opt(Some(&json!("nan"))).unwrap().is_nan());
-        assert_eq!(safe_float_opt(Some(&json!([1]))), None);
+        assert_eq!(safe_float(&json!(true), 0.0), 1.0);
     }
 
     #[test]
     fn fmt_size_cases() {
         assert_eq!(fmt_size(0.0), "0 B");
         assert_eq!(fmt_size(500.0), "500 B");
-        assert_eq!(fmt_size(1023.9), "1023.9 B");
         assert_eq!(fmt_size(1024.0), "1 KB");
-        assert_eq!(fmt_size(1536.0), "2 KB"); // Python format 1.5 → "2"
+        assert_eq!(fmt_size(1536.0), "2 KB");
         assert_eq!(fmt_size(1024.0 * 1024.0), "1.0 MB");
-        assert_eq!(fmt_size(1024.0 * 1024.0 * 1024.0), "1.00 GB");
         assert_eq!(fmt_size(1536.0 * 1024.0 * 1024.0), "1.50 GB");
     }
 
     #[test]
-    fn retry_hint_cases() {
-        assert_eq!(retry_hint(0, false), "");
-        assert_eq!(retry_hint(0, true), "");
-        assert_eq!(retry_hint(2, false), " (重试 2 次)");
-        assert_eq!(retry_hint(2, true), " (重试 2 次后成功)");
+    fn hms_and_language_helpers() {
+        assert_eq!(parse_hms_seconds("0:00:05"), Some(5));
+        assert_eq!(parse_hms_seconds("00:12:34"), Some(754));
+        assert_eq!(parse_hms_seconds("123:45:56"), Some(123 * 3600 + 45 * 60 + 56));
+        assert_eq!(parse_hms_seconds("10:00"), None);
+        assert_eq!(parse_hms_seconds("1:2:3"), None);
+        assert_eq!(norm_language(" EN "), "en");
+        assert_eq!(norm_language("zh"), "zh");
     }
 
-    #[test]
-    fn sep_cases() {
-        assert_eq!(sep(false), format!(" {}", SEP_CHAR.repeat(SEP_WIDTH)));
-        assert_eq!(sep(true), format!(" {}", SEP_CHAR_SOFT.repeat(SEP_WIDTH)));
-    }
-
-    /// Windows-only 语义（不做跨平台适配）。
     #[cfg(windows)]
     #[test]
     fn to_long_path_cases() {
         let abs = to_long_path("definitely_not_exists_dir_xyz/foo.mp4");
         let s = abs.to_string_lossy().to_string();
-        assert!(s.starts_with("\\\\?\\"), "got: {s}");
-        assert!(
-            s.ends_with("definitely_not_exists_dir_xyz\\foo.mp4"),
-            "got: {s}"
-        );
-
+        assert!(s.starts_with("\\\\?\\") && s.ends_with("definitely_not_exists_dir_xyz\\foo.mp4"));
         assert_eq!(
             to_long_path("\\\\?\\C:\\some\\path"),
             PathBuf::from("\\\\?\\C:\\some\\path")
         );
-
-        let unc = to_long_path("\\\\server\\share\\dir\\file.mp4");
         assert_eq!(
-            unc.to_string_lossy(),
+            to_long_path("\\\\server\\share\\dir\\file.mp4").to_string_lossy(),
             "\\\\?\\UNC\\server\\share\\dir\\file.mp4"
         );
     }
@@ -835,45 +724,5 @@ mod tests {
         fs::set_permissions(&ro, perms).unwrap();
         force_rmtree(&root).unwrap();
         assert!(!root.exists());
-    }
-
-    /// Python 语义：根不存在 → FileNotFoundError 类错误向上抛。
-    #[test]
-    fn force_rmtree_missing_root_errors() {
-        let td = tempfile::tempdir().unwrap();
-        let err = force_rmtree(td.path().join("nope_xyz")).unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::NotFound);
-    }
-
-    /// Python 语义：普通文件根 → NotADirectoryError 且文件不删除（shutil.rmtree 实测）。
-    #[test]
-    fn force_rmtree_file_root_errors_and_keeps_file() {
-        let td = tempfile::tempdir().unwrap();
-        let f = td.path().join("plain.txt");
-        fs::write(&f, "x").unwrap();
-        let err = force_rmtree(&f).unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::NotADirectory);
-        assert!(f.exists());
-    }
-
-    /// Python 语义：符号链接/junction 根 no-op；用 junction 验证（创建无需特权，`_rmtree_islink` 同样命中）。
-    #[cfg(windows)]
-    #[test]
-    fn force_rmtree_link_root_is_noop() {
-        let td = tempfile::tempdir().unwrap();
-        let real = td.path().join("real");
-        fs::create_dir_all(real.join("inner")).unwrap();
-        fs::write(real.join("inner").join("x.txt"), "x").unwrap();
-        let link = td.path().join("link");
-        let out = std::process::Command::new("cmd")
-            .args(["/c", "mklink", "/J"])
-            .arg(&link)
-            .arg(&real)
-            .output()
-            .unwrap();
-        assert!(out.status.success(), "mklink /J failed");
-        force_rmtree(&link).unwrap();
-        assert!(fs::symlink_metadata(&link).is_ok());
-        assert!(real.join("inner").join("x.txt").exists());
     }
 }

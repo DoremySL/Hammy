@@ -2,7 +2,6 @@
 import os
 import sys
 import shutil
-import platform
 from pathlib import Path
 from typing import Tuple
 
@@ -16,8 +15,6 @@ class AIClientBindings:
     OpenAI = None
     APIConnectionError = None
     APITimeoutError = None
-    RateLimitError = None
-    InternalServerError = None
     APIStatusError = None
 
     def load(self) -> None:
@@ -27,15 +24,11 @@ class AIClientBindings:
                 OpenAI,
                 APIConnectionError,
                 APITimeoutError,
-                RateLimitError,
-                InternalServerError,
                 APIStatusError,
             )
             self.OpenAI = OpenAI
             self.APIConnectionError = APIConnectionError
             self.APITimeoutError = APITimeoutError
-            self.RateLimitError = RateLimitError
-            self.InternalServerError = InternalServerError
             self.APIStatusError = APIStatusError
         except ImportError:
             raise DependencyError(
@@ -48,8 +41,7 @@ class AIClientBindings:
         """可重试的 openai 异常元组，未加载时抛 DependencyError。"""
         if self.APIConnectionError is None:
             raise DependencyError("openai 依赖未加载，请先调用 ensure_dependencies()")
-        return (self.APIConnectionError, self.APITimeoutError,
-                self.RateLimitError, self.InternalServerError)
+        return (self.APIConnectionError, self.APITimeoutError)
 
 
 class FFmpegTools:
@@ -75,34 +67,34 @@ ffmpeg_tools = FFmpegTools()
 
 def find_tool(name: str) -> str:
     """定位可执行文件：脚本目录 ffmpeg/ → PATH → 常见安装路径。"""
-    ext = ".exe" if platform.system() == "Windows" else ""
-    local = Path(__file__).parent.parent / "ffmpeg" / (name + ext)
+    exe = name + ".exe"
+    local = Path(__file__).parent.parent / "ffmpeg" / exe
     if local.exists():
         return str(local)
     found = shutil.which(name)
     if found:
         return found
-    if platform.system() == "Windows":
-        # WinGet portable 包归档布局（Gyan.FFmpeg）
-        winget_packages = Path(os.environ.get("LOCALAPPDATA", "")) / "Microsoft" / "WinGet" / "Packages"
+    local_app = os.environ.get("LOCALAPPDATA", "")
+    if local_app:
+        winget_packages = Path(local_app) / "Microsoft" / "WinGet" / "Packages"
         for pkg in winget_packages.glob("Gyan.FFmpeg*"):
-            for p in pkg.rglob(name + ext):
+            for p in pkg.rglob(exe):
                 return str(p)
-        for base in (
-            r"C:\ffmpeg\bin",
-            r"C:\Program Files\ffmpeg\bin",
-            r"C:\Program Files (x86)\ffmpeg\bin",
-        ):
-            p = Path(base) / (name + ext)
+    for base in (
+        r"C:\ffmpeg\bin",
+        r"C:\Program Files\ffmpeg\bin",
+        r"C:\Program Files (x86)\ffmpeg\bin",
+    ):
+        p = Path(base) / exe
+        if p.exists():
+            return str(p)
+    for user_base in os.environ.get("LOCALAPPDATA", ""), os.environ.get("ProgramFiles", ""):
+        if not user_base:
+            continue
+        for sub in ("ffmpeg", "Gyan.FFmpeg", "Gyan.FFmpeg.Shared"):
+            p = Path(user_base) / sub / "bin" / exe
             if p.exists():
                 return str(p)
-        for user_base in os.environ.get("LOCALAPPDATA", ""), os.environ.get("ProgramFiles", ""):
-            if not user_base:
-                continue
-            for sub in ("ffmpeg", "Gyan.FFmpeg", "Gyan.FFmpeg.Shared"):
-                p = Path(user_base) / sub / "bin" / (name + ext)
-                if p.exists():
-                    return str(p)
     return ""
 
 

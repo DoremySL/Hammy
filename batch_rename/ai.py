@@ -10,6 +10,7 @@ from .env import logger
 from .dependencies import bindings, DependencyError
 from .config import Config, OpenAIClient
 from .types import Frame
+from .utils import THUMB_TIME_RE, norm_language
 
 
 # ── AI 上下文溢出错误检测关键词 ──
@@ -130,7 +131,7 @@ class AnalyzeResult(NamedTuple):
     tags: List[str]
     retries: int
     err_msg: str
-    # error_kind: "" 成功 / format / empty / api / server / retryable / cancel / other
+    # error_kind: "" 成功 / format / empty / api / retryable / cancel / other
     error_kind: str = ""
     thumb_time: str = ""
     raw: str = ""
@@ -146,15 +147,12 @@ def _fmt_hms(seconds: float) -> str:
     return f"{h:02d}:{m:02d}:{s:02d}"
 
 
-_THUMB_TIME_RE = re.compile(r"\d{1,3}:\d{2}:\d{2}")
-
-
 def _build_messages(frames: List[Frame], config: Config, video_path: str,
                     duration: float, container_title: str = "",
                     extra_meta: str = "", recall_section: str = "") -> list:
     """构建 API 请求消息；recall_section 为首轮注入的字面召回标签段落（无命中传空）。"""
     vid_name = Path(video_path).name
-    en = config.prompt_language.lower() == "en"
+    en = norm_language(config.prompt_language) == "en"
     dur_str = _fmt_hms(duration) if duration > 0 else ("Unknown" if en else "未知")
     if en:
         meta_parts = [f"- Original filename: {vid_name}", f"- Video duration: {dur_str}"]
@@ -256,19 +254,21 @@ def _call_and_parse(client: OpenAIClient, model: str, messages: list,
         kwargs["response_format"] = {"type": "json_object"}
 
     box: dict = {}
+    done = threading.Event()
 
     def _do_call():
         try:
             box["resp"] = client.chat.completions.create(**kwargs)
         except Exception as e:
             box["err"] = e
+        finally:
+            done.set()
 
     t = threading.Thread(target=_do_call, daemon=True)
     t.start()
-    while t.is_alive():
-        if stop_event.wait(0.2):
+    while not done.wait(0.05):
+        if stop_event.is_set():
             return AnalyzeResult("", "", [], 0, "已取消", "cancel")
-        t.join(timeout=0.2)
     if "err" in box:
         raise box["err"]
     resp = box.get("resp")
@@ -281,7 +281,7 @@ def _call_and_parse(client: OpenAIClient, model: str, messages: list,
     plot = str(_get_ci(data, "plot") or "").strip()
     tags = _clean_tags(_get_ci(data, "tags") or [])
     thumb_time = str(_get_ci(data, "thumb_time") or "").strip()
-    if not _THUMB_TIME_RE.fullmatch(thumb_time):
+    if not THUMB_TIME_RE.fullmatch(thumb_time):
         thumb_time = ""
     if not title:
         raise AITitleEmptyError("AI 返回的 title 为空")
@@ -354,7 +354,7 @@ def _handle_retryable_error(e: Exception, attempt: int, max_attempts: int,
         return AnalyzeResult("", "", [], attempt, f"API错误: {e}", "api")
 
     logger.warning(f"{_KIND_PREFIX[kind]} ({label}): {e}")
-    if stop_event.wait(_backoff_secs(e, attempt)):
+    if attempt + 1 < max_attempts and stop_event.wait(_backoff_secs(e, attempt)):
         return AnalyzeResult("", "", [], attempt, "已取消", "cancel")
     return None
 
@@ -409,7 +409,7 @@ def _refine_round(client: OpenAIClient, model: str, messages: list,
     keywords = [it["keyword"] for it in candidates]
 
     # frame_time_tags==2 时提示词模板才含 thumb_time 字段
-    language = "en" if config.prompt_language.lower() == "en" else "zh"
+    language = norm_language(config.prompt_language)
     thumb_line = _REFINE_THUMB[language] if config.frame_time_tags == 2 else ""
     instruction = _REFINE_INSTRUCTION[language]
     tail = _REFINE_TAIL[language]
@@ -442,7 +442,7 @@ def _refine_round(client: OpenAIClient, model: str, messages: list,
             return result._replace(recalled=len(candidates), recalled_keywords=keywords)
     if refined is not None and refined.error_kind == "cancel":
         return refined
-    if refined is None or not refined.title:
+    if refined is None:
         return result._replace(recalled=len(candidates), recalled_keywords=keywords)
 
     return AnalyzeResult(refined.title, refined.plot, refined.tags, result.retries, "",

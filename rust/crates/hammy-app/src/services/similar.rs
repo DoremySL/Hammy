@@ -117,7 +117,7 @@ impl Meta {
     }
 
     fn scan_meta(&self) -> ScanMeta {
-        ScanMeta::new(&self.resolution, &self.codec, self.size)
+        ScanMeta::new(&self.resolution, &self.codec, self.size, self.duration)
     }
 }
 
@@ -157,13 +157,19 @@ fn scan_inner(
     runner: Arc<dyn FrameRunner + Send + Sync>,
     stop: &Arc<AtomicCancel>,
 ) -> Result<Value, String> {
-    let paths = discovery::processable_videos();
+    let paths = discovery::collect_all();
     let done = discovery::processed_paths();
 
     // 并行探针（保持输入序）
     let infos = parallel_map(&paths, PROBE_POOL_WORKERS, |p| {
+        if stop.is_cancelled() {
+            return Ok(json!({}));
+        }
         Ok(discovery::probe_video(p))
     })?;
+    if stop.is_cancelled() {
+        return Ok(json!({"groups": []}));
+    }
     // Python: discovery.prune_probe_cache(paths) 无 try 包裹（落盘失败上抛）
     discovery::prune_probe_cache(&paths).map_err(|e| e.to_string())?;
 
@@ -257,6 +263,10 @@ fn scan_inner(
     .map(|(v, p)| (p.clone(), v))
     .collect();
 
+    if stop.is_cancelled() {
+        return Ok(json!({"groups": []}));
+    }
+
     let seg1 = |fd: &BTreeMap<usize, Vec<FrameHash>>| -> Vec<FrameHash> {
         // Python `fd.get(PHASE1_WINDOW) or fd.get(0) or []`：空列表也回落
         fd.get(&PHASE1_WINDOW)
@@ -313,13 +323,12 @@ fn scan_inner(
         .collect();
         let windows_by_path: HashMap<&str, Vec<Vec<FrameHash>>> = fpsf
             .iter()
-            .map(|(p, m)| {
-                (
-                    p.as_str(),
-                    m.values().filter(|v| !v.is_empty()).cloned().collect(),
-                )
-            })
+            .map(|(p, m)| (p.as_str(), m.values().cloned().collect()))
             .collect();
+
+        if stop.is_cancelled() {
+            return Ok(json!({"groups": []}));
+        }
 
         for (a, b) in &pairs {
             if !surv.contains(a) || !surv.contains(b) {
@@ -475,7 +484,7 @@ impl FpCache<'_> {
             .filter(|i| have.get(i).map(|v| v.is_empty()).unwrap_or(true))
             .copied()
             .collect();
-        if !miss.is_empty() {
+        if !miss.is_empty() && !self.stop.is_cancelled() {
             // 慢速抽帧在互斥区外（parallel_map 的关键并行段）
             let frames = fingerprint_windows(
                 self.runner.as_ref(),
@@ -486,6 +495,9 @@ impl FpCache<'_> {
                 self.mode_cfg,
             )
             .map_err(|e| e.to_string())?;
+            if self.stop.is_cancelled() {
+                return Ok(BTreeMap::new());
+            }
             // 短临界区：会话合并 + 待写回登记（键互不相交，无写冲突）
             let mut live = self.live.lock().unwrap_or_else(|e| e.into_inner());
             live.session
@@ -573,10 +585,7 @@ fn finalize(
                 .get(p)
                 .filter(|m| !m.is_empty())
                 .or_else(|| fps1.get(p).filter(|m| !m.is_empty()))?;
-            Some((
-                p.clone(),
-                m.values().filter(|v| !v.is_empty()).cloned().collect(),
-            ))
+            Some((p.clone(), m.values().cloned().collect()))
         })
         .collect();
     let scan_metas: HashMap<String, ScanMeta> = metas

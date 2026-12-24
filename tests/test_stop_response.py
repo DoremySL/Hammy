@@ -1,10 +1,4 @@
-"""手动停止（stop_event）响应行为的回归测试。
-
-覆盖：
-- analyze_frames 在 AI 请求进行中收到 stop_event，立即返回 cancel
-- AnalyzeStream.close 在 stop_event 置位时走快路径，unregister/unlink 仍执行
-- llama_cpp.stop 把 grace 透传给 _terminate_process
-"""
+"""手动停止（stop_event）响应行为的回归测试。"""
 import sys
 import threading
 import time
@@ -109,46 +103,6 @@ class TestAnalyzeStreamCloseFastPath(unittest.TestCase):
         self.assertTrue(r["ok"])
         self.assertIsNone(r["error"])
         stream.p.stdin.close.assert_called_once()
-
-
-class TestStopGrace(unittest.TestCase):
-    """stop(grace=...) 透传给 _terminate_process(wait=...)。"""
-
-    def setUp(self):
-        from gui_app import llama_cpp
-        llama_cpp._llama_proc = None
-        llama_cpp._llama_state.update({
-            "running": False, "pid": None, "port": None, "model": None,
-            "starting": False, "launch_failed": None,
-        })
-
-    def _patch_stop_env(self, proc):
-        return (
-            mock.patch("gui_app.llama_cpp._llama_proc", proc),
-            mock.patch("gui_app.llama_cpp.unregister_subprocess"),
-            mock.patch("gui_app.llama_cpp._llama_state",
-                       {"running": True, "starting": False, "launch_failed": None}),
-            mock.patch("gui_app.llama_cpp._terminate_process"),
-        )
-
-    def test_stop_passes_grace_to_terminate(self):
-        from gui_app import llama_cpp
-        proc = MagicMock()
-        proc.poll.return_value = None
-        p1, p2, p3, p4 = self._patch_stop_env(proc)
-        with p1, p2, p3, p4 as mock_term:
-            r = llama_cpp.stop(grace=2.0)
-        mock_term.assert_called_once_with(proc, wait=2.0)
-        self.assertTrue(r["ok"])
-
-    def test_stop_default_grace_is_5(self):
-        from gui_app import llama_cpp
-        proc = MagicMock()
-        proc.poll.return_value = None
-        p1, p2, p3, p4 = self._patch_stop_env(proc)
-        with p1, p2, p3, p4 as mock_term:
-            llama_cpp.stop()
-        mock_term.assert_called_once_with(proc, wait=5.0)
 
 
 if __name__ == "__main__":

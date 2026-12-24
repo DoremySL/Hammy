@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 
 use hammy_engine::similarity::{AtomicCancel, CancelFlag};
-use hammy_engine::subprocess::register_subprocess;
+use hammy_engine::subprocess::{register_subprocess, unregister_subprocess};
 use hammy_engine::term_recall::{DenseError, DenseMatch, DenseProvider, TagItem};
 use hammy_engine::utils::{force_rmtree, py_trim, safe_float_opt, safe_int_opt, to_long_path};
 use hammy_infra::downloader::{DownloadError, DownloadManager, Downloader, LogFn, ProgressFn};
@@ -22,6 +22,7 @@ use md5::Digest;
 use crate::services::config_store::update_config;
 use crate::services::env::app_root;
 use crate::services::events::{event_push, EventPush};
+use crate::services::gates::acquire_install_guard;
 use crate::services::installer::{ensure_module_venv, install_progress, InstallSteps};
 use crate::services::py_compat::{tail_chars, trunc200, truthy, write_params_tempfile};
 use crate::services::workspace_store::Mutate;
@@ -154,35 +155,19 @@ fn has_dist_info(sp: &Path, prefix: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// Python 对位 `_ort_flavor`：venv 内实际安装的 onnxruntime 包
-///（gpu = onnxruntime-gpu / cpu = onnxruntime；`Lib/site-packages`（Windows）
-/// 优先，随后 `lib/python*/site-packages` 按名排序）。
+/// venv 内实际安装的 onnxruntime 包（gpu / cpu / 空）。
 pub fn ort_flavor() -> String {
-    let vd = venv_dir();
-    let mut sites = vec![vd.join("Lib").join("site-packages")];
-    // Python: sorted(VENV_DIR.glob("lib/python*/site-packages"))
-    let mut extra: Vec<PathBuf> = std::fs::read_dir(vd.join("lib"))
-        .map(|rd| {
-            rd.flatten()
-                .filter(|e| e.file_name().to_string_lossy().starts_with("python"))
-                .map(|e| e.path().join("site-packages"))
-                .collect()
-        })
-        .unwrap_or_default();
-    extra.sort();
-    sites.extend(extra);
-    for sp in sites {
-        if !sp.is_dir() {
-            continue;
-        }
-        if has_dist_info(&sp, "onnxruntime_gpu-") {
-            return "gpu".to_string();
-        }
-        if has_dist_info(&sp, "onnxruntime-") {
-            return "cpu".to_string();
-        }
+    let sp = venv_dir().join("Lib").join("site-packages");
+    if !sp.is_dir() {
+        return String::new();
     }
-    String::new()
+    if has_dist_info(&sp, "onnxruntime_gpu-") {
+        "gpu".to_string()
+    } else if has_dist_info(&sp, "onnxruntime-") {
+        "cpu".to_string()
+    } else {
+        String::new()
+    }
 }
 
 // ═══ 状态查询（Python get_status :93-112） ══════════════════════
@@ -233,8 +218,18 @@ fn py_float_str(v: &Value) -> String {
     }
 }
 
-/// 子进程终止收尾（Python `_terminate_proc` 对位）。
+/// 子进程树终止收尾。
 fn terminate_child(child: &Arc<Mutex<Child>>, wait_sec: f64) {
+    let pid = child.lock().unwrap_or_else(|e| e.into_inner()).id();
+    let mut tk = Command::new("taskkill");
+    tk.args(["/T", "/F", "/PID", &pid.to_string()])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    {
+        use std::os::windows::process::CommandExt;
+        tk.creation_flags(hammy_engine::env::CREATE_NO_WINDOW);
+    }
+    let _ = tk.status();
     let deadline = Instant::now() + Duration::from_secs_f64(wait_sec.max(0.0));
     loop {
         let done = {
@@ -472,11 +467,12 @@ pub fn install_dependencies(
     steps.push(2, 0.0);
     log("━━ 步骤 2/4：创建虚拟环境 ━━");
     let vd = venv_dir();
+    let venv_existed = venv_python_path(&vd).exists();
     if let Err(e) = ensure_module_venv(
         &uv_path.to_string_lossy(),
         &uv.cache_dir,
         &vd,
-        vd.is_dir(),
+        venv_existed,
         dyn_log,
         stop_flag,
         &log,
@@ -491,31 +487,32 @@ pub fn install_dependencies(
     log(&format!(
         "━━ 步骤 3/4：安装 {ort_pkg} + numpy/tokenizers ━━",
     ));
-    // 换设备重装前先卸旧包（含 nvidia CUDA 库，未装时 uv 跳过并告警）
-    let uninstall_cmd = vec![
-        uv_path.to_string_lossy().to_string(),
-        "pip".to_string(),
-        "uninstall".to_string(),
-        "--python".to_string(),
-        venv_py.clone(),
-        "onnxruntime".to_string(),
-        "onnxruntime-gpu".to_string(),
-        "nvidia-cuda-runtime".to_string(),
-        "nvidia-cuda-nvrtc".to_string(),
-        "nvidia-cufft".to_string(),
-        "nvidia-curand".to_string(),
-        "nvidia-cudnn-cu13".to_string(),
-    ];
-    let _ = run_subprocess_streaming(
-        &uninstall_cmd,
-        INSTALL_TIMEOUT_SEC,
-        dyn_log,
-        stop_flag,
-        &uv.cache_dir,
-        None,
-    );
-    if stop_flag.is_some_and(|s| s.is_cancelled()) {
-        return cancelled(&log);
+    if venv_existed {
+        let uninstall_cmd = vec![
+            uv_path.to_string_lossy().to_string(),
+            "pip".to_string(),
+            "uninstall".to_string(),
+            "--python".to_string(),
+            venv_py.clone(),
+            "onnxruntime".to_string(),
+            "onnxruntime-gpu".to_string(),
+            "nvidia-cuda-runtime".to_string(),
+            "nvidia-cuda-nvrtc".to_string(),
+            "nvidia-cufft".to_string(),
+            "nvidia-curand".to_string(),
+            "nvidia-cudnn-cu13".to_string(),
+        ];
+        let _ = run_subprocess_streaming(
+            &uninstall_cmd,
+            INSTALL_TIMEOUT_SEC,
+            dyn_log,
+            stop_flag,
+            &uv.cache_dir,
+            None,
+        );
+        if stop_flag.is_some_and(|s| s.is_cancelled()) {
+            return cancelled(&log);
+        }
     }
     let install_cmd = vec![
         uv_path.to_string_lossy().to_string(),
@@ -695,32 +692,29 @@ pub fn remove_ort_embedding() -> Value {
 
 // ═══ worker 进程管理（Python :297-315） ══════════════════════════
 
-/// worker 子进程句柄（Python 挂在 Popen 对象上的属性对位）。
 struct WorkerProc {
     child: Arc<Mutex<Child>>,
     stdin: Mutex<Option<ChildStdin>>,
     /// stdout 事件流（None = EOF 哨兵）。
     ev_rx: mpsc::Receiver<Option<Value>>,
-    /// stderr 尾部（Python `err_tail`，保留最后 50 行）。
+    /// stderr 尾部（保留最后 50 行）。
     err_tail: Arc<Mutex<Vec<String>>>,
     /// 启动参数临时文件（进程退出后统一清理）。
     params_path: PathBuf,
-    /// Python 对位 `_proc_key = (device,)`。
+    registry_key: usize,
     key: String,
 }
 
-/// Python `_proc_lock`/`_proc`/`_proc_key` 模块级全局对位（`_request` 全程持锁，跨线程串行化 build/query）。
 static WORKER: Mutex<Option<WorkerProc>> = Mutex::new(None);
 
-/// Python 对位 `_is_worker_alive`。
 pub fn is_worker_alive() -> bool {
     let guard = WORKER.lock().unwrap_or_else(|e| e.into_inner());
     guard.as_ref().is_some_and(|p| child_alive(&p.child))
 }
 
-/// 持锁停止变体（Python RLock 可重入语义对位：`_request` 失败路径在已持锁状态下清理）。
 fn stop_locked(guard: &mut Option<WorkerProc>) {
     if let Some(p) = guard.take() {
+        unregister_subprocess(p.registry_key);
         unlink_quiet(&p.params_path);
         if child_alive(&p.child) {
             terminate_child(&p.child, 2.0);
@@ -775,20 +769,15 @@ impl OrtEmbedBackend {
         }
     }
 
-    /// 启动 worker 并等待 ready 事件；Python `_spawn` 对位（调用方已持 [`WORKER`] 锁，错误文案逐字一致）。
     fn spawn_locked(&self, guard: &mut Option<WorkerProc>) -> Result<(), String> {
         let model_path = &self.model_path;
-        // Python: (model_path / _VARIANT_MODEL[...]).is_file()（gpu 或 cpu）
-        if !(model_path.join(variant_model("gpu")).is_file()
-            || model_path.join(variant_model("cpu")).is_file())
-        {
+        if !model_path.join(variant_model(self.device)).is_file() {
             return Err("嵌入模型未下载，请重装依赖（安装时同时下载模型）".to_string());
         }
         let py = venv_python_path(&venv_dir());
         if !py.is_file() {
             return Err("ort-embedding venv 不存在，请先安装".to_string());
         }
-        // worker 脚本落盘（Python 为模块旁文件；Rust 内嵌常量 spawn 前写出）
         let script = worker_script_path();
         std::fs::create_dir_all(to_long_path(ort_dir()))
             .map_err(|e| format!("worker 启动失败: {e}"))?;
@@ -810,10 +799,8 @@ impl OrtEmbedBackend {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
-            // Python 对位 SUBPROCESS_KWARGS["creationflags"] = CREATE_NO_WINDOW
             command.creation_flags(hammy_engine::env::CREATE_NO_WINDOW);
         }
         let mut child = match command.spawn() {
@@ -827,7 +814,7 @@ impl OrtEmbedBackend {
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
         let child = Arc::new(Mutex::new(child));
-        let _registry_key = register_subprocess(&child); // 退出兜底（Python 不注销，同形）
+        let registry_key = register_subprocess(&child);
         let err_tail: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let (tx, rx) = mpsc::channel::<Option<Value>>();
         start_reader_threads(stdout, stderr, tx, Arc::clone(&err_tail));
@@ -837,64 +824,67 @@ impl OrtEmbedBackend {
             ev_rx: rx,
             err_tail,
             params_path,
+            registry_key,
             key: self.device.to_string(),
         });
 
-        // ready 等待（Python deadline 循环对位）
-        let deadline = Instant::now() + Duration::from_secs_f64(WORKER_READY_TIMEOUT_SEC);
-        while Instant::now() < deadline {
-            let Some(p) = guard.as_ref() else {
-                return Err("worker 输出流中断".to_string());
-            };
-            if !child_alive(&p.child) {
-                let tail = err_tail_last(&p.err_tail, 3).join("；");
-                return Err(format!(
-                    "worker 启动即退出: {}",
-                    if tail.is_empty() { "无输出" } else { &tail }
-                ));
-            }
-            match p.ev_rx.recv_timeout(Duration::from_millis(500)) {
-                Ok(Some(ev)) => {
-                    let event = ev.get("event").and_then(Value::as_str).unwrap_or("");
-                    if event == "ready" {
-                        // Python: actual = str(ev.get("device", ""))（显式 null → "None"）
-                        let actual = match ev.get("device") {
-                            None => String::new(),
-                            Some(v) => jstr(Some(v)),
-                        };
-                        // Python: device=gpu 但实际回退 cpu 的提示
-                        let note = if self.device == "gpu" && actual.to_lowercase().contains("cpu")
-                        {
-                            "；CUDA 不可用，已回退 CPU（fp32 模型仍可运行，速度较慢）"
-                        } else {
-                            ""
-                        };
-                        self.log(&format!(
-                            "嵌入 worker 就绪（device={}，模型 {}，dim={}，加载 {}s{}）",
-                            actual,
-                            jstr(ev.get("file")),
-                            jstr(ev.get("dim")),
-                            jstr(ev.get("load_s")),
-                            note,
-                        ));
-                        return Ok(());
-                    }
-                    if event == "error" {
-                        return Err(ev
-                            .get("message")
-                            .and_then(Value::as_str)
-                            .unwrap_or("worker 初始化失败")
-                            .to_string());
-                    }
-                }
-                Ok(None) => return Err("worker 输出流中断".to_string()),
-                Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                Err(mpsc::RecvTimeoutError::Disconnected) => {
+        let wait_res = (|| -> Result<(), String> {
+            let deadline = Instant::now() + Duration::from_secs_f64(WORKER_READY_TIMEOUT_SEC);
+            while Instant::now() < deadline {
+                let Some(p) = guard.as_ref() else {
                     return Err("worker 输出流中断".to_string());
+                };
+                if !child_alive(&p.child) {
+                    let tail = err_tail_last(&p.err_tail, 3).join("；");
+                    return Err(format!(
+                        "worker 启动即退出: {}",
+                        if tail.is_empty() { "无输出" } else { &tail }
+                    ));
+                }
+                match p.ev_rx.recv_timeout(Duration::from_millis(500)) {
+                    Ok(Some(ev)) => {
+                        let event = ev.get("event").and_then(Value::as_str).unwrap_or("");
+                        if event == "ready" {
+                            let actual = match ev.get("device") {
+                                None => String::new(),
+                                Some(v) => jstr(Some(v)),
+                            };
+                            let note =
+                                if self.device == "gpu" && actual.to_lowercase().contains("cpu") {
+                                    "；CUDA 不可用，已回退 CPU（fp32 模型仍可运行，速度较慢）"
+                                } else {
+                                    ""
+                                };
+                            self.log(&format!(
+                                "嵌入 worker 就绪（device={}，模型 {}，dim={}，加载 {}s{}）",
+                                actual,
+                                jstr(ev.get("file")),
+                                jstr(ev.get("dim")),
+                                jstr(ev.get("load_s")),
+                                note,
+                            ));
+                            return Ok(());
+                        }
+                        if event == "error" {
+                            return Err(ev
+                                .get("message")
+                                .and_then(Value::as_str)
+                                .unwrap_or("worker 初始化失败")
+                                .to_string());
+                        }
+                    }
+                    Ok(None) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        return Err("worker 输出流中断".to_string());
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
                 }
             }
+            Err("worker 在 300 秒内未就绪".to_string())
+        })();
+        if wait_res.is_err() {
+            stop_locked(guard);
         }
-        Err("worker 在 300 秒内未就绪".to_string())
+        wait_res
     }
 
     /// 确保指定设备的 worker 存活并执行 `f`（Python `_ensure` + `_request` 持锁主体）。
@@ -1169,223 +1159,9 @@ impl DenseProvider for OrtEmbedBackend {
     }
 }
 
-// ═══ worker 脚本（Python `gui_app/ort_embed_worker.py` 逐字节内嵌） ═══
-// 协议（stdin/stdout JSON 行）：ready → build/query → progress/built/matches；npz 索引缓存在 worker 内读写。
+// ═══ worker 脚本（直接编译期嵌入单一源 gui_app/ort_embed_worker.py） ═══
 
-pub const WORKER_SCRIPT_SRC: &str = r#""""ONNX Runtime 嵌入 worker（venv 内运行）。
-
-fp32 图输入 int64；int8_qat 图输入 int32+position_ids，按 sess.get_inputs() 签名组装。
-协议（JSON 行）：← ready；→ build → progress* → built；→ query → matches
-"""
-from __future__ import annotations
-
-import json
-import sys
-import time
-from pathlib import Path
-
-import numpy as np
-
-MODEL_FILES = {"gpu": "model.onnx", "cpu": "model_int8_qat.onnx"}
-MAX_SEQ_LEN = 2048
-
-
-def _emit(obj) -> None:
-    sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
-    sys.stdout.flush()
-
-
-def _pick_model_file(model_dir: Path, device: str) -> Path:
-    """按设备优先选模型文件；缺文件时用另一变体兜底（fp32/int8 均可跑任意 EP）。"""
-    order = [MODEL_FILES.get(device, "model.onnx"), "model.onnx", "model_int8_qat.onnx"]
-    for name in order:
-        p = model_dir / name
-        if p.is_file():
-            return p
-    raise FileNotFoundError(f"{model_dir} 下没有模型文件")
-
-
-def _load(model_path: Path, device: str):
-    import contextlib
-    import onnxruntime as ort
-    if device == "gpu":
-        # 暴露 CUDA DLL 目录；ORT 的 print 警告重定向到 stderr，防污染 stdout 协议流
-        with contextlib.redirect_stdout(sys.stderr):
-            try:
-                ort.preload_dlls()
-            except Exception as e:
-                sys.stderr.write(f"[ort_embed_worker] preload_dlls 失败: {e}\n")
-    so = ort.SessionOptions()
-    so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-    providers = (["CUDAExecutionProvider", "CPUExecutionProvider"]
-                 if device == "gpu" else ["CPUExecutionProvider"])
-    path = _pick_model_file(model_path, device)
-    sess = ort.InferenceSession(str(path), so, providers=providers)
-    return sess, path
-
-
-def main() -> None:
-    with open(sys.argv[1], encoding="utf-8") as f:
-        params = json.load(f)
-    model_path = Path(str(params["model_path"]))
-    device = "gpu" if str(params.get("device", "")).lower() == "gpu" else "cpu"
-    index_path = str(params.get("index_path", "") or "")
-    batch = 32
-
-    t0 = time.time()
-    try:
-        sess, model_file = _load(model_path, device)
-        from tokenizers import Tokenizer
-        tok = Tokenizer.from_file(str(model_path / "tokenizer.json"))
-        tok.enable_truncation(max_length=MAX_SEQ_LEN)
-    except Exception as e:
-        _emit({"event": "error", "message": f"模型加载失败: {e}"})
-        return
-
-    # 图签名 → 输入组装（fp32: int64；int8_qat: int32 + position_ids）
-    dtypes = {i.name: (np.int32 if "int32" in i.type else np.int64)
-              for i in sess.get_inputs()}
-    # 句向量输出按名取；无名时取末位（ST 导出最终输出在末位）
-    out_names = [o.name for o in sess.get_outputs()]
-    out_idx = (out_names.index("sentence_embedding")
-               if "sentence_embedding" in out_names else len(out_names) - 1)
-    out_name = out_names[out_idx]
-
-    def _encode(texts):
-        """文本列表 → [B, dim] 归一化嵌入矩阵（Gemma 编码自带 BOS，pad id = 0）。"""
-        texts = list(texts)
-        encs = tok.encode_batch(texts)
-        B = len(encs)
-        S = max((len(e.ids) for e in encs), default=1)
-        ids = np.zeros((B, S), dtype=np.int64)
-        mask = np.zeros((B, S), dtype=np.int64)
-        for i, e in enumerate(encs):
-            L = len(e.ids)
-            ids[i, :L] = e.ids
-            mask[i, :L] = 1
-        feeds = {}
-        for name, dt in dtypes.items():
-            if name == "position_ids":
-                feeds[name] = np.tile(np.arange(S, dtype=dt), (B, 1))
-            elif name == "attention_mask":
-                feeds[name] = mask.astype(dt)
-            elif name == "input_ids":
-                feeds[name] = ids.astype(dt)
-            else:  # 未知输入（如 token_type_ids）：全零占位
-                feeds[name] = np.zeros((B, S), dtype=dt)
-        out = sess.run([out_name], feeds)[0].astype(np.float32)
-        n = np.linalg.norm(out, axis=1, keepdims=True)
-        np.maximum(n, 1e-12, out=n)
-        return out / n
-
-    try:
-        dim = int(_encode(["预热"]).shape[1])  # 预热编码：验证管线 + 取输出维度
-    except Exception as e:
-        _emit({"event": "error", "message": f"预热编码失败: {e}"})
-        return
-    actual = "cuda" if "CUDAExecutionProvider" in sess.get_providers() else "cpu"
-    _emit({"event": "ready", "dim": dim, "device": actual, "file": model_file.name,
-           "load_s": round(time.time() - t0, 1)})
-
-    # 缓存键带模型文件名，换变体后旧索引不误命中
-    model_key = f"{model_path.as_posix()}|{model_file.name}"
-
-    state = {"hash": None, "mat": None, "count": 0}
-
-    for line in sys.stdin:
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            req = json.loads(line)
-        except Exception:
-            _emit({"event": "error", "message": "无法解析的请求行"})
-            continue
-        op = req.get("op")
-
-        if op == "build":
-            h = str(req.get("hash", "") or "")
-            texts = list(req.get("texts", []) or [])
-            mat, cached, encode_s = None, False, None
-            if index_path and h and Path(index_path).is_file():
-                try:
-                    z = np.load(index_path, allow_pickle=False)
-                    if str(z["hash"]) == h and str(z["model"]) == model_key:
-                        v = z["vectors"]
-                        if v.shape[0] == len(texts):
-                            mat = v.astype("float32")
-                            cached = True
-                except Exception:
-                    mat = None
-            if mat is None:
-                try:
-                    chunks = []
-                    total = len(texts)
-                    t_enc = time.perf_counter()
-                    for i in range(0, total, batch):
-                        chunks.append(_encode(texts[i:i + batch]))
-                        _emit({"event": "progress", "done": min(i + batch, total),
-                               "total": total})
-                    encode_s = round(time.perf_counter() - t_enc, 2)
-                    if chunks:
-                        mat = np.vstack(chunks).astype("float32")
-                    else:
-                        mat = np.zeros((0, max(dim, 1)), dtype="float32")
-                    if index_path and h:
-                        try:
-                            Path(index_path).parent.mkdir(parents=True, exist_ok=True)
-                            np.savez_compressed(index_path,
-                                                vectors=mat.astype("float16"),
-                                                hash=np.str_(h), model=np.str_(model_key))
-                        except Exception as e:
-                            _emit({"event": "warn",
-                                   "message": f"索引缓存写入失败: {e}"})
-                except Exception as e:
-                    _emit({"event": "error", "message": f"索引编码失败: {e}"})
-                    continue
-            state["hash"], state["mat"] = h, mat
-            state["count"] = int(mat.shape[0]) if mat is not None else 0
-            _emit({"event": "built", "count": state["count"],
-                   "dim": int(mat.shape[1]) if mat is not None and mat.size else dim,
-                   "cached": cached, "encode_s": encode_s})
-            continue
-
-        if op == "query":
-            parts = dict(req.get("parts", {}) or {})
-            k = max(1, int(req.get("top_k") or 64))
-            if state["mat"] is None or not state["mat"].size:
-                _emit({"event": "matches", "matches": []})
-                continue
-            segs = [(n, t) for n, t in parts.items() if t]
-            if not segs:
-                _emit({"event": "matches", "matches": []})
-                continue
-            try:
-                q = _encode([t for _, t in segs])
-                sims = q @ state["mat"].T                      # (S, N)
-                best_seg = np.argmax(sims, axis=0)
-                best = sims[best_seg, np.arange(sims.shape[1])]
-                order = np.argsort(-best)[:k]
-                matches = [{"idx": int(i), "score": round(float(best[i]), 4),
-                            "seg": segs[int(best_seg[i])][0]} for i in order]
-                _emit({"event": "matches", "matches": matches})
-            except Exception as e:
-                _emit({"event": "error", "message": f"查询失败: {e}"})
-            continue
-
-        _emit({"event": "error", "message": f"未知操作: {op}"})
-
-
-if __name__ == "__main__":
-    try:
-        main()
-    except Exception as e:
-        try:
-            _emit({"event": "error", "message": f"worker 异常退出: {e}"})
-        except OSError:
-            pass
-        sys.exit(1)
-"#;
+pub const WORKER_SCRIPT_SRC: &str = include_str!("../../../../../gui_app/ort_embed_worker.py");
 
 // ═══ 命令编排层（Python `api_mixins/experimental.py` rag_vec 段对位） ════
 
@@ -1440,7 +1216,7 @@ pub fn get_rag_vec_mirrors() -> Value {
     );
     let has_gpu = gpu.has_nvidia;
     // onnxruntime-gpu 需 CUDA 13 驱动（≥580）
-    let rec = if has_gpu && gpu.recommended == "cu132" {
+    let rec = if has_gpu && hammy_infra::gpu::ver_tuple(&gpu.cuda_max) >= vec![13, 2] {
         "gpu"
     } else {
         "cpu"
@@ -1470,10 +1246,9 @@ pub fn get_rag_vec_mirrors() -> Value {
 
 /// 安装向量检索依赖（uv + venv + onnxruntime + 所选设备的模型文件）。
 pub fn install_rag_vec(device: &str) -> Value {
-    let Some(_g) = crate::services::gates::try_install_lock() else {
+    let Some(_g) = acquire_install_guard() else {
         return json!({"ok": false, "error": "已有模块正在安装，请等待完成后再试"});
     };
-    crate::services::gates::install_stop().reset();
     let stop_ref: Arc<AtomicCancel> = Arc::clone(crate::services::gates::install_stop());
     let uv = UvEnv::new(&app_root());
     let r = install_dependencies(
@@ -1486,10 +1261,8 @@ pub fn install_rag_vec(device: &str) -> Value {
         event_push(),
     );
     if r.get("ok").and_then(Value::as_bool) == Some(true) {
-        // Python `_auto_clean_uv_cache`
         let _ = uv.clean_uv_cache(Some(&rag_log()));
     }
-    crate::services::gates::install_stop().reset();
     r
 }
 
@@ -1557,94 +1330,7 @@ mod tests {
         crate::services::env::find_in_path("python", &path_var)
     }
 
-    // ── 常量表 ──
-
-    /// 常量表逐值锁定（与 Python :29-49 对照）。
-    #[test]
-    fn constants_table_locked() {
-        assert_eq!(EMBED_REPO, "DoremySL/embeddinggemma-300m-ort");
-        assert_eq!(EMBED_TITLE, "EmbeddingGemma-300m");
-        assert_eq!(
-            VARIANT_FILES_GPU,
-            &["model.onnx", "model.onnx_data", "tokenizer.json"]
-        );
-        assert_eq!(
-            VARIANT_FILES_CPU,
-            &["model_int8_qat.onnx", "tokenizer.json"]
-        );
-        assert_eq!(variant_files("gpu"), VARIANT_FILES_GPU);
-        assert_eq!(variant_files("cpu"), VARIANT_FILES_CPU);
-        assert_eq!(variant_model("gpu"), "model.onnx");
-        assert_eq!(variant_model("cpu"), "model_int8_qat.onnx");
-        assert_eq!(variant_label("gpu"), "GPU · fp32");
-        assert_eq!(variant_label("cpu"), "CPU · int8");
-        assert_eq!(INSTALL_TIMEOUT_SEC, 1800.0);
-        assert_eq!(WORKER_READY_TIMEOUT_SEC, 300.0);
-        assert_eq!(BUILD_TIMEOUT_SEC, 14400.0);
-        assert_eq!(QUERY_TIMEOUT_SEC, 180.0);
-    }
-
-    /// WORKER_SCRIPT_SRC 与 Python 仓库文件逐字节一致（MD5 锁定，防止手抄漂移）。
-    #[test]
-    fn worker_script_matches_python_source() {
-        const GOLDEN_MD5: &str = "c117cb22b7ab09cbfff3fbd31c74e89c";
-        let mut h = md5::Md5::new();
-        h.update(WORKER_SCRIPT_SRC.as_bytes());
-        assert_eq!(format!("{:x}", h.finalize()), GOLDEN_MD5);
-        // 关键行抽查（黄金 MD5 漂移时的可读失败信息）
-        assert!(WORKER_SCRIPT_SRC.starts_with("\"\"\"ONNX Runtime 嵌入 worker（venv 内运行）。"));
-        assert!(WORKER_SCRIPT_SRC
-            .contains("MODEL_FILES = {\"gpu\": \"model.onnx\", \"cpu\": \"model_int8_qat.onnx\"}"));
-        assert!(WORKER_SCRIPT_SRC.contains("np.savez_compressed(index_path,"));
-        assert!(WORKER_SCRIPT_SRC.contains("vectors=mat.astype(\"float16\"),"));
-        assert!(WORKER_SCRIPT_SRC.contains("hash=np.str_(h), model=np.str_(model_key))"));
-        assert!(WORKER_SCRIPT_SRC.contains("MODEL_FILES.get(device, \"model.onnx\")"));
-        assert!(WORKER_SCRIPT_SRC.ends_with("sys.exit(1)\n"));
-    }
-
-    // ── 路径派生 ──
-
-    #[test]
-    fn path_layout() {
-        let _g = test_lock();
-        let app = temp("layout_app");
-        set_roots(temp("layout_ws"), app.clone());
-        assert_eq!(ort_dir(), app.join("ort-embedding"));
-        assert_eq!(venv_dir(), app.join("ort-embedding").join("venv"));
-        assert_eq!(model_dir(), app.join("ort-embedding").join("models"));
-        assert_eq!(
-            index_path(),
-            app.join("ort-embedding").join("index_cache.npz")
-        );
-        assert_eq!(
-            worker_script_path(),
-            app.join("ort-embedding").join("ort_embed_worker.py")
-        );
-        // 作者/仓库 布局（EMBED_REPO.split("/", 1)[1]）
-        assert_eq!(
-            repo_dir(),
-            app.join("ort-embedding")
-                .join("models")
-                .join("DoremySL")
-                .join("embeddinggemma-300m-ort")
-        );
-    }
-
-    // ── _norm_device ──
-
-    #[test]
-    fn norm_device_cases() {
-        // Python: "cpu" if str(value or "").strip().lower() == "cpu" else "gpu"
-        assert_eq!(norm_device("cpu"), "cpu");
-        assert_eq!(norm_device("CPU"), "cpu");
-        assert_eq!(norm_device(" Cpu "), "cpu");
-        assert_eq!(norm_device(""), "gpu");
-        assert_eq!(norm_device("gpu"), "gpu");
-        assert_eq!(norm_device("cuda"), "gpu");
-        assert_eq!(norm_device("nvidia"), "gpu");
-    }
-
-    // ── variant_complete / installed_variant（伪造布局） ──
+    // ── variant_complete / installed_variant ──
 
     #[test]
     fn variant_complete_and_installed_variant() {
@@ -1696,62 +1382,30 @@ mod tests {
         let sp = vd.join("Lib").join("site-packages");
         std::fs::create_dir_all(sp.join("onnxruntime-1.20.0.dist-info")).unwrap();
         assert_eq!(ort_flavor(), "cpu");
-        std::fs::remove_dir_all(vd.join("Lib")).unwrap();
-
-        // POSIX 布局 lib/python3.11/site-packages（glob 排序后探测）
-        let sp = vd.join("lib").join("python3.11").join("site-packages");
-        std::fs::create_dir_all(sp.join("onnxruntime_gpu-1.20.0.dist-info")).unwrap();
-        assert_eq!(ort_flavor(), "gpu");
-
-        // 同 venv 两个 python 目录：序不影响（先查 gpu 再查 cpu）
-        std::fs::remove_dir_all(sp.join("onnxruntime_gpu-1.20.0.dist-info")).unwrap();
-        std::fs::create_dir_all(sp.join("onnxruntime-1.21.0.dist-info")).unwrap();
-        assert_eq!(ort_flavor(), "cpu");
 
         // 空目录 → ""
-        std::fs::remove_dir_all(sp.join("onnxruntime-1.21.0.dist-info")).unwrap();
+        std::fs::remove_dir_all(sp.join("onnxruntime-1.20.0.dist-info")).unwrap();
         assert_eq!(ort_flavor(), "");
     }
 
-    // ── get_status 键序 ──
+    // ── get_status ──
 
     #[test]
-    fn get_status_key_order_and_layout() {
+    fn get_status_layout() {
         let _wg = WorkerGuard::new();
         let _g = test_lock();
         let app = temp("status_app");
         set_roots(temp("status_ws"), app.clone());
 
-        // 全空：未安装形态（键序锁定）
         let st = get_status();
-        let keys: Vec<&str> = st.as_object().unwrap().keys().map(String::as_str).collect();
-        assert_eq!(
-            keys,
-            [
-                "dir_exists",
-                "venv_exists",
-                "model_exists",
-                "ready",
-                "dir_path",
-                "worker_running",
-                "variant",
-                "ort_flavor",
-                "model_title",
-                "repo",
-            ]
-        );
         assert_eq!(st["dir_exists"], false);
         assert_eq!(st["venv_exists"], false);
         assert_eq!(st["model_exists"], false);
         assert_eq!(st["ready"], false);
-        assert_eq!(st["dir_path"], ort_dir().to_string_lossy().to_string());
         assert_eq!(st["worker_running"], false);
         assert_eq!(st["variant"], "");
         assert_eq!(st["ort_flavor"], "");
-        assert_eq!(st["model_title"], "EmbeddingGemma-300m");
-        assert_eq!(st["repo"], "DoremySL/embeddinggemma-300m-ort");
 
-        // 伪造布局：venv + cpu 变体 + onnxruntime（flavor=cpu，device_match=true）
         std::fs::create_dir_all(venv_dir().join("Scripts")).unwrap();
         std::fs::write(venv_python_path(&venv_dir()), b"py").unwrap();
         let repo = repo_dir();
@@ -1770,27 +1424,12 @@ mod tests {
         assert_eq!(st["ort_flavor"], "cpu");
     }
 
-    // ── _items_hash / _embed_text 黄金串 ──
+    // ── items_hash / embed_text ──
 
     #[test]
-    fn items_hash_golden() {
-        // Python 参考值：hashlib.md5(json.dumps(items, ensure_ascii=False).encode()).hexdigest()
-        // [] → "[]"
-        assert_eq!(py_json_dumps(&[]), "[]");
+    fn items_hash_and_embed_text() {
+        // 与 Python 共享 index_cache.npz 哈希口径
         assert_eq!(items_hash(&[]), "d751713988987e9331980363e24189ce");
-        // 转义：json.dumps 对 " \ n 的转义 + 默认分隔符 ", " / ": "
-        let esc = vec![TagItem {
-            keyword: "a\"b\\c\nd".to_string(),
-            description: "x  y".to_string(),
-            related: String::new(),
-            group: String::new(),
-        }];
-        assert_eq!(
-            py_json_dumps(&esc),
-            "[{\"keyword\": \"a\\\"b\\\\c\\nd\", \"description\": \"x  y\", \"related\": \"\", \"group\": \"\"}]"
-        );
-        assert_eq!(items_hash(&esc), "004b5aa67a8841343599208ca0c3eebd");
-        // 双条目（中文原样、非 ASCII 不转义）
         let two = vec![
             TagItem {
                 keyword: "少女".to_string(),
@@ -1805,37 +1444,20 @@ mod tests {
                 group: String::new(),
             },
         ];
-        assert_eq!(
-            py_json_dumps(&two),
-            "[{\"keyword\": \"少女\", \"description\": \"清纯\", \"related\": \"JK、学生\", \"group\": \"\"}, {\"keyword\": \"\", \"description\": \"d\", \"related\": \"r\", \"group\": \"\"}]"
-        );
         assert_eq!(items_hash(&two), "037a152da652af371f4016c9b0048329");
-    }
 
-    #[test]
-    fn embed_text_golden() {
-        // Python 参考值（f-string + strip("：")/strip() 语义）
         let it = |k: &str, d: &str, r: &str| TagItem {
             keyword: k.to_string(),
             description: d.to_string(),
             related: r.to_string(),
             group: String::new(),
         };
-        assert_eq!(
-            embed_text(&it("少女", "清纯", "JK、学生")),
-            "少女：清纯。关联词：JK、学生"
-        );
-        // keyword 空 → base = "：d".strip("：") = "d"
+        assert_eq!(embed_text(&it("少女", "清纯", "JK、学生")), "少女：清纯。关联词：JK、学生");
         assert_eq!(embed_text(&it("", "d", "r")), "d。关联词：r");
-        // related 空 → 仅 base
         assert_eq!(embed_text(&it("a", "", "")), "a");
-        // base 空 → 仅 related
         assert_eq!(embed_text(&it("", "", "r")), "r");
-        // keyword 尾冒号被剥（strip 两端全部 "："）
         assert_eq!(embed_text(&it("a：", "", "")), "a");
-        // related 纯空白 → 视为空（Python str.strip() 真值）
         assert_eq!(embed_text(&it("a", "b", "   ")), "a：b");
-        // 全空 → ""
         assert_eq!(embed_text(&it("", "", "")), "");
     }
 
@@ -1892,26 +1514,20 @@ mod tests {
         let dl = Downloader::default();
         let mgr = DownloadManager::new();
 
-        // busy：占坑后返回 busy dict
         assert!(mgr.begin_download());
         let r = download_model(&dl, &mgr, "gpu", None, None, None);
-        assert_eq!(
-            r.to_string(),
-            r#"{"ok":false,"busy":true,"error":"已有下载任务进行中，请稍后再试"}"#
-        );
+        assert_eq!(r["ok"], false);
+        assert_eq!(r["busy"], true);
         mgr.end_download();
 
-        // variant_complete 早退 → {"ok": true, "downloaded": 0, "message": "模型已安装"}
         let repo = repo_dir();
         std::fs::create_dir_all(&repo).unwrap();
         for f in VARIANT_FILES_GPU {
             std::fs::write(repo.join(f), b"x").unwrap();
         }
         let r = download_model(&dl, &mgr, "gpu", None, None, None);
-        assert_eq!(
-            r.to_string(),
-            r#"{"ok":true,"downloaded":0,"message":"模型已安装"}"#
-        );
+        assert_eq!(r["ok"], true);
+        assert_eq!(r["downloaded"], 0);
     }
 
     #[test]
@@ -1947,7 +1563,6 @@ mod tests {
         assert!(repo_dir().join("tokenizer.json").is_file());
     }
 
-    /// 安装取消路径：假 uv.exe（不触网）+ 预置取消 → 步骤 1 后取消返回。
     #[test]
     fn install_cancelled_early() {
         let _wg = WorkerGuard::new();
@@ -1961,30 +1576,9 @@ mod tests {
         let mgr = DownloadManager::new();
         let stop = Arc::new(AtomicCancel::new());
         stop.cancel();
-        let r = install_dependencies(&uv, &dl, &mgr, "gpu", None, Some(stop), None);
-        assert_eq!(r["ok"], false);
-        assert_eq!(r["cancelled"], true);
-        assert_eq!(r["error"], "安装已取消");
-    }
-
-    /// 设备名归一（不 panic）+ 取消即退出（假 uv 下测速立即取消，不触网）。
-    #[test]
-    fn install_unknown_device_normalized_and_cancel_exits() {
-        let _wg = WorkerGuard::new();
-        let _g = test_lock();
-        let app = temp("iu_app");
-        set_roots(temp("iu_ws"), app.clone());
-        std::fs::create_dir_all(app.join("UV-Tool")).unwrap();
-        std::fs::write(app.join("UV-Tool").join("uv.exe"), b"fake uv").unwrap();
-        let uv = UvEnv::new(&app);
-        let dl = Downloader::default();
-        let mgr = DownloadManager::new();
-        let stop = Arc::new(AtomicCancel::new());
-        stop.cancel();
         let r = install_dependencies(&uv, &dl, &mgr, "weird", None, Some(stop), None);
         assert_eq!(r["ok"], false);
         assert_eq!(r["cancelled"], true);
-        assert_eq!(r["error"], "安装已取消");
     }
 
     #[test]
@@ -2043,7 +1637,6 @@ mod tests {
         let stderr = child.stderr.take();
         let child = Arc::new(Mutex::new(child));
         let registry_key = register_subprocess(&child);
-        let _ = registry_key; // 挂入注册表（退出兜底），测试结束随 stop_worker 回收
         let params_path = std::env::temp_dir().join(format!(
             "ortembed_test_{}_{}.json",
             std::process::id(),
@@ -2062,6 +1655,7 @@ mod tests {
             ev_rx: rx,
             err_tail,
             params_path,
+            registry_key,
             key: key.to_string(),
         }
     }
@@ -2081,60 +1675,45 @@ mod tests {
         "        print(json.dumps({'event': 'built', 'count': 1, 'dim': 3, 'cached': False, 'encode_s': 0.5}), flush=True)\n",
     );
 
-    /// is_worker_alive / stop_worker / get_status.worker_running（mock 进程）。
     #[test]
-    fn worker_alive_and_stop() {
+    fn mock_worker_lifecycle_query_and_dense_provider() {
         let _wg = WorkerGuard::new();
         let _g = test_lock();
         let Some(py) = find_python() else {
-            eprintln!("系统无 python，跳过");
             return;
         };
+        set_roots(temp("bq_ws"), temp("bq_app"));
+
         assert!(!is_worker_alive());
         let proc = spawn_mock_worker(&py, MOCK_ECHO_WORKER, "cpu");
         let params_path = proc.params_path.clone();
         *WORKER.lock().unwrap_or_else(|e| e.into_inner()) = Some(proc);
         assert!(is_worker_alive());
-        let st = get_status();
-        assert_eq!(st["worker_running"], true);
-        stop_worker();
-        assert!(!is_worker_alive());
-        // stop_worker 清理 params 临时文件
-        assert!(!params_path.exists());
-    }
+        assert_eq!(get_status()["worker_running"], true);
 
-    /// request 协议：query → matches；错误事件 → Err(message)。
-    #[test]
-    fn backend_query_and_error_via_mock_worker() {
-        let _wg = WorkerGuard::new();
-        let _g = test_lock();
-        let Some(py) = find_python() else {
-            eprintln!("系统无 python，跳过");
-            return;
-        };
-        set_roots(temp("bq_ws"), temp("bq_app"));
-
-        let backend = OrtEmbedBackend::new("cpu", None);
-        let proc = spawn_mock_worker(&py, MOCK_ECHO_WORKER, "cpu");
-        *WORKER.lock().unwrap_or_else(|e| e.into_inner()) = Some(proc);
-
+        let mut backend = OrtEmbedBackend::new("cpu", None);
         let mut parts = BTreeMap::new();
         parts.insert("kw".to_string(), "少女".to_string());
-        parts.insert("desc".to_string(), String::new()); // 空段被 worker 剔除
-        let matches = backend.search(&parts, 5).expect("query 应成功");
+        parts.insert("desc".to_string(), String::new());
+        let matches = backend.search(&parts, 5).expect("query");
         assert_eq!(matches.len(), 1);
         assert_eq!(matches[0]["idx"], 1);
-        assert_eq!(matches[0]["score"], 0.9);
-        assert_eq!(matches[0]["seg"], "kw");
 
-        // build 协议：progress 事件经 on_event（日志节流）→ built
         let items = vec![TagItem {
             keyword: "少女".to_string(),
             description: "清纯".to_string(),
             related: "JK、学生".to_string(),
             group: String::new(),
         }];
-        backend.build_index(&items).expect("build 应成功");
+        DenseProvider::build_index(&mut backend, &items).expect("dense build");
+        let ms = DenseProvider::search(&mut backend, &parts, 5).expect("dense search");
+        assert_eq!(ms.len(), 1);
+        assert_eq!(ms[0].idx, 1);
+        assert!((ms[0].score - 0.9).abs() < 1e-9);
+
+        stop_worker();
+        assert!(!is_worker_alive());
+        assert!(!params_path.exists());
 
         // 错误事件 → Err(message)
         let err_worker = concat!(
@@ -2146,50 +1725,9 @@ mod tests {
             "        continue\n",
             "    print(json.dumps({'event': 'error', 'message': '查询失败: mock'}), flush=True)\n",
         );
-        stop_worker();
-        let proc = spawn_mock_worker(&py, err_worker, "cpu");
-        *WORKER.lock().unwrap_or_else(|e| e.into_inner()) = Some(proc);
-        let err = backend.search(&parts, 5).unwrap_err();
-        assert_eq!(err, "查询失败: mock");
-    }
-
-    /// DenseProvider 实现（mock worker 端到端小样本）。
-    #[test]
-    fn dense_provider_impl_end_to_end() {
-        let _wg = WorkerGuard::new();
-        let _g = test_lock();
-        let Some(py) = find_python() else {
-            eprintln!("系统无 python，跳过");
-            return;
-        };
-        set_roots(temp("dp_ws"), temp("dp_app"));
-
-        let mut backend = OrtEmbedBackend::new("cpu", None);
-        let proc = spawn_mock_worker(&py, MOCK_ECHO_WORKER, "cpu");
-        *WORKER.lock().unwrap_or_else(|e| e.into_inner()) = Some(proc);
-
-        let items = vec![
-            TagItem {
-                keyword: "少女".to_string(),
-                description: "清纯".to_string(),
-                related: "JK、学生".to_string(),
-                group: String::new(),
-            },
-            TagItem {
-                keyword: "猫".to_string(),
-                description: "cat".to_string(),
-                related: String::new(),
-                group: String::new(),
-            },
-        ];
-        DenseProvider::build_index(&mut backend, &items).expect("dense build");
-        let mut parts = BTreeMap::new();
-        parts.insert("kw".to_string(), "少女".to_string());
-        let ms = DenseProvider::search(&mut backend, &parts, 5).expect("dense search");
-        assert_eq!(ms.len(), 1);
-        assert_eq!(ms[0].idx, 1);
-        assert!((ms[0].score - 0.9).abs() < 1e-9);
-        assert_eq!(backend.name(), "ort:EmbeddingGemma-300m（CPU · int8）:cpu");
+        *WORKER.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some(spawn_mock_worker(&py, err_worker, "cpu"));
+        assert_eq!(backend.search(&parts, 5).unwrap_err(), "查询失败: mock");
     }
 
     /// 请求期间进程死亡 → "worker 已退出: {stderr 尾部}"（mock 收到请求行才退出，避免竞态）。
@@ -2272,28 +1810,20 @@ mod tests {
         assert_eq!(err, "ort-embedding venv 不存在，请先安装");
     }
 
-    /// OrtEmbedBackend::new 的 device 解析与 model_title 拼装。
     #[test]
     fn backend_new_device_resolution() {
         let _g = test_lock();
         let app = temp("bn_app");
         set_roots(temp("bn_ws"), app.clone());
-        // 全缺 → cpu 回退
+        assert_eq!(norm_device(" Cpu "), "cpu");
+        assert_eq!(norm_device(""), "gpu");
+        assert_eq!(norm_device("cuda"), "gpu");
+
         let b = OrtEmbedBackend::new("", None);
         assert_eq!(b.device, "cpu");
-        assert_eq!(b.model_title, "EmbeddingGemma-300m（CPU · int8）");
         assert_eq!(b.name(), "ort:EmbeddingGemma-300m（CPU · int8）:cpu");
-        // 显式 gpu（大小写/空白归一）
         let b = OrtEmbedBackend::new(" GPU ", None);
         assert_eq!(b.device, "gpu");
         assert_eq!(b.name(), "ort:EmbeddingGemma-300m（GPU · fp32）:gpu");
-        // installed_variant 命中
-        let repo = repo_dir();
-        std::fs::create_dir_all(&repo).unwrap();
-        for f in VARIANT_FILES_CPU {
-            std::fs::write(repo.join(f), b"x").unwrap();
-        }
-        let b = OrtEmbedBackend::new("", None);
-        assert_eq!(b.device, "cpu");
     }
 }

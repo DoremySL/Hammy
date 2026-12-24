@@ -109,7 +109,7 @@ impl AsrInjectWorker {
                 String::new()
             };
             *ctx.extra_meta.lock().unwrap_or_else(|e| e.into_inner()) =
-                format_transcribe_block(&text, "", self.max_chars as usize, &self.prompt_language);
+                format_transcribe_block(&text, "", self.max_chars.max(100) as usize, &self.prompt_language);
             ctx.complete_stage("asr");
         };
 
@@ -341,12 +341,12 @@ impl TaggerInjectWorker {
         // Python: while len(sent) >= self._PIPE_DEPTH: vr = stream.next_result(); …
         while sent.len() >= PIPE_DEPTH {
             let Some(vr) = stream.next_result() else {
-                return true; // Python return（交回主循环判 broken）
+                return false;
             };
             self.record(&vr, sent, results, lib);
         }
         if !stream.send(&json!({"index": ctx.index as i64, "name": name, "frames": b64s, "pretrimmed": true})) {
-            return true;
+            return false;
         }
         sent.insert(ctx.index, (ctx.clone(), vid, name));
         true

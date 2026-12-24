@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Callable, List, Optional
 
 from .env import make_logger
+from batch_rename.utils import norm_language as _norm_language
 
 # ── 常量 ──
 _BATCH_SIZE = 64         # 初始每批段落数
@@ -48,10 +49,6 @@ _TRANSLATE_HEADER = {
     "zh": "### 请逐行翻译（共 {n} 行，编号 1~{n}，结果用 <textarea> 包裹）：",
     "en": "### Translate line by line ({n} lines, numbered 1~{n}; wrap in <textarea>, output Simplified Chinese):",
 }
-
-
-def _norm_language(value: object) -> str:
-    return "en" if str(value or "").strip().lower() == "en" else "zh"
 
 
 class TranslationCancelled(Exception):
@@ -94,34 +91,25 @@ def _build_srt(segments: List[dict]) -> str:
 
 
 # ── OpenAI SDK 调用 ──
-_client_cache: dict = {}
-_client_cache_lock = threading.Lock()
 
 
-def _get_client(api_key: str, base_url: str):
-    """获取并缓存 OpenAI client。"""
-    key = (api_key, base_url)
-    with _client_cache_lock:
-        client = _client_cache.get(key)
-        if client is None:
-            from batch_rename.dependencies import bindings, DependencyError
-            if bindings.OpenAI is None:
-                try:
-                    bindings.load()
-                except DependencyError as e:
-                    raise RuntimeError(f"openai 依赖未加载，无法翻译字幕: {e}")
-            client = bindings.OpenAI(
-                api_key=api_key or "not-needed",
-                base_url=base_url,
-            )
-            _client_cache[key] = client
-        return client
+def _create_client(api_key: str, base_url: str):
+    """创建本次翻译专用 OpenAI client。"""
+    from batch_rename.dependencies import bindings, DependencyError
+    if bindings.OpenAI is None:
+        try:
+            bindings.load()
+        except DependencyError as e:
+            raise RuntimeError(f"openai 依赖未加载，无法翻译字幕: {e}")
+    return bindings.OpenAI(
+        api_key=api_key or "not-needed",
+        base_url=base_url,
+    )
 
 
-def _call_ai(prompt: str, api_key: str, base_url: str, model: str,
+def _call_ai(client, prompt: str, model: str,
              prompt_language: str = "zh") -> str:
     """调用 OpenAI 兼容 API（同步，SDK 实现），参数用本模块专用常量。"""
-    client = _get_client(api_key, base_url)
     resp = client.chat.completions.create(
         model=model,
         messages=[
@@ -192,23 +180,31 @@ def translate_srt_file(src_path: str, dest_path: str,
     chunk_size = math.ceil(n / chunk_count)
     chunks = [segments[i:i + chunk_size] for i in range(0, n, chunk_size)]
 
-    def _translate_chunk(chunk: List[dict]) -> None:
-        """翻译一个分片内的所有批次（带校验、重试；每批前检查取消）。"""
-        prev_ctx = None
-        for i in range(0, len(chunk), _BATCH_SIZE):
-            _check_stop()
-            prev_ctx = _translate_batch_with_retry(chunk[i:i + _BATCH_SIZE],
-                                                   api_key, base_url, model, log_fn,
-                                                   prev_ctx=prev_ctx,
-                                                   prompt_language=prompt_language)
+    client = _create_client(api_key, base_url)
+    try:
+        def _translate_chunk(chunk: List[dict]) -> None:
+            """翻译一个分片内的所有批次（带校验、重试；每批前检查取消）。"""
+            prev_ctx = None
+            for i in range(0, len(chunk), _BATCH_SIZE):
+                _check_stop()
+                prev_ctx = _translate_batch_with_retry(chunk[i:i + _BATCH_SIZE],
+                                                       client, model, log_fn,
+                                                       prev_ctx=prev_ctx,
+                                                       prompt_language=prompt_language,
+                                                       stop_event=stop_event)
 
-    if chunk_count <= 1:
-        _translate_chunk(segments)
-    else:
-        with ThreadPoolExecutor(max_workers=chunk_count) as pool:
-            futures = [pool.submit(_translate_chunk, chunk) for chunk in chunks]
-            for future in as_completed(futures):
-                future.result()  # 异常向上传播
+        if chunk_count <= 1:
+            _translate_chunk(segments)
+        else:
+            with ThreadPoolExecutor(max_workers=chunk_count) as pool:
+                futures = [pool.submit(_translate_chunk, chunk) for chunk in chunks]
+                for future in as_completed(futures):
+                    future.result()  # 异常向上传播
+    finally:
+        try:
+            client.close()
+        except Exception:
+            pass
 
     result = _build_srt(segments)
     Path(dest_path).write_text(result, encoding='utf-8')
@@ -216,31 +212,32 @@ def translate_srt_file(src_path: str, dest_path: str,
 
 def _translate_batch_with_retry(
     batch: List[dict],
-    api_key: str, base_url: str, model: str,
+    client, model: str,
     log_fn: Callable[[str], None],
     prev_ctx: Optional[list] = None,
     prompt_language: str = "zh",
+    stop_event: Optional[object] = None,
 ) -> Optional[list]:
-    """翻译单个批次，带行数校验 + 分级重试/拆分。
-
-    成功返回本批最后两行的 (原文, 译文)，供下一批作上文参考；失败/保留原文返回 None。
-    """
+    """翻译单个批次，带行数校验 + 分级重试/拆分。"""
     size = len(batch)
     if size == 0:
         return None
 
     has_retry = size in _RETRY_SIZES
     max_attempts = 2 if has_retry else 1
+    expected_keys = set(range(1, size + 1))
 
     for attempt in range(max_attempts):
+        if stop_event is not None and stop_event.is_set():
+            raise TranslationCancelled()
         try:
             prompt = _build_prompt(batch, prev_ctx, prompt_language)
-            raw_response = _call_ai(prompt, api_key, base_url, model, prompt_language)
+            raw_response = _call_ai(client, prompt, model, prompt_language)
             trans_map = _extract_translation(raw_response)
 
-            if len(trans_map) == size:
+            if trans_map.keys() == expected_keys:
                 ctx = [(' '.join(seg['text'].split()),
-                        ' '.join(trans_map.get(j + 1, seg['text']).split()))
+                        ' '.join(trans_map[j + 1].split()))
                        for j, seg in enumerate(batch)][-2:]
                 _apply_map(batch, trans_map)
                 return ctx
@@ -252,7 +249,6 @@ def _translate_batch_with_retry(
             desc, fatal = _describe_error(e)
             log_fn(f"  批次请求失败（{size}段）: {desc}")
             if fatal:
-                # 认证/端点/配置类错误：重试与拆分均无意义，直接保留原文
                 log_fn(f"  片段 {batch[0]['idx']}~{batch[-1]['idx']} 因 {desc} 保留原文")
                 return None
             if attempt < max_attempts - 1:
@@ -260,11 +256,15 @@ def _translate_batch_with_retry(
 
     # 所有尝试失败：拆分或放弃
     if size > 8:
+        if stop_event is not None and stop_event.is_set():
+            raise TranslationCancelled()
         mid = size // 2
-        ctx1 = _translate_batch_with_retry(batch[:mid], api_key, base_url, model,
-                                           log_fn, prev_ctx, prompt_language)
-        ctx2 = _translate_batch_with_retry(batch[mid:], api_key, base_url, model,
-                                           log_fn, ctx1, prompt_language)
+        ctx1 = _translate_batch_with_retry(batch[:mid], client, model,
+                                           log_fn, prev_ctx, prompt_language,
+                                           stop_event=stop_event)
+        ctx2 = _translate_batch_with_retry(batch[mid:], client, model,
+                                           log_fn, ctx1, prompt_language,
+                                           stop_event=stop_event)
         return ctx2 or ctx1
     log_fn(f"  片段 {batch[0]['idx']}~{batch[-1]['idx']} 翻译失败（重试耗尽），保留原文")
     return None
@@ -308,11 +308,6 @@ def _extract_translation(raw_response: str) -> dict:
         m = re.match(r'^(\d+)[.\u3001\uff0e)]\s*(.+)$', line)
         if m:
             trans_map[int(m.group(1))] = m.group(2).strip()
-
-    # 回退：无编号时按行序生成
-    if not trans_map:
-        plain_lines = [l.strip() for l in content.splitlines() if l.strip()]
-        trans_map = {i + 1: line for i, line in enumerate(plain_lines)}
 
     return trans_map
 

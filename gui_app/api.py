@@ -32,6 +32,6 @@ class Api(
         self._runner: Optional[runner.PipelineRunner] = None
         self._last_dir: str = ""
 
-    def set_window(self, window) -> None:
+    def _set_window(self, window) -> None:
         self._window = window
         js_pusher.set_window(window)

@@ -1,6 +1,7 @@
 """JSON 原子读写、Manifest CRUD 与 History SQLite 存储。"""
 from __future__ import annotations
 
+import copy
 import json
 import os
 import shutil
@@ -19,7 +20,7 @@ from .workspace_paths import (
     WORKSPACE_DIR,
 )
 
-_lock = threading.RLock()
+store_lock = threading.RLock()
 
 # mutator 返回此哨兵 → 跳过写入
 NO_WRITE = object()
@@ -72,34 +73,39 @@ _json_read_cache: Dict[str, Tuple[Any, Any]] = {}
 def read_json_cached(path: Path) -> Dict[str, Any]:
     """mtime 缓存版读 JSON（dict 专用）；update_json 写后主动失效。"""
     key = str(path)
-    try:
-        st = path.stat()
-        sig = (st.st_mtime_ns, st.st_size)
-    except OSError:
-        sig = None
-    hit = _json_read_cache.get(key)
-    if hit is not None and hit[0] == sig:
-        return dict(hit[1])
-    data = read_json(path, {})
-    data = data if isinstance(data, dict) else {}
-    _json_read_cache[key] = (sig, data)
-    return dict(data)
+    with store_lock:
+        try:
+            st = path.stat()
+            sig = (st.st_mtime_ns, st.st_size)
+        except OSError:
+            sig = None
+        hit = _json_read_cache.get(key)
+        if hit is not None and hit[0] == sig:
+            return copy.deepcopy(hit[1])
+        data = read_json(path, {})
+        data = data if isinstance(data, dict) else {}
+        _json_read_cache[key] = (sig, data)
+        return copy.deepcopy(data)
+
+
+def _write_json_unlocked(path: Path, data: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, path)
+    _json_read_cache.pop(str(path), None)
 
 
 def write_json(path: Path, data: Any) -> None:
-    with _lock:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(path.suffix + ".tmp")
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, indent=2)
-        os.replace(tmp, path)
-        _json_read_cache.pop(str(path), None)
+    with store_lock:
+        _write_json_unlocked(path, data)
 
 
 def update_json(path: Path, mutator: Callable[[Any], Any],
                 default_factory: Optional[Callable[[], Any]] = None) -> Any:
     """原子读-改-写（进程内由 RLock 串行化）。"""
-    with _lock:
+    with store_lock:
         try:
             if path.exists():
                 with open(path, "r", encoding="utf-8") as f:
@@ -117,12 +123,7 @@ def update_json(path: Path, mutator: Callable[[Any], Any],
         result = mutator(current)
         if result is NO_WRITE:
             return current
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(path.suffix + ".tmp")
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(result, f, ensure_ascii=False, indent=2)
-        os.replace(tmp, path)
-        _json_read_cache.pop(str(path), None)
+        _write_json_unlocked(path, result)
         return result
 
 
@@ -225,9 +226,8 @@ def update_adhoc_path(old_path: str, new_path: str) -> bool:
     return changed["v"]
 
 
-def clear_sources() -> Dict[str, Any]:
+def clear_sources() -> None:
     save_manifest({"roots": [], "adhoc_files": []})
-    return load_manifest()
 
 
 # ── History：每个视频的改名记录 + 标签（SQLite） ──

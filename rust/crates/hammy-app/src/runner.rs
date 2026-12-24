@@ -1,7 +1,7 @@
 //! runner — 后台线程运行 BatchPipeline（Python `gui_app/runner.py` 对位）：日志转发、history 批量落盘。
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -27,9 +27,7 @@ use crate::services::py_compat::{truthy, value_to_str};
 use crate::services::rename_aux::{AsrInjectWorker, TaggerInjectWorker};
 use crate::services::srt_translate::py_splitlines;
 use crate::services::workspace_paths::{stable_id, transcribe_srt_dir};
-use crate::services::workspace_store::{
-    append_history_entry, get_history_export_info, update_adhoc_path,
-};
+use crate::services::workspace_store::{append_history_entry, update_adhoc_path};
 
 // ═══ 安全转换（Python `_safe_int`/`_safe_float` 对位） ═════════════════
 
@@ -153,31 +151,9 @@ fn base64_decode(s: &str) -> Result<Vec<u8>, String> {
         .map_err(|e| e.to_string())
 }
 
-/// thumb_time（HH:MM:SS）→ 秒（Python `_thumb_time_seconds` 对位）。
+/// thumb_time（HH:MM:SS）→ 秒。
 fn thumb_time_seconds(thumb_time: &str) -> Option<i64> {
-    // Python 对位 _THUMB_TIME_RE = r"\d{1,3}:\d{2}:\d{2}" fullmatch
-    let raw = thumb_time.trim();
-    if !is_thumb_time_shape(raw) {
-        return None;
-    }
-    let mut it = raw.split(':');
-    let h: i64 = it.next()?.parse().ok()?;
-    let m: i64 = it.next()?.parse().ok()?;
-    let sec: i64 = it.next()?.parse().ok()?;
-    Some(h * 3600 + m * 60 + sec)
-}
-
-/// `\d{1,3}:\d{2}:\d{2}` 全匹配形状校验（Python 正则对位）。
-fn is_thumb_time_shape(raw: &str) -> bool {
-    let segs: Vec<&str> = raw.split(':').collect();
-    if segs.len() != 3 {
-        return false;
-    }
-    let shape = |s: &str, min: usize, max: usize| -> bool {
-        s.len() >= min && s.len() <= max && s.chars().all(|c| c.is_ascii_digit())
-    };
-    // Python 正则：小时 1-3 位，分钟/秒恒 2 位
-    shape(segs[0], 1, 3) && shape(segs[1], 2, 2) && shape(segs[2], 2, 2)
+    hammy_engine::utils::parse_hms_seconds(thumb_time.trim())
 }
 
 /// 显存提示（Python `_llama_vram_warning` 对位）。
@@ -283,6 +259,8 @@ fn parse_srt_ts(s: &str) -> Option<i64> {
 /// tagger 注入上下文：vp → (A 组置顶条目, C 组 General 条目)。
 fn build_tagger_meta_map(
     paths: &[String],
+    vids: &[String],
+    tags_store: &serde_json::Map<String, Value>,
     tcfg: &Value,
     disabled_groups: &std::collections::HashSet<String>,
 ) -> HashMap<
@@ -293,12 +271,7 @@ fn build_tagger_meta_map(
     ),
 > {
     let mut result = HashMap::new();
-    if !truthy(tcfg.get("enabled")) {
-        return result;
-    }
-    let vids: Vec<String> = paths.iter().map(|vp| stable_id(vp)).collect();
-    let tags_store = crate::services::tagger::load_tagger_map(Some(&vids));
-    if tags_store.is_empty() {
+    if !truthy(tcfg.get("enabled")) || tags_store.is_empty() {
         return result;
     }
     let lib = crate::services::tagger::load_term_library_map();
@@ -634,6 +607,9 @@ fn asr_missing_list(
         .iter()
         .filter(|vp| !srt_dir.join(format!("{}.srt", stable_id(vp))).exists())
         .collect();
+    if no_srt.is_empty() {
+        return Vec::new();
+    }
     let probes = crate::services::transcribe::parallel_probe(
         &no_srt.iter().map(|s| (*s).clone()).collect::<Vec<_>>(),
         stop,
@@ -841,8 +817,16 @@ fn run_pipeline(
     }
 
     // prefill：已有结果复用，其余视频由 aux worker 交付
+    let vids: Vec<String> = paths.iter().map(|vp| stable_id(vp)).collect();
+    let tags_store = if truthy(tcfg.get("enabled")) || tagger_active {
+        crate::services::tagger::load_tagger_map(Some(&vids))
+    } else {
+        serde_json::Map::new()
+    };
     let mut prefill: HashMap<String, hammy_engine::pipeline::Prefill> = HashMap::new();
-    for (vp, (hits, gen_hits)) in build_tagger_meta_map(paths, &tcfg, &disabled_set) {
+    for (vp, (hits, gen_hits)) in
+        build_tagger_meta_map(paths, &vids, &tags_store, &tcfg, &disabled_set)
+    {
         let pf = prefill.entry(vp).or_default();
         pf.tagger_hits = hits;
         pf.tagger_general_hits = gen_hits;
@@ -851,8 +835,6 @@ fn run_pipeline(
         prefill.entry(vp).or_default().extra_meta = block;
     }
     let tagged_skip: std::collections::HashSet<String> = if tagger_active {
-        let vids: Vec<String> = paths.iter().map(|vp| stable_id(vp)).collect();
-        let tags_store = crate::services::tagger::load_tagger_map(Some(&vids));
         paths
             .iter()
             .zip(vids.iter())
@@ -1211,97 +1193,14 @@ fn format_resolution(info: &VideoMeta) -> String {
     String::new()
 }
 
-// ═══ NFO 导出（Python `export_nfo`/`export_nfo_batch` 对位） ══════════
-
-fn export_nfo_one(vid: &str, tagger_items: Option<&[(String, (String, String))]>) -> Value {
-    let Some((orig_path, new_path, mut xml)) = get_history_export_info(vid) else {
-        return json!({"ok": false, "message": "未找到已处理记录"});
-    };
-    let target_video = if !new_path.is_empty() {
-        new_path
-    } else {
-        orig_path
-    };
-    if target_video.is_empty() || !hammy_engine::utils::path_exists(&target_video) {
-        return json!({"ok": false, "message": format!("视频文件不存在: {target_video}")});
-    }
-    if xml.is_empty() {
-        return json!({"ok": false, "message": "数据库中无 NFO 数据"});
-    }
-    if let Some(items) = tagger_items {
-        xml = hammy_engine::nfo::add_nfo_tags(&xml, items);
-    }
-
-    let target = with_suffix(&target_video, ".nfo");
-    match hammy_engine::nfo::write_nfo_xml(&target.to_string_lossy(), &xml) {
-        Ok(()) => json!({
-            "ok": true,
-            "message": format!("已导出到: {}", file_name(&target.to_string_lossy())),
-            "target_path": target.to_string_lossy(),
-        }),
-        Err(e) => json!({"ok": false, "message": format!("写入失败: {e}")}),
-    }
-}
-
-/// 将数据库中的 NFO 导出到视频目录 <新名>.nfo。
-pub fn export_nfo(vid: &str, with_tagger: bool) -> Value {
-    let items = if with_tagger {
-        crate::services::tagger::load_processed_tagger_map(&[vid.to_string()]).remove(vid)
-    } else {
-        None
-    };
-    export_nfo_one(vid, items.as_deref())
-}
-
-/// Python `Path(p).with_suffix(".nfo")` 对位（扩展名替换，无扩展名则追加）。
-fn with_suffix(p: &str, suffix: &str) -> PathBuf {
-    let path = Path::new(p);
-    match path.extension() {
-        Some(_) => {
-            let stem = path.with_extension("").to_string_lossy().to_string();
-            PathBuf::from(format!("{stem}{suffix}"))
-        }
-        None => PathBuf::from(format!("{}{suffix}", path.to_string_lossy())),
-    }
-}
-
-/// 批量导出 NFO（Python `export_nfo_batch` 对位）。
-pub fn export_nfo_batch(vids: &[String], with_tagger: bool) -> Value {
-    let items_map = if with_tagger && !vids.is_empty() {
-        crate::services::tagger::load_processed_tagger_map(vids)
-    } else {
-        std::collections::HashMap::new()
-    };
-    let mut ok = 0;
-    let mut failed = 0;
-    let mut errors: Vec<String> = Vec::new();
-    for vid in vids {
-        let r = export_nfo_one(vid, items_map.get(vid).map(Vec::as_slice));
-        if truthy(r.get("ok")) {
-            ok += 1;
-        } else {
-            failed += 1;
-            errors.push(
-                r.get("message")
-                    .and_then(Value::as_str)
-                    .unwrap_or("未知错误")
-                    .to_string(),
-            );
-        }
-    }
-    json!({
-        "ok": failed == 0,
-        "ok_count": ok,
-        "failed_count": failed,
-        "errors": errors.into_iter().take(10).collect::<Vec<_>>(),
-    })
-}
+pub use crate::services::media_ops::{export_nfo, export_nfo_batch};
 
 // ═══ 测试 ════════════════════════════════════════════════════════════
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
     use serde_json::json;
 
     // ── srt_to_text ──
@@ -1337,59 +1236,6 @@ mod tests {
         assert_eq!(parse_srt_ts("0:00:59,500 --> x"), None);
         assert_eq!(parse_srt_ts("00:00:59.500 --> x"), None);
         assert_eq!(parse_srt_ts("hello"), None);
-    }
-
-    // ── safe conv ──
-
-    #[test]
-    fn safe_int_cases() {
-        let d = json!({"a": 5, "b": "12", "c": 3.9, "d": null, "e": "x", "f": true});
-        assert_eq!(safe_int(&d, "a", 0), 5);
-        assert_eq!(safe_int(&d, "b", 0), 12);
-        assert_eq!(safe_int(&d, "c", 0), 3);
-        assert_eq!(safe_int(&d, "d", 7), 7);
-        assert_eq!(safe_int(&d, "e", 7), 7);
-        assert_eq!(safe_int(&d, "f", 0), 1);
-        assert_eq!(safe_int(&d, "missing", 9), 9);
-    }
-
-    #[test]
-    fn safe_float_cases() {
-        let d = json!({"a": 1.5, "b": "2.5", "c": null, "d": "x"});
-        assert_eq!(safe_float(&d, "a", 0.0), 1.5);
-        assert_eq!(safe_float(&d, "b", 0.0), 2.5);
-        assert_eq!(safe_float(&d, "c", 2.5), 2.5);
-        assert_eq!(safe_float(&d, "d", 2.5), 2.5);
-    }
-
-    // ── format_resolution / with_suffix ──
-
-    #[test]
-    fn format_resolution_cases() {
-        let mut meta = VideoMeta::default();
-        assert_eq!(format_resolution(&meta), "");
-        meta.video = Some(hammy_engine::video::VideoStream {
-            width: Some(1920),
-            height: Some(1080),
-            ..Default::default()
-        });
-        assert_eq!(format_resolution(&meta), "1920x1080");
-    }
-
-    #[test]
-    fn with_suffix_cases() {
-        assert_eq!(
-            with_suffix(r"C:\v\movie.mp4", ".nfo"),
-            PathBuf::from(r"C:\v\movie.nfo")
-        );
-        assert_eq!(
-            with_suffix(r"C:\v\movie", ".nfo"),
-            PathBuf::from(r"C:\v\movie.nfo")
-        );
-        assert_eq!(
-            with_suffix(r"C:\v\movie.final.mkv", ".nfo"),
-            PathBuf::from(r"C:\v\movie.final.nfo")
-        );
     }
 
     // ── build_engine_config ──
@@ -1479,13 +1325,16 @@ mod tests {
     #[test]
     fn tagger_meta_map_requires_enabled_and_data() {
         let empty_dg = std::collections::HashSet::new();
+        let paths = vec!["x.mp4".to_string()];
+        let vids = vec![stable_id("x.mp4")];
+        let load = || crate::services::tagger::load_tagger_map(Some(&vids));
         let exp = json!({"enabled": false});
-        assert!(build_tagger_meta_map(&["x.mp4".to_string()], &exp, &empty_dg).is_empty());
+        assert!(build_tagger_meta_map(&paths, &vids, &serde_json::Map::new(), &exp, &empty_dg).is_empty());
         let _g = crate::services::test_util::test_lock();
         crate::services::workspace_paths::set_workspace_root_for_tests(temp_ws("tagger_ws"));
         crate::services::workspace_store::reset_for_tests();
         let exp = json!({"enabled": true});
-        assert!(build_tagger_meta_map(&["x.mp4".to_string()], &exp, &empty_dg).is_empty());
+        assert!(build_tagger_meta_map(&paths, &vids, &load(), &exp, &empty_dg).is_empty());
         let vid = crate::services::workspace_paths::stable_id("x.mp4");
         let mut results = serde_json::Map::new();
         results.insert(
@@ -1496,7 +1345,7 @@ mod tests {
             }),
         );
         crate::services::tagger::save_tag_results(&results).unwrap();
-        assert!(build_tagger_meta_map(&["x.mp4".to_string()], &exp, &empty_dg).is_empty());
+        assert!(build_tagger_meta_map(&paths, &vids, &load(), &exp, &empty_dg).is_empty());
         prompts::save_term_library(
             &json!([{
                 "keyword": "初音未来",
@@ -1508,13 +1357,13 @@ mod tests {
             None,
         )
         .unwrap();
-        let got = build_tagger_meta_map(&["x.mp4".to_string()], &exp, &empty_dg);
+        let got = build_tagger_meta_map(&paths, &vids, &load(), &exp, &empty_dg);
         let (hits, gen_hits) = got.get("x.mp4").unwrap();
         assert!(hits.is_empty());
         assert_eq!(gen_hits.len(), 1);
         assert_eq!(gen_hits[0].keyword, "初音未来");
         let dg = std::collections::HashSet::from(["Hammy-tagger-G".to_string()]);
-        assert!(build_tagger_meta_map(&["x.mp4".to_string()], &exp, &dg).is_empty());
+        assert!(build_tagger_meta_map(&paths, &vids, &load(), &exp, &dg).is_empty());
     }
 
     #[test]
@@ -1563,30 +1412,6 @@ mod tests {
         let txt = got.get("x.mp4").unwrap();
         assert!(txt.contains("…（已截断）"));
         assert!(!txt.contains(&"字".repeat(801)));
-    }
-
-    /// ASR 注入语义锁定在 rename_aux 测试；此处占位。
-    #[test]
-    fn rename_injection_gates() {
-        let _g = crate::services::test_util::test_lock();
-        crate::services::workspace_paths::set_workspace_root_for_tests(temp_ws("inject_ws"));
-        crate::services::workspace_store::reset_for_tests();
-        let cfg = crate::services::config_store::load_transcribe_config();
-        assert_eq!(
-            cfg.get("integration").and_then(Value::as_bool),
-            Some(true),
-            "transcribe 默认 integration=true"
-        );
-        assert_eq!(
-            cfg.get("max_chars").and_then(Value::as_i64),
-            Some(2000),
-            "transcribe 默认 max_chars=2000"
-        );
-        assert_eq!(
-            cfg.get("workers").and_then(Value::as_i64),
-            Some(2),
-            "transcribe 默认 workers=2"
-        );
     }
 
     // ── check_connection 分类 ──

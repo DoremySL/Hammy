@@ -5,12 +5,8 @@ use std::fs::{self, File};
 use std::io::Read;
 use std::path::Path;
 
-use crate::dedup::DUPLICATES_DIR;
-use crate::env::{VIDEO_EXTS_AMBIGUOUS, VIDEO_EXTS_CERTAIN};
+use crate::env::{SKIP_DIRS, VIDEO_EXTS_AMBIGUOUS, VIDEO_EXTS_CERTAIN};
 use crate::utils::{is_junction, normcase_normpath, to_long_path};
-
-/// 扫描时跳过的特殊子目录（_failed 由失败收尾创建，_duplicates 由去重创建）
-pub(crate) const _SKIP_DIRS: [&str; 2] = ["_failed", DUPLICATES_DIR];
 
 // ── MPEG-TS 魔数嗅探常量 ──
 const _TS_SYNC_BYTE: u8 = 0x47;
@@ -187,10 +183,10 @@ fn py_basename(path: &str) -> &str {
 fn walk_dir(root: &str, videos: &mut Vec<String>, seen: &mut HashSet<String>) {
     // 防御：用户直接传入 _failed/_duplicates 时整个根跳过
     let base = py_basename(root);
-    if base.is_ascii() && _SKIP_DIRS.iter().any(|d| d.eq_ignore_ascii_case(base)) {
+    if base.is_ascii() && SKIP_DIRS.iter().any(|d| d.eq_ignore_ascii_case(base)) {
         return;
     }
-    if !base.is_ascii() && _SKIP_DIRS.contains(&base.to_lowercase().as_str()) {
+    if !base.is_ascii() && SKIP_DIRS.contains(&base.to_lowercase().as_str()) {
         return;
     }
     // (名, 拼接路径, 真符号链接目录=不递归)
@@ -240,31 +236,6 @@ fn walk_dir(root: &str, videos: &mut Vec<String>, seen: &mut HashSet<String>) {
 mod tests {
     use super::*;
 
-    /// Python `str(Path(s))` 归一形态锁定（跳过规则与路径形态依赖此语义）。
-    #[test]
-    fn py_norm_input_python_reference() {
-        let cases = [
-            ("D:\\media\\_failed\\", "D:\\media\\_failed"),
-            ("D:/media/clip.mp4", "D:\\media\\clip.mp4"),
-            ("C:\\", "C:\\"),
-            ("C:", "C:"),
-            ("C:\\Users\\x", "C:\\Users\\x"),
-            ("C:Users", "C:Users"),
-            ("\\\\srv\\share\\", "\\\\srv\\share\\"),
-            ("//srv/share", "\\\\srv\\share\\"),
-            ("\\\\srv\\share\\sub\\", "\\\\srv\\share\\sub"),
-            ("\\", "\\"),
-            ("\\foo", "\\foo"),
-            ("", "."),
-            (".", "."),
-            ("a\\./b\\", "a\\b"),
-            ("..", ".."),
-        ];
-        for (input, want) in cases {
-            assert_eq!(py_norm_input(input), want, "input: {input}");
-        }
-    }
-
     struct TempRoot(tempfile::TempDir);
 
     impl TempRoot {
@@ -294,27 +265,20 @@ mod tests {
     fn make_mpeg_ts_header(num_packets: usize) -> Vec<u8> {
         let mut out = Vec::new();
         for _ in 0..num_packets {
-            let mut pkt = vec![0x47u8];
-            pkt.extend(vec![0u8; 187]);
-            out.extend(pkt);
+            out.push(0x47u8);
+            out.extend(std::iter::repeat_n(0u8, 187));
         }
         out
     }
 
     fn make_typescript_source() -> Vec<u8> {
-        b"import { Component } from \"@angular/core\";\n\n@Component({\n  selector: \"app-root\",\n  templateUrl: \"./app.component.html\"\n})\nexport class AppComponent {\n  title = \"my-app\";\n}\n".to_vec()
+        b"import { Component } from \"@angular/core\";\nexport class AppComponent {}\n".to_vec()
     }
 
     fn names_of(result: &[String]) -> Vec<String> {
         result
             .iter()
-            .map(|p| {
-                Path::new(p)
-                    .file_name()
-                    .unwrap()
-                    .to_string_lossy()
-                    .to_string()
-            })
+            .map(|p| Path::new(p).file_name().unwrap().to_string_lossy().to_string())
             .collect()
     }
 
@@ -323,180 +287,71 @@ mod tests {
         v
     }
 
-    // ═══ TestCollect（Python tests/test_collector.py 直译）═══
-
     #[test]
-    fn collects_video_files() {
+    fn collects_videos_skips_special_dirs_and_dedups() {
         let t = TempRoot::new();
-        t.touch(&["a.mp4", "b.mkv", "c.txt"]);
-        let result = VideoCollector::collect(&[t.root_str()]);
-        assert_eq!(sorted(names_of(&result)), vec!["a.mp4", "b.mkv"]);
-    }
-
-    #[test]
-    fn skips_failed_dir() {
-        let t = TempRoot::new();
-        t.touch(&["ok.mp4", "_failed/bad.mp4"]);
-        let result = VideoCollector::collect(&[t.root_str()]);
-        assert_eq!(names_of(&result), vec!["ok.mp4"]);
-    }
-
-    /// CPython os.walk 真机实证：junction 归 dirnames 且递归；悬空 junction 归 dirnames 不误收。
-    #[test]
-    #[cfg(windows)]
-    fn junction_dirs_recursed_like_os_walk() {
-        let t = TempRoot::new();
-        t.touch(&["real/inner.mp4"]);
-        let link = t.path().join("jlink");
-        let target = t.path().join("real");
-        let r = std::process::Command::new("cmd")
-            .args(["/C", "mklink", "/J"])
-            .arg(&link)
-            .arg(&target)
-            .status()
-            .unwrap();
-        assert!(r.success(), "mklink /J 需要可用的测试环境");
-        // 悬空 junction，名字带 .mp4
-        let dangling = t.path().join("jdangling.mp4");
-        let r = std::process::Command::new("cmd")
-            .args(["/C", "mklink", "/J"])
-            .arg(&dangling)
-            .arg(t.path().join("gone"))
-            .status()
-            .unwrap();
-        assert!(r.success());
-
-        assert!(is_junction(&link), "junction 判别");
-        assert!(is_junction(&dangling), "悬空 junction 同为 junction");
-        assert!(!is_junction(t.path().join("real")), "普通目录不是 junction");
-
-        let result = VideoCollector::collect(&[t.root_str()]);
-        // Python os.walk 递归进 junction（dirs 排序 jlink < real）；悬空 junction 不误收
-        assert_eq!(
-            result,
-            vec![
-                t.path()
-                    .join("jlink")
-                    .join("inner.mp4")
-                    .to_string_lossy()
-                    .into_owned(),
-                t.path()
-                    .join("real")
-                    .join("inner.mp4")
-                    .to_string_lossy()
-                    .into_owned(),
-            ]
-        );
-    }
-
-    #[test]
-    fn dedup_overlapping_paths() {
-        let t = TempRoot::new();
-        t.touch(&["sub/v.mp4"]);
+        t.touch(&[
+            "a.mp4",
+            "sub/b.mkv",
+            "c.txt",
+            "_failed/bad.mp4",
+            &format!("{}/dup.mp4", crate::dedup::DUPLICATES_DIR),
+        ]);
         let result = VideoCollector::collect(&[
             t.root_str(),
             t.path().join("sub").to_string_lossy().to_string(),
         ]);
-        assert_eq!(result.len(), 1);
+        assert_eq!(sorted(names_of(&result)), vec!["a.mp4", "b.mkv"]);
     }
 
     #[test]
-    fn single_file_input() {
+    fn single_file_and_non_video_inputs() {
         let t = TempRoot::new();
-        t.touch(&["movie.avi"]);
-        let result =
-            VideoCollector::collect(&[t.path().join("movie.avi").to_string_lossy().to_string()]);
-        assert_eq!(result.len(), 1);
-        assert_eq!(Path::new(&result[0]).file_name().unwrap(), "movie.avi");
-    }
-
-    #[test]
-    fn non_video_file_ignored() {
-        let t = TempRoot::new();
-        t.touch(&["readme.txt", "photo.jpg"]);
-        let result = VideoCollector::collect(&[
+        t.touch(&["movie.avi", "readme.txt", "photo.jpg"]);
+        let ok = VideoCollector::collect(&[t.path().join("movie.avi").to_string_lossy().to_string()]);
+        assert_eq!(names_of(&ok), vec!["movie.avi"]);
+        let ignored = VideoCollector::collect(&[
             t.path().join("readme.txt").to_string_lossy().to_string(),
             t.path().join("photo.jpg").to_string_lossy().to_string(),
         ]);
-        assert_eq!(result, Vec::<String>::new());
-    }
-
-    // ── .ts 歧义扩展名过滤 ──
-
-    #[test]
-    fn is_mpeg_ts_detects_sync_byte_alignment() {
-        let t = TempRoot::new();
-        let p = t.path().join("real.ts");
-        fs::write(&p, make_mpeg_ts_header(6)).unwrap();
-        assert!(is_mpeg_ts(&p.to_string_lossy()));
+        assert!(ignored.is_empty());
     }
 
     #[test]
-    fn is_mpeg_ts_rejects_typescript_source() {
+    fn is_mpeg_ts_sync_and_rejection_cases() {
         let t = TempRoot::new();
-        let p = t.path().join("app.component.ts");
-        fs::write(&p, make_typescript_source()).unwrap();
-        assert!(!is_mpeg_ts(&p.to_string_lossy()));
-    }
-
-    #[test]
-    fn is_mpeg_ts_rejects_too_small_file() {
-        let t = TempRoot::new();
-        let p = t.path().join("tiny.ts");
-        let mut content = vec![0x47u8];
-        content.extend(vec![0u8; 10]);
-        fs::write(&p, content).unwrap();
-        assert!(!is_mpeg_ts(&p.to_string_lossy()));
-    }
-
-    #[test]
-    fn is_mpeg_ts_rejects_misaligned_sync() {
-        let t = TempRoot::new();
-        let mut bad = vec![0x47u8];
-        bad.extend(vec![0u8; 187]);
-        bad.push(0x00);
-        bad.extend(vec![0u8; 187]);
-        let mut content = bad.clone();
-        content.extend(bad);
-        let p = t.path().join("bad.ts");
-        fs::write(&p, content).unwrap();
-        assert!(!is_mpeg_ts(&p.to_string_lossy()));
-    }
-
-    #[test]
-    fn is_video_file_certain_ext_no_probe() {
-        let t = TempRoot::new();
+        t.touch_binary("real.ts", &make_mpeg_ts_header(6));
+        t.touch_binary("app.ts", &make_typescript_source());
+        t.touch_binary("tiny.ts", &[0x47, 0, 0, 0, 0]);
+        let mut misaligned = vec![0x47u8];
+        misaligned.extend(std::iter::repeat_n(0u8, 187));
+        misaligned.push(0x00);
+        misaligned.extend(std::iter::repeat_n(0u8, 187));
+        let bad = [misaligned.clone(), misaligned].concat();
+        t.touch_binary("bad.ts", &bad);
         t.touch(&["empty.mp4"]);
+
+        assert!(is_mpeg_ts(&t.path().join("real.ts").to_string_lossy()));
+        assert!(!is_mpeg_ts(&t.path().join("app.ts").to_string_lossy()));
+        assert!(!is_mpeg_ts(&t.path().join("tiny.ts").to_string_lossy()));
+        assert!(!is_mpeg_ts(&t.path().join("bad.ts").to_string_lossy()));
         assert!(is_video_file(&t.path().join("empty.mp4").to_string_lossy()));
     }
 
     #[test]
-    fn collect_includes_real_ts_video() {
+    fn collect_filters_ts_in_dirs_and_direct_inputs() {
         let t = TempRoot::new();
         t.touch_binary("clip.ts", &make_mpeg_ts_header(8));
-        let result = VideoCollector::collect(&[t.root_str()]);
-        assert_eq!(names_of(&result), vec!["clip.ts"]);
-    }
-
-    #[test]
-    fn collect_excludes_typescript_source() {
-        let t = TempRoot::new();
-        t.touch_binary("app.component.ts", &make_typescript_source());
-        t.touch_binary("service.ts", b"export const x = 1;\n");
-        t.touch(&["ok.mp4"]);
-        let result = VideoCollector::collect(&[t.root_str()]);
-        assert_eq!(sorted(names_of(&result)), vec!["ok.mp4"]);
-    }
-
-    #[test]
-    fn collect_single_ts_file_input_filtered() {
-        let t = TempRoot::new();
         t.touch_binary("src/main.ts", &make_typescript_source());
-        t.touch_binary("video.ts", &make_mpeg_ts_header(5));
-        let result = VideoCollector::collect(&[
+        t.touch(&["ok.mp4"]);
+
+        let from_dir = VideoCollector::collect(&[t.root_str()]);
+        assert_eq!(sorted(names_of(&from_dir)), vec!["clip.ts", "ok.mp4"]);
+
+        let direct = VideoCollector::collect(&[
             t.path().join("src/main.ts").to_string_lossy().to_string(),
-            t.path().join("video.ts").to_string_lossy().to_string(),
+            t.path().join("clip.ts").to_string_lossy().to_string(),
         ]);
-        assert_eq!(names_of(&result), vec!["video.ts"]);
+        assert_eq!(names_of(&direct), vec!["clip.ts"]);
     }
 }

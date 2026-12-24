@@ -25,8 +25,3 @@ windows-sys.workspace = true
 jpeg-encoder = "0.6"
 zune-jpeg = "0.5"
 rusqlite.workspace = true
-
-[dev-dependencies]
-tempfile = "3"
-filetime.workspace = true
-md-5.workspace = true

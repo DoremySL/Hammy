@@ -34,9 +34,15 @@ if exist "!ROOT!python\python.exe" (
 )
 
 echo [INFO] Portable python not found, searching system PATH...
-for /f "delims=" %%I in ('where pythonw 2^>nul') do if not defined PY_CMD set "PY_CMD=%%I"
-if not defined PY_CMD for /f "delims=" %%I in ('where python 2^>nul') do if not defined PY_CMD set "PY_CMD=%%I"
-if not defined PY_CMD for /f "delims=" %%I in ('where python3 2^>nul') do if not defined PY_CMD set "PY_CMD=%%I"
+for %%N in (pythonw python python3) do (
+    if not defined PY_CMD (
+        for /f "delims=" %%I in ('where %%N 2^>nul') do (
+            if not defined PY_CMD (
+                "%%I" -c "import sys" >nul 2>nul && set "PY_CMD=%%I"
+            )
+        )
+    )
+)
 if not defined PY_CMD goto :no_python
 
 :check_python
@@ -67,7 +73,9 @@ set PYTHONUNBUFFERED=1
 set "PYTHONNET_RUNTIME="
 
 set "READY_FLAG=%TEMP%\hammy_gui_ready.flag"
+set "CRASH_LOG=%TEMP%\hammy_gui_crash.log"
 if exist "!READY_FLAG!" del /q "!READY_FLAG!" >nul 2>nul
+if exist "!CRASH_LOG!" move /y "!CRASH_LOG!" "%TEMP%\hammy_gui_crash.prev.log" >nul 2>nul
 
 echo Starting GUI, please wait...
 echo.
@@ -77,12 +85,18 @@ start "" "!PY_CMD!" "!APP!"
 set /a WAITED=0
 :wait_ready
 if exist "!READY_FLAG!" goto :ready
+if exist "!CRASH_LOG!" goto :crashed
 timeout /t 1 /nobreak >nul
 set /a WAITED+=1
 if !WAITED! lss 60 goto :wait_ready
 echo [WARN] GUI did not signal ready within 60s.
-echo If no window appeared, check crash log: %TEMP%\hammy_gui_crash.log
+echo If no window appeared, check crash log: !CRASH_LOG!
 timeout /t 8 >nul
+exit /b 1
+
+:crashed
+echo [ERROR] GUI crashed during startup. See crash log: !CRASH_LOG!
+pause
 exit /b 1
 
 :ready

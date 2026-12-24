@@ -93,13 +93,8 @@ pub fn assign_process(pid: u32) -> bool {
         }
     };
     const ACCESS: u32 = PROCESS_SET_QUOTA | PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION;
-    // SAFETY：pid 来自已 spawn 的子进程；只请求文档要求的访问位，返回句柄赋值后立即 CloseHandle。
     let h = unsafe { OpenProcess(ACCESS, 0, pid) };
     if h.is_null() {
-        eprintln!(
-            "[job_object] 绑定进程失败 (pid={pid}): {}",
-            std::io::Error::last_os_error()
-        );
         return false;
     }
     // SAFETY：hJob 为本模块托管的作业对象，hProcess 为刚打开的有效进程句柄。
@@ -131,7 +126,6 @@ mod tests {
         let child = cmd.spawn().unwrap();
         let child = std::sync::Arc::new(std::sync::Mutex::new(child));
         let key = crate::subprocess::register_subprocess(&child);
-        let stop = crate::similarity::AtomicCancel::new();
         loop {
             let done = child.lock().unwrap().try_wait().unwrap();
             if done.is_some() {
@@ -140,6 +134,5 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         crate::subprocess::unregister_subprocess(key);
-        let _ = stop;
     }
 }

@@ -7,9 +7,9 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from . import discovery
 from .sqlite_util import CACHE_SCHEMA, WORKSPACE_SCHEMA, connect_db, remove_db_files
-from .workspace_paths import CACHE_DB_FILE, THUMB_DIR, WORKSPACE_DB_FILE
+from .workspace_paths import CACHE_DB_FILE, THUMB_DIR, WORKSPACE_DB_FILE, thumb_path
 from .workspace_store import (
-    _lock,
+    store_lock,
     get_history_by_id,
     load_history_paths,
     remove_history_by_id,
@@ -27,7 +27,7 @@ from batch_rename.video import clear_probe_cache as clear_kf_probe_cache
 
 def restore_video(vid: str) -> Dict[str, Any]:
     """还原一个视频：把现名 rename 回原名 + 删除视频目录里已导出的 NFO。"""
-    with _lock:
+    with store_lock:
         entry = get_history_by_id(vid)
         if not entry:
             return {"ok": False, "message": "未找到还原记录"}
@@ -52,21 +52,11 @@ def restore_video(vid: str) -> Dict[str, Any]:
         try:
             os.replace(to_long_path(new_path), to_long_path(original_path))
         except OSError as e:
-            new_drive = os.path.splitdrive(new_path)[0]
-            orig_drive = os.path.splitdrive(original_path)[0]
-            if new_drive != orig_drive:
-                return {
-                    "ok": False,
-                    "message": (
-                        f"跨磁盘卷无法原子重命名（{new_drive} → {orig_drive}）。"
-                        f"请手动移动文件：\n  {new_path}\n  → {original_path}"
-                    ),
-                }
             return {"ok": False, "message": f"重命名失败: {os_error_text(e)}"}
 
         try:
-            from batch_rename.naming import _rename_companion_files
-            _rename_companion_files(
+            from batch_rename.naming import rename_companion_files
+            rename_companion_files(
                 Path(new_path), Path(original_path),
                 suffixes=(".srt", ".zh.srt"),
             )
@@ -118,7 +108,7 @@ def remove_history_for_path(path: str) -> bool:
     """按现路径（new_path）删 history 条目并清理缩略图。"""
     target = norm_path(path)
     vid = ""
-    with _lock:
+    with store_lock:
         for row_vid, _, _, new_p in load_history_paths():
             if new_p and norm_path(new_p) == target:
                 vid = row_vid or ""
@@ -144,14 +134,14 @@ def reconcile_history() -> Dict[str, int]:
     alive = 0
     for r in rows:
         np = r["new_path"] or r["original_path"] or ""
-        if np and os.path.exists(np):
+        if np and path_exists(np):
             alive += 1
     return {"total": total, "alive": alive, "missing": total - alive}
 
 
 def prune_missing_history() -> Dict[str, int]:
     """清理 history 中磁盘上已不存在的记录 + 孤立缩略图。"""
-    with _lock:
+    with store_lock:
         if not WORKSPACE_DB_FILE.exists():
             return {"removed": 0, "thumbs": 0}
         with connect_db(WORKSPACE_DB_FILE, WORKSPACE_SCHEMA) as conn:
@@ -160,7 +150,7 @@ def prune_missing_history() -> Dict[str, int]:
         removed_vids: List[str] = []
         for r in rows:
             np = r["new_path"] or r["original_path"] or ""
-            if not (np and os.path.exists(np)):
+            if not (np and path_exists(np)):
                 missing.append((r["id"], r["original_path"]))
                 if r["id"]:
                     removed_vids.append(r["id"])
@@ -169,13 +159,9 @@ def prune_missing_history() -> Dict[str, int]:
 
         removed_thumbs = 0
         for vid in removed_vids:
-            tp = THUMB_DIR / f"{vid}.jpg"
-            if tp.exists():
-                try:
-                    tp.unlink()
-                    removed_thumbs += 1
-                except OSError:
-                    pass
+            if thumb_path(vid).exists():
+                removed_thumbs += 1
+            discovery.invalidate_thumbnail(vid)
         return {"removed": len(missing), "thumbs": removed_thumbs}
 
 
@@ -221,12 +207,13 @@ def clear_workspace_cache(clear_history: bool = True,
     """清除工作区缓存。视频本体不受影响。"""
     cleared = {"history": 0, "thumbs": 0, "manifest": False,
                "probe": False, "similar": False}
-    with _lock:
+    with store_lock:
         if clear_history:
             _clear_history()
             cleared["history"] = 1
         if clear_thumbs:
             cleared["thumbs"] = _clear_dir(THUMB_DIR)
+            discovery.clear_thumbnail_cache()
         if clear_manifest:
             save_manifest({"roots": [], "adhoc_files": []})
             cleared["manifest"] = True
@@ -269,16 +256,16 @@ def _cache_stats() -> Tuple[Dict[str, int], Dict[str, int]]:
         return dict(zero), dict(zero)
     with connect_db(CACHE_DB_FILE, CACHE_SCHEMA, cache=True) as conn:
         p1 = conn.execute(
-            "SELECT COUNT(*), COALESCE(SUM(octet_length(path_key) + octet_length(resolution) "
-            "+ octet_length(codec) + octet_length(audio_codec) + 24), 0) FROM probe_cache"
+            "SELECT COUNT(*), COALESCE(SUM(length(CAST(path_key AS BLOB)) + length(CAST(resolution AS BLOB)) "
+            "+ length(CAST(codec AS BLOB)) + length(CAST(audio_codec AS BLOB)) + 24), 0) FROM probe_cache"
         ).fetchone()
         p2 = conn.execute(
-            "SELECT COUNT(*), COALESCE(SUM(octet_length(cache_key) + octet_length(fp) "
-            "+ octet_length(meta_json) + octet_length(key_ts_json)), 0) FROM probe_kf_cache"
+            "SELECT COUNT(*), COALESCE(SUM(length(CAST(cache_key AS BLOB)) + length(CAST(fp AS BLOB)) "
+            "+ length(CAST(meta_json AS BLOB)) + length(CAST(key_ts_json AS BLOB))), 0) FROM probe_kf_cache"
         ).fetchone()
         sim = conn.execute(
-            "SELECT COUNT(*), COALESCE(SUM(octet_length(path_key) + octet_length(mode) "
-            "+ octet_length(windows_json) + 16), 0) FROM similar_cache"
+            "SELECT COUNT(*), COALESCE(SUM(length(CAST(path_key AS BLOB)) + length(CAST(mode AS BLOB)) "
+            "+ length(CAST(windows_json AS BLOB)) + 16), 0) FROM similar_cache"
         ).fetchone()
     probe = {"count": p1[0] + p2[0], "size": p1[1] + p2[1]}
     similar = {"count": sim[0], "size": sim[1]}

@@ -2,15 +2,12 @@
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 use tauri::{AppHandle, Emitter, Manager, State};
 
 use hammy_engine::similarity::CancelFlag;
 
-#[cfg(test)]
-mod benches;
 pub mod crash_log;
 pub mod log_bridge;
 pub mod runner;
@@ -117,12 +114,12 @@ fn dispatch(
         "export_nfo" => {
             let vid = arg_str(args, 0, "vid")?;
             let with_tagger = args.get(1).and_then(Value::as_bool).unwrap_or(false);
-            Ok(runner::export_nfo(&vid, with_tagger))
+            Ok(services::media_ops::export_nfo(&vid, with_tagger))
         }
         "export_nfo_batch" => {
             let vids = arg_str_list(args, 0, "vids")?;
             let with_tagger = args.get(1).and_then(Value::as_bool).unwrap_or(false);
-            Ok(runner::export_nfo_batch(&vids, with_tagger))
+            Ok(services::media_ops::export_nfo_batch(&vids, with_tagger))
         }
         "delete_history_tag" => {
             let vid = arg_str(args, 0, "vid")?;
@@ -200,21 +197,20 @@ fn dispatch(
         }
         "clear_workspace" => {
             let flag = |i: usize, d: bool| args.get(i).and_then(Value::as_bool).unwrap_or(d);
-            let r = services::workspace_service::clear_workspace_cache(
+            services::workspace_service::clear_workspace_cache(
                 flag(0, true),
                 flag(1, true),
                 flag(2, false),
                 flag(3, false),
                 flag(4, false),
             )
-            .map_err(|e| format!("清理失败: {e}"))?;
-            Ok(merge_ok(r))
+            .map_err(|e| format!("清理失败: {e}"))
         }
         // ── 去重 / 格式修复（SourcesMixin 对位） ──
         "find_duplicates" => {
             let done = services::discovery::processed_paths();
             let groups = hammy_engine::dedup::find_duplicates(
-                &services::discovery::processable_videos(),
+                &services::discovery::collect_all(),
                 Some(&done),
             );
             let mut out: Vec<Value> = Vec::new();
@@ -394,20 +390,11 @@ fn dispatch(
             Ok(services::llama_cpp::get_llama_releases(force))
         }
         "install_llama" => {
-            let build_sel = arg_str(args, 0, "build_sel")?;
-            let proxy = args
-                .get(1)
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            // Python 对位：channel ∈ stable/pre
-            let channel = args
-                .get(2)
-                .and_then(Value::as_str)
-                .unwrap_or("stable")
-                .to_string();
+            let build_sel = args.first().and_then(Value::as_str).unwrap_or("");
+            let proxy = args.get(1).and_then(Value::as_str).unwrap_or("");
+            let channel = args.get(2).and_then(Value::as_str).unwrap_or("stable");
             Ok(services::llama_cpp::install_llama(
-                &build_sel, &proxy, &channel,
+                build_sel, proxy, channel,
             ))
         }
         "remove_llama" => Ok(services::llama_cpp::remove_llama()),
@@ -432,26 +419,17 @@ fn dispatch(
             Ok(services::llama_cpp::set_llama_enabled(enabled))
         }
         "ensure_llama_running" => Ok(services::llama_cpp::ensure_llama_running()),
-        "auto_run_llama" => Ok(services::llama_cpp::auto_run_llama()),
-        // ── 语音转录（experimental.py transcribe 段对位，transcribe.cpp） ──
+        // ── 语音转录（transcribe.cpp） ──
         "get_transcribe_status" => Ok(services::transcribe::get_transcribe_status()),
         "set_transcribe_config" => {
-            let values = args
-                .first()
-                .filter(|v| v.is_object())
-                .cloned()
-                .ok_or_else(|| "参数 values 必须是对象".to_string())?;
+            let values = args.first().cloned().unwrap_or_else(|| json!({}));
             Ok(services::transcribe::set_transcribe_config(&values))
         }
         "set_transcribe_enabled" => {
-            let enabled = args
-                .first()
-                .and_then(Value::as_bool)
-                .ok_or_else(|| "参数 enabled 必须是布尔值".to_string())?;
+            let enabled = args.first().and_then(Value::as_bool).unwrap_or(false);
             Ok(services::transcribe::set_transcribe_enabled(enabled))
         }
         "install_transcribe" => {
-            // Python 默认：model="sensevoice", inject_model="sensevoice"
             let model = args.first().and_then(Value::as_str).unwrap_or("sensevoice");
             let inject_model = args.get(1).and_then(Value::as_str).unwrap_or("sensevoice");
             Ok(services::transcribe::install_transcribe(
@@ -460,8 +438,8 @@ fn dispatch(
             ))
         }
         "download_transcribe_model" => {
-            let model_key = arg_str(args, 0, "model_key")?;
-            Ok(services::transcribe::download_transcribe_model(&model_key))
+            let model_key = args.first().and_then(Value::as_str).unwrap_or("");
+            Ok(services::transcribe::download_transcribe_model(model_key))
         }
         "remove_transcribe" => Ok(services::transcribe::remove_transcribe_with_lock()),
         "detect_speech" => {
@@ -499,10 +477,9 @@ fn dispatch(
             ))
         }
         "model_open_repo" => {
-            let source = arg_str(args, 0, "source")?;
-            let repo_id = arg_str(args, 1, "repo_id")?;
-            let r = services::models_api::model_open_repo(&source, &repo_id);
-            // Python 对位：webbrowser.open 在 API 内执行（services 禁 FFI，经 shell_integrations）
+            let source = args.first().and_then(Value::as_str).unwrap_or("hf");
+            let repo_id = args.get(1).and_then(Value::as_str).unwrap_or("");
+            let r = services::models_api::model_open_repo(source, repo_id);
             if r.get("ok").and_then(Value::as_bool) == Some(true) {
                 if let Some(url) = r.get("url").and_then(Value::as_str) {
                     if let Err(e) = shell_integrations::open_url_default_browser(url) {
@@ -513,15 +490,11 @@ fn dispatch(
             Ok(r)
         }
         "model_repo_files" => {
-            let source = arg_str(args, 0, "source")?;
-            let repo_id = arg_str(args, 1, "repo_id")?;
-            let revision = args
-                .get(2)
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
+            let source = args.first().and_then(Value::as_str).unwrap_or("hf");
+            let repo_id = args.get(1).and_then(Value::as_str).unwrap_or("");
+            let revision = args.get(2).and_then(Value::as_str).unwrap_or("");
             Ok(services::models_api::model_repo_files(
-                &source, &repo_id, &revision,
+                source, repo_id, revision,
             ))
         }
         "model_download" => {
@@ -754,7 +727,7 @@ fn dispatch(
             let mut old_dirs: Vec<String> = Vec::new();
             for fp in &paths {
                 let p = std::path::Path::new(fp);
-                if !p.is_file() {
+                if !hammy_engine::utils::path_stat(p).is_ok_and(|m| m.is_file()) {
                     errors.push(format!("{}: 文件不存在", file_name_of(fp)));
                     continue;
                 }
@@ -763,7 +736,9 @@ fn dispatch(
                     .and_then(|d| d.file_name())
                     .map(|n| n.to_string_lossy().to_lowercase())
                     .unwrap_or_default();
-                if parent_name != "_failed" && parent_name != hammy_engine::dedup::DUPLICATES_DIR {
+                if parent_name != hammy_engine::env::FAILED_DIR
+                    && parent_name != hammy_engine::env::DUPLICATES_DIR
+                {
                     errors.push(format!("{}: 不在排除目录中", file_name_of(fp)));
                     continue;
                 }
@@ -1033,7 +1008,7 @@ fn process_cmd(
     Ok(r)
 }
 
-/// 原生标题栏明暗同步（DWM 属性 20，Win10 < 1809 回退属性 19）。
+/// 原生标题栏明暗同步（DWMWA_USE_IMMERSIVE_DARK_MODE = 20）。
 fn set_titlebar_dark(app: &AppHandle, dark: bool) -> Value {
     let Some(win) = app.get_webview_window("main") else {
         return json!({"ok": false, "error": "window native form unavailable"});
@@ -1044,10 +1019,8 @@ fn set_titlebar_dark(app: &AppHandle, dark: bool) -> Value {
     }
 }
 
-#[cfg(windows)]
 fn set_window_dark_titlebar(win: &tauri::WebviewWindow, dark: bool) -> Result<(), String> {
     use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
-    // tauri HWND 与 windows-sys 裸指针同构
     let hwnd = win.hwnd().map_err(|e| e.to_string())?.0;
     let value: i32 = if dark { 1 } else { 0 };
     let _ = unsafe {
@@ -1061,23 +1034,13 @@ fn set_window_dark_titlebar(win: &tauri::WebviewWindow, dark: bool) -> Result<()
     Ok(())
 }
 
-#[cfg(not(windows))]
-fn set_window_dark_titlebar(_win: &tauri::WebviewWindow, _dark: bool) -> Result<(), String> {
-    Ok(())
-}
-
-/// JS 推送队列上限（Python `constants.py PUSH_QUEUE_MAX`）。
 const PUSH_QUEUE_MAX: usize = 200;
-/// 连续推送失败达到该阈值后暂停（Python `js_push.py` 同值）。
-const PUSH_FAIL_PAUSE_THRESHOLD: usize = 50;
-const PUSH_FAIL_PAUSE: Duration = Duration::from_secs(5);
 
 struct UiPushState {
     /// 前端已注册 `ui` 监听（bridge.js invoke `ui_ready`）。
     ready: bool,
-    queue: VecDeque<Value>,
-    failures: usize,
-    paused_until: Option<Instant>,
+    /// `(is_log, payload)`：满队列优先淘汰日志项，保全状态事件。
+    queue: VecDeque<(bool, Value)>,
 }
 
 static UI_PUSH: OnceLock<Mutex<UiPushState>> = OnceLock::new();
@@ -1087,101 +1050,59 @@ fn ui_push_state() -> &'static Mutex<UiPushState> {
         Mutex::new(UiPushState {
             ready: false,
             queue: VecDeque::new(),
-            failures: 0,
-            paused_until: None,
         })
     })
 }
 
-fn emit_ui(app: &AppHandle, payload: &Value, method: &str) -> bool {
-    if let Err(e) = app.emit("ui", payload.clone()) {
-        // Python js_push flush 失败写 stderr（不进 GUI 日志）的对位
+fn emit_ui(app: &AppHandle, payload: Value, method: &str) {
+    if let Err(e) = app.emit("ui", payload) {
         log_bridge::stderr_line(&format!("[js_push] push_ui {method} 失败: {e}"));
-        return false;
     }
-    true
 }
 
-/// 入队并按上限裁剪（丢弃最旧）。
-fn queue_push(st: &mut UiPushState, payload: Value) {
-    st.queue.push_back(payload);
+fn queue_push(st: &mut UiPushState, is_log: bool, payload: Value) {
+    st.queue.push_back((is_log, payload));
     while st.queue.len() > PUSH_QUEUE_MAX {
-        st.queue.pop_front();
-    }
-}
-
-/// 发送并按连续失败计数决定是否暂停；暂停期内消息保留在队列。
-fn deliver_ui(st: &mut UiPushState, app: &AppHandle, payload: Value) {
-    let method = payload
-        .get("method")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
-    if emit_ui(app, &payload, &method) {
-        st.failures = 0;
-        return;
-    }
-    st.failures += 1;
-    if st.failures >= PUSH_FAIL_PAUSE_THRESHOLD {
-        log_bridge::stderr_line(&format!(
-            "[js_push] 连续失败 {} 条，WebView 可能已断开，暂停推送 {}s",
-            st.failures,
-            PUSH_FAIL_PAUSE.as_secs()
-        ));
-        st.failures = 0;
-        let until = Instant::now() + PUSH_FAIL_PAUSE;
-        st.paused_until = Some(until);
-        // 暂停到期后主动补发，避免批处理末尾消息滞留
-        let app = app.clone();
-        std::thread::spawn(move || {
-            std::thread::sleep(PUSH_FAIL_PAUSE);
-            let mut st = ui_push_state().lock().unwrap_or_else(|e| e.into_inner());
-            if st.paused_until == Some(until) {
-                st.paused_until = None;
-                flush_ui_queue(&mut st, &app);
-            }
-        });
-    }
-}
-
-/// 补发队列；命中暂停阈值时中止，剩余消息留在队列。
-fn flush_ui_queue(st: &mut UiPushState, app: &AppHandle) {
-    while let Some(payload) = st.queue.pop_front() {
-        deliver_ui(st, app, payload);
-        if st.paused_until.is_some() {
-            break;
+        if let Some(pos) = st.queue.iter().position(|(log, _)| *log) {
+            st.queue.remove(pos);
+        } else {
+            st.queue.pop_front();
         }
     }
 }
 
-/// 事件桥：Rust → 前端 `window.__ui.<method>`（Python js_push 对位；`ui_ready` 前入队补发）。
+/// 事件桥：Rust → 前端 `window.__ui.<method>`（`ui_ready` 前入队，就绪后补发）。
 pub fn push_ui(app: &AppHandle, method: &str, args: &[Value]) {
     let payload = json!({"method": method, "args": args});
-    let mut st = ui_push_state().lock().unwrap_or_else(|e| e.into_inner());
-    if !st.ready {
-        queue_push(&mut st, payload);
-        return;
-    }
-    if let Some(until) = st.paused_until {
-        if Instant::now() < until {
-            queue_push(&mut st, payload);
+    let is_log = matches!(method, "appendLog" | "appendLlamaLog");
+    let ready = {
+        let mut st = ui_push_state().lock().unwrap_or_else(|e| e.into_inner());
+        if !st.ready {
+            queue_push(&mut st, is_log, payload);
             return;
         }
-        st.paused_until = None;
-        flush_ui_queue(&mut st, app);
-        if st.paused_until.is_some() {
-            queue_push(&mut st, payload);
-            return;
-        }
+        st.ready
+    };
+    if ready {
+        emit_ui(app, payload, method);
     }
-    deliver_ui(&mut st, app, payload);
 }
 
-/// 前端 `ui` 监听就绪：补发积压队列。
+/// 前端 `ui` 监听就绪：取出积压队列并在锁外补发。
 pub fn mark_ui_ready(app: &AppHandle) {
-    let mut st = ui_push_state().lock().unwrap_or_else(|e| e.into_inner());
-    st.ready = true;
-    flush_ui_queue(&mut st, app);
+    let pending: Vec<Value> = {
+        let mut st = ui_push_state().lock().unwrap_or_else(|e| e.into_inner());
+        st.ready = true;
+        st.queue.drain(..).map(|(_, p)| p).collect()
+    };
+    for payload in pending {
+        let method = payload
+            .get("method")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        emit_ui(app, payload, &method);
+    }
 }
 
 #[cfg(test)]

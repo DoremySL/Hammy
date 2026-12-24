@@ -4,7 +4,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import unittest
 
 from batch_rename.ai import (
-    _extract_first_json, _clean_tags, _parse_ai_response, _get_ci, AIFormatError,
+    _extract_first_json, _clean_tags, _parse_ai_response, AIFormatError,
 )
 
 
@@ -59,16 +59,6 @@ class TestExtractFirstJson(unittest.TestCase):
             {"Title": "x", "tags": []})
 
 
-class TestGetCi(unittest.TestCase):
-    def test_case_insensitive(self):
-        data = {"Title": "x", "plot": "p"}
-        self.assertEqual(_get_ci(data, "title"), "x")
-        self.assertEqual(_get_ci(data, "PLOT"), "p")
-
-    def test_missing(self):
-        self.assertIsNone(_get_ci({"a": 1}, "title"))
-
-
 class TestCleanTags(unittest.TestCase):
     def test_dedup(self):
         self.assertEqual(_clean_tags(["a", "b", "a"]), ["a", "b"])
@@ -115,16 +105,6 @@ class TestParseAiResponse(unittest.TestCase):
 
     def test_array_wrapped(self):
         self.assertEqual(_parse_ai_response('[{"title":"x"}]'), {"title": "x"})
-
-    def test_trailing_comma(self):
-        self.assertEqual(_parse_ai_response('{"title":"x",}'), {"title": "x"})
-
-    def test_control_char_in_string(self):
-        raw = '{"title":"x","plot":"a\nb"}'
-        self.assertEqual(_parse_ai_response(raw), {"title": "x", "plot": "a\nb"})
-
-    def test_title_key_case_insensitive(self):
-        self.assertEqual(_parse_ai_response('{"TITLE":"x"}'), {"TITLE": "x"})
 
 
 if __name__ == "__main__":

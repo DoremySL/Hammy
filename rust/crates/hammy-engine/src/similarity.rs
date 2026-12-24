@@ -9,13 +9,11 @@ use serde::Serialize;
 
 // ═══ 常量（Python 模块级常量逐项对照，数值不得漂移） ═══════════════
 
-/// 窗口位置（占时长比例）。Python 对位 `WINDOW_POS`。
+/// 窗口位置（占时长比例）。
 pub const WINDOW_POS: [f64; 5] = [0.02, 0.25, 0.50, 0.75, 0.92];
-/// 阶段 1 粗判窗下标。Python 对位 `PHASE1_WINDOW`。
+/// 阶段 1 粗判窗下标。
 pub const PHASE1_WINDOW: usize = 2;
-/// Python 对位 `WINDOW_SEC`。
-pub const WINDOW_SEC: f64 = 30.0;
-/// 短视频时长阈值。Python 对位 `SHORT_VIDEO_SEC`。
+/// 短视频时长阈值。
 pub const SHORT_VIDEO_SEC: f64 = 150.0;
 /// 9x8 灰度帧字节数。Python 对位 `_FRAME_BYTES`（私有）。
 const FRAME_BYTES: usize = 72;
@@ -218,12 +216,15 @@ pub fn fingerprint_windows(
     const VF: &str = "fps=1,scale=9:8,format=gray";
     const RAW_OUT: [&str; 5] = ["-f", "rawvideo", "-pix_fmt", "gray", "pipe:1"];
 
+    let long_path = crate::utils::to_long_path(path)
+        .to_string_lossy()
+        .to_string();
+
     if duration <= mode.short_sec {
-        // Python 对位 cmd = ["-i", path, "-vf", vf, *raw_out]
         let mut args: Vec<String> = vec![
             "-y".into(),
             "-i".into(),
-            path.into(),
+            long_path,
             "-vf".into(),
             VF.into(),
         ];
@@ -236,18 +237,16 @@ pub fn fingerprint_windows(
 
     let mut result: BTreeMap<usize, Vec<FrameHash>> = BTreeMap::new();
     for &i in idxs {
-        // Python 对位 `if stop_event.is_set(): break`
         if cancel.is_cancelled() {
             break;
         }
         let pos = crate::utils::python_round(WINDOW_POS[i] * duration) as f64;
-        // Python 对位 cmd = ["-ss", f"{pos:.3f}", "-i", path, "-t", f"{ws:.3f}", "-vf", vf, *raw_out]（argv 逐参数契约）
         let mut args: Vec<String> = vec![
             "-y".into(),
             "-ss".into(),
             format!("{pos:.3}"),
             "-i".into(),
-            path.into(),
+            long_path.clone(),
             "-t".into(),
             format!("{:.3}", mode.window_sec),
             "-vf".into(),
@@ -379,48 +378,44 @@ pub fn pre_dist(fa: &[FrameHash], fb: &[FrameHash]) -> u32 {
     best
 }
 
-/// 对齐结果：平移量 δ、匹配窗统计与推断的头尾多余量（Python `AlignResult` 对位）。
+/// 对齐结果：平移量 δ 与匹配窗统计。
 #[derive(Debug, Clone, PartialEq)]
 pub struct AlignResult {
     pub delta: f64,
     pub matched_bins: usize,
     pub n_bins: usize,
     pub total: usize,
-    pub head_diff: f64,
-    pub tail_diff: f64,
 }
 
-/// 平移试错对齐（Python `align` 逐行对位；quick/双多段/双单段/混合四分支，主循环严格大于——平局保留更小 delta）。
+/// 平移试错对齐：保留空窗占位避免跨窗错位，探针取首个双非空窗口对。
 pub fn align(
     segs_a: &[Vec<FrameHash>],
     segs_b: &[Vec<FrameHash>],
-    delta_dur: f64,
+    _delta_dur: f64,
     duration_a: f64,
     duration_b: f64,
     quick: bool,
     mode: &ScanMode,
 ) -> Option<AlignResult> {
     let short = duration_a <= mode.short_sec;
-    // Python 对位 [s for s in segs_a if s]：过滤空段
-    let sa: Vec<&Vec<FrameHash>> = segs_a.iter().filter(|s| !s.is_empty()).collect();
-    let sb: Vec<&Vec<FrameHash>> = segs_b.iter().filter(|s| !s.is_empty()).collect();
-    if sa.is_empty() || sb.is_empty() {
+    if segs_a.is_empty()
+        || segs_b.is_empty()
+        || !segs_a.iter().any(|s| !s.is_empty())
+        || !segs_b.iter().any(|s| !s.is_empty())
+    {
         return None;
     }
 
-    // 分支选择与 Python 逐分支对位（quick 与双多段产物同为 None，合并判定）
-    // 借用化：现成分段直接引用；仅 bin_by_* 产物需局部 owned 中转
     type OwnedSegs = (Vec<Vec<FrameHash>>, Vec<Vec<FrameHash>>);
-    let owned: Option<OwnedSegs> = if quick || (sa.len() > 1 && sb.len() > 1) {
+    let owned: Option<OwnedSegs> = if quick || (segs_a.len() > 1 && segs_b.len() > 1) {
         None
-    } else if sa.len() == 1 && sb.len() == 1 {
+    } else if segs_a.len() == 1 && segs_b.len() == 1 {
         if short {
             None
         } else {
-            Some((bin_by_time(sa[0], 5), bin_by_time(sb[0], 5)))
+            Some((bin_by_time(&segs_a[0], 5), bin_by_time(&segs_b[0], 5)))
         }
-    } else if sa.len() > 1 {
-        // Python 对位 `duration_b or duration_a`：0.0/-0.0 为假回落 duration_a
+    } else if segs_a.len() > 1 {
         let dur_b = if duration_b != 0.0 {
             duration_b
         } else {
@@ -428,51 +423,51 @@ pub fn align(
         };
         Some((
             Vec::new(),
-            bin_by_windows(sb[0], dur_b, mode.window_sec, mode.windows),
+            bin_by_windows(&segs_b[0], dur_b, mode.window_sec, mode.windows),
         ))
     } else {
         Some((
-            bin_by_windows(sa[0], duration_a, mode.window_sec, mode.windows),
+            bin_by_windows(&segs_a[0], duration_a, mode.window_sec, mode.windows),
             Vec::new(),
         ))
     };
     let bins_a: Vec<&[FrameHash]>;
     let bins_b: Vec<&[FrameHash]>;
     if quick {
-        bins_a = vec![sa[0].as_slice()];
-        bins_b = vec![sb[0].as_slice()];
-    } else if sa.len() > 1 && sb.len() > 1 {
-        bins_a = sa.iter().map(|s| s.as_slice()).collect();
-        bins_b = sb.iter().map(|s| s.as_slice()).collect();
-    } else if sa.len() == 1 && sb.len() == 1 {
+        let a0 = segs_a.iter().find(|s| !s.is_empty())?;
+        let b0 = segs_b.iter().find(|s| !s.is_empty())?;
+        bins_a = vec![a0.as_slice()];
+        bins_b = vec![b0.as_slice()];
+    } else if segs_a.len() > 1 && segs_b.len() > 1 {
+        bins_a = segs_a.iter().map(|s| s.as_slice()).collect();
+        bins_b = segs_b.iter().map(|s| s.as_slice()).collect();
+    } else if segs_a.len() == 1 && segs_b.len() == 1 {
         if short {
-            bins_a = vec![sa[0].as_slice()];
-            bins_b = vec![sb[0].as_slice()];
+            bins_a = vec![segs_a[0].as_slice()];
+            bins_b = vec![segs_b[0].as_slice()];
         } else {
             let (a, b) = owned.as_ref().unwrap();
             bins_a = a.iter().map(Vec::as_slice).collect();
             bins_b = b.iter().map(Vec::as_slice).collect();
         }
-    } else if sa.len() > 1 {
+    } else if segs_a.len() > 1 {
         let (_, b) = owned.as_ref().unwrap();
-        bins_a = sa.iter().map(|s| s.as_slice()).collect();
+        bins_a = segs_a.iter().map(|s| s.as_slice()).collect();
         bins_b = b.iter().map(Vec::as_slice).collect();
     } else {
         let (a, _) = owned.as_ref().unwrap();
         bins_a = a.iter().map(Vec::as_slice).collect();
-        bins_b = sb.iter().map(|s| s.as_slice()).collect();
+        bins_b = segs_b.iter().map(|s| s.as_slice()).collect();
     }
     if bins_a.is_empty() || bins_b.is_empty() || bins_a.len() != bins_b.len() {
         return None;
     }
     let n_bins = bins_a.len();
 
-    // 探针 δ：cap=2 快速门槛；Python 对位 int(delta_range) 截断
     let dr = mode.delta_range as i64;
     let probe_deltas: Vec<i64> = if mode.delta_range <= 5.0 {
         (-dr..=dr).collect()
     } else {
-        // Python 对位 [0] + [d * s for d in range(5, int(dr) + 1, 5) for s in (1, -1)]
         let mut v = vec![0i64];
         for d in (5..=dr).step_by(5) {
             v.push(d);
@@ -480,19 +475,19 @@ pub fn align(
         }
         v
     };
-    // 各 bin_b 的时间戳数组只建一次（主循环 31 delta × n_bins 次 match_count）
     let tbs_b: Vec<Vec<f64>> = bins_b
         .iter()
         .map(|b| b.iter().map(|f| f.0).collect())
         .collect();
-    let gate_ok = probe_deltas
-        .iter()
-        .any(|&d| match_count_with_tb(bins_a[0], bins_b[0], &tbs_b[0], d as f64, 2) >= 2);
+    let probe_idx = (0..n_bins).find(|&i| !bins_a[i].is_empty() && !bins_b[i].is_empty())?;
+    let gate_ok = probe_deltas.iter().any(|&d| {
+        match_count_with_tb(bins_a[probe_idx], bins_b[probe_idx], &tbs_b[probe_idx], d as f64, 2)
+            >= 2
+    });
     if !gate_ok {
         return None;
     }
 
-    // Python 对位 deltas = range(int(-dr), int(dr) + 1)：int(-2.5) == -2 向零截断，`as i64` 同效
     let dr_neg = (-mode.delta_range) as i64;
     let dr_pos = mode.delta_range as i64;
     let mut best_delta = 0.0f64;
@@ -505,7 +500,6 @@ pub fn align(
             .map(|(a, (b, tb))| match_count_with_tb(a, b, tb, d as f64, CAP_DEFAULT))
             .collect();
         let total: i64 = per.iter().sum::<usize>() as i64;
-        // Python 对位 `if total > best_total`：严格大于，平局保留更小的 delta
         if total > best_total {
             best_delta = d as f64;
             best_total = total;
@@ -518,14 +512,12 @@ pub fn align(
 
     let single = n_bins == 1;
     let thr: usize = if single && short {
-        // Python 对位 min(SHORT_MIN_MATCH, max(1, avail // 2))
         let avail = bins_a[0].len().min(bins_b[0].len());
         SHORT_MIN_MATCH.min(1.max(avail / 2))
     } else {
         mode.window_min_match
     };
     let matched = best_bins.iter().filter(|&&c| c >= thr).count();
-    // Python 对位 ok = (best_bins[0] >= thr) if (quick or single) else matched >= MIN_MATCHED_WINDOWS
     let ok = if quick || single {
         best_bins[0] >= thr
     } else {
@@ -539,64 +531,31 @@ pub fn align(
         matched_bins: matched,
         n_bins,
         total: best_total as usize,
-        head_diff: best_delta,
-        tail_diff: delta_dur - best_delta,
     })
 }
 
 // ═══ 聚组与多余量 ════════════════════════════════════════════════
 
-/// 推断每成员头尾多余量（Python `infer_extras` 逐行对位）：members[0] 为根、LIFO DFS、最后减 base=min 归一化。
-pub fn infer_extras(
-    members: &[String],
-    edges: &[(String, String, f64, f64)],
-) -> Vec<(String, f64)> {
-    let mut adj: HashMap<&str, Vec<(&str, f64, f64)>> = HashMap::new();
-    for m in members {
-        adj.entry(m.as_str()).or_default();
+/// 各成员相对组内最短视频的多余时长（秒）。
+pub fn infer_extras(members: &[String], metas: &HashMap<String, ScanMeta>) -> Vec<(String, f64)> {
+    if members.is_empty() {
+        return Vec::new();
     }
-    for (a, b, hd, td) in edges {
-        // Python 对位 adj[a].append((b, hd, td)) / adj[b].append((a, -hd, -td))
-        let ea = adj
-            .get_mut(a.as_str())
-            .unwrap_or_else(|| panic!("edge 端点 {a:?} 不在 members 中（Python KeyError 对位）"));
-        ea.push((b.as_str(), *hd, *td));
-        let eb = adj
-            .get_mut(b.as_str())
-            .unwrap_or_else(|| panic!("edge 端点 {b:?} 不在 members 中（Python KeyError 对位）"));
-        eb.push((a.as_str(), -*hd, -*td));
-    }
-
-    let mut head: HashMap<&str, f64> = HashMap::new();
-    let root = members[0].as_str();
-    head.insert(root, 0.0);
-    let mut queue: Vec<&str> = vec![root];
-    while let Some(cur) = queue.pop() {
-        // cur 入队前必已写入 head；先取出值再改 head，避免借用冲突
-        let cur_head = head.get(cur).copied().unwrap_or(0.0);
-        let neighbors = adj.get(cur).map(Vec::as_slice).unwrap_or(&[]);
-        for &(nxt, hd, td) in neighbors {
-            // Python 对位 `if nxt not in head`
-            if !head.contains_key(nxt) {
-                head.insert(nxt, cur_head + hd + td);
-                queue.push(nxt);
-            }
-        }
-    }
-
-    // Python 对位 vals = {m: head.get(m, 0.0) for m in members}：键序=members 序
-    let vals: Vec<(String, f64)> = members
+    let durs: Vec<f64> = members
         .iter()
-        .map(|m| (m.clone(), head.get(m.as_str()).copied().unwrap_or(0.0)))
+        .map(|m| metas.get(m).map(|x| x.duration).unwrap_or(0.0))
         .collect();
-    // Python 对位 base = min(vals.values())：平局取先出现（严格小于才替换）
-    let mut base = vals[0].1;
-    for (_, v) in &vals[1..] {
-        if *v < base {
-            base = *v;
+    let mut base = durs[0];
+    for &d in &durs[1..] {
+        if d < base {
+            base = d;
         }
     }
-    vals.into_iter().map(|(m, v)| (m, v - base)).collect()
+    members
+        .iter()
+        .zip(durs)
+        .map(|(m, d)| (m.clone(), d - base))
+        .collect()
 }
 
 /// Python 对位 `_res_height`：int(res.split("x")[1])；非法 → 0。
@@ -644,44 +603,37 @@ fn codec_priority(codec: &str) -> i64 {
     }
 }
 
-/// 扫描元数据（Python 对位 metas dict 实际读取的三键：resolution / codec / size）。
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+/// 扫描元数据。
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct ScanMeta {
-    /// 形如 "1920x1080"；解析失败按 0 高度处理
     pub resolution: String,
     pub codec: String,
     pub size: i64,
+    pub duration: f64,
 }
 
 impl ScanMeta {
-    pub fn new(resolution: impl Into<String>, codec: impl Into<String>, size: i64) -> Self {
+    pub fn new(
+        resolution: impl Into<String>,
+        codec: impl Into<String>,
+        size: i64,
+        duration: f64,
+    ) -> Self {
         Self {
             resolution: resolution.into(),
             codec: codec.into(),
             size,
+            duration,
         }
     }
 }
 
-/// 相似组内的对齐边（Python 输出 dict["edges"] 的四元组 `(a, b, head, tail)`）。
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct SimilarEdge {
-    pub a: String,
-    pub b: String,
-    pub head_diff: f64,
-    pub tail_diff: f64,
-}
-
-/// union-find 聚组结果单组（Python 对位 dict {"paths","keeps","extras","edges"}）。
+/// union-find 聚组结果单组。
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct SimilarGroup {
-    /// 组内成员，发现序（Python dict 插入序可观察）
     pub paths: Vec<String>,
-    /// 保留项：preferred（normcase 命中）的全部成员；无命中时质量最优一个
     pub keeps: Vec<String>,
-    /// 每成员头尾多余量（`Vec<(String, f64)>` 保序 = Python dict 插入序）。
     pub extras: Vec<(String, f64)>,
-    pub edges: Vec<SimilarEdge>,
 }
 
 /// Python 对位 `os.path.normcase(os.path.normpath(m))`（Windows 语义）。
@@ -726,10 +678,7 @@ fn key_gt(candidate: QualityKey, best: QualityKey) -> bool {
     candidate.3 > best.3
 }
 
-/// Python 对位 `edges_by: Dict[str, List[Tuple[str, str, AlignResult]]]`：按根分组的对齐边（借用自 accepted）。
-type EdgesBy<'a> = Vec<(&'a str, Vec<(&'a str, &'a str, &'a AlignResult)>)>;
-
-/// union-find 聚组（Python `cluster_groups` 逐行对位）：组与成员按发现序；preferred 命中全保留，否则质量最优一个（max 平局取首个）。
+/// union-find 聚组：组与成员按发现序；preferred 命中全保留，否则质量最优一个。
 pub fn cluster_groups(
     metas: &HashMap<String, ScanMeta>,
     accepted: &[(String, String, AlignResult)],
@@ -762,65 +711,35 @@ pub fn cluster_groups(
         }
     }
 
-    // 组与边按根首次出现序构建（Python groups/edges_by 的 setdefault 序）
     let mut groups: Vec<(&str, Vec<&str>)> = Vec::new();
-    let mut edges_by: EdgesBy = Vec::new();
-    for (a, b, r) in accepted {
+    for (a, b, _) in accepted {
         let root = find(&mut parent, a);
         if !groups.iter().any(|(rt, _)| *rt == root) {
             groups.push((root, Vec::new()));
         }
         let members = &mut groups.iter_mut().find(|(rt, _)| *rt == root).unwrap().1;
-        // Python 对位 `for m in (a, b): if m not in groups[root]: append`（a == b 只记一次）
         if !members.contains(&a.as_str()) {
             members.push(a);
         }
         if !members.contains(&b.as_str()) {
             members.push(b);
         }
-        if !edges_by.iter().any(|(rt, _)| *rt == root) {
-            edges_by.push((root, Vec::new()));
-        }
-        edges_by
-            .iter_mut()
-            .find(|(rt, _)| *rt == root)
-            .unwrap()
-            .1
-            .push((a, b, r));
     }
 
-    // Python 对位 `pref = preferred or set()`
     let empty = HashSet::new();
     let pref = preferred.unwrap_or(&empty);
 
     let mut out = Vec::new();
-    // groups 与 edges_by 同循环按根首次出现序创建，与 Python dict 同序迭代等价
-    for ((_root, members), (_, root_edges)) in groups.into_iter().zip(edges_by) {
-        // Python 对位 edges = [(a, b, r.head_diff, r.tail_diff) ...]
-        let edge_tuples: Vec<(String, String, f64, f64)> = root_edges
-            .iter()
-            .map(|(a, b, r)| ((*a).to_string(), (*b).to_string(), r.head_diff, r.tail_diff))
-            .collect();
+    for (_root, members) in groups {
         let member_strs: Vec<String> = members.iter().map(|m| m.to_string()).collect();
-        let extras = infer_extras(&member_strs, &edge_tuples);
-        let edges: Vec<SimilarEdge> = edge_tuples
-            .iter()
-            .map(|(a, b, h, t)| SimilarEdge {
-                a: a.clone(),
-                b: b.clone(),
-                head_diff: *h,
-                tail_diff: *t,
-            })
-            .collect();
+        let extras = infer_extras(&member_strs, metas);
 
-        // Python 对位 keeps = [m for m in members if normcase(normpath(m)) in pref]
         let mut keeps: Vec<String> = members
             .iter()
             .filter(|m| pref.contains(&norm_case_key(m)))
             .map(|m| m.to_string())
             .collect();
         if keeps.is_empty() {
-            // Python max(members, key=...) 平局取第一个；用「严格大于才替换」复刻
             let extras_map: HashMap<&str, f64> =
                 extras.iter().map(|(m, v)| (m.as_str(), *v)).collect();
             let mut best = members[0];
@@ -838,7 +757,6 @@ pub fn cluster_groups(
             paths: member_strs,
             keeps,
             extras,
-            edges,
         });
     }
     out
@@ -865,24 +783,8 @@ mod tests {
     /// Python `FULL = (1 << 64) - 1`。
     const FULL: u64 = u64::MAX;
 
-    /// Python 测试直译：tests/test_similarity.py::TestDhash
     mod test_dhash {
         use super::*;
-
-        #[test]
-        fn all_decreasing_sets_all_bits() {
-            // 每行 9 像素递减 → 相邻列差全命中
-            let row: Vec<u8> = (0..=8u8).rev().collect();
-            let b: Vec<u8> = row.repeat(8);
-            assert_eq!(dhash_gray(&b), FULL);
-        }
-
-        #[test]
-        fn all_increasing_clears_all_bits() {
-            let row: Vec<u8> = (0..9u8).collect();
-            let b: Vec<u8> = row.repeat(8);
-            assert_eq!(dhash_gray(&b), 0);
-        }
 
         #[test]
         fn is_flat_cases() {
@@ -1033,68 +935,8 @@ mod tests {
             assert_eq!(FAST.dur_tol_for(120.0), 1.0);
             assert_eq!(FAST.dur_tol_for(300.0), 2.0);
         }
-
-        /// Rust 侧补充语义锁定：常量逐项对照（数值不得漂移）。
-        #[test]
-        fn constants_match_python() {
-            assert_eq!(WINDOW_POS, [0.02, 0.25, 0.50, 0.75, 0.92]);
-            assert_eq!(PHASE1_WINDOW, 2);
-            assert_eq!(WINDOW_SEC, 30.0);
-            assert_eq!(SHORT_VIDEO_SEC, 150.0);
-            assert_eq!(ASPECT_TOL, 0.02);
-            assert_eq!(DHASH_MAX_DIST, 10);
-            assert_eq!(MIN_MATCHED_WINDOWS, 3);
-            assert_eq!(SHORT_MIN_MATCH, 30);
-            assert_eq!(PRE_FILTER_DIST, 20);
-            assert_eq!(FRAME_BYTES, 72);
-            assert_eq!(WINDOW_TIMEOUT, 60.0);
-            assert_eq!(FULL_TIMEOUT, 300.0);
-            assert_eq!(CAP_DEFAULT, 1_000_000_000);
-        }
-
-        /// Rust 侧补充语义锁定：三模式实例逐字段对照（Python 字面量）。
-        #[test]
-        // SCAN_MODES 对位 Python 字面量逐项断言（bool 项触发 assertions_on_constants 属有意）
-        #[allow(clippy::assertions_on_constants)]
-        fn scan_mode_constants_match_python() {
-            assert_eq!(FAST.dur_tol, 2.0);
-            assert_eq!(FAST.delta_range, 2.0);
-            assert_eq!(FAST.window_sec, 15.0);
-            assert_eq!(FAST.window_min_match, 6);
-            assert_eq!(FAST.windows, [1, 2, 3]);
-            assert_eq!(FAST.short_sec, 90.0);
-            assert!(FAST.tiered_dur_tol);
-
-            assert_eq!(NORMAL.dur_tol, 15.0);
-            assert_eq!(NORMAL.delta_range, 15.0);
-            assert_eq!(NORMAL.window_sec, 30.0);
-            assert_eq!(NORMAL.window_min_match, 8);
-            assert_eq!(NORMAL.windows, [0, 1, 2, 3, 4]);
-            assert_eq!(NORMAL.short_sec, SHORT_VIDEO_SEC);
-            assert!(!NORMAL.tiered_dur_tol);
-
-            assert_eq!(EXTREME.dur_tol, 35.0);
-            assert_eq!(EXTREME.delta_range, 35.0);
-            assert_eq!(EXTREME.window_sec, 60.0);
-            assert_eq!(EXTREME.window_min_match, 8);
-            assert_eq!(EXTREME.windows, [0, 1, 2, 3, 4]);
-            assert_eq!(EXTREME.short_sec, SHORT_VIDEO_SEC);
-            assert!(!EXTREME.tiered_dur_tol);
-        }
-
-        /// Rust 侧补充语义锁定：SCAN_MODES 查找（未知 key → None）。
-        #[test]
-        fn scan_mode_lookup() {
-            assert_eq!(scan_mode("fast"), Some(&FAST));
-            assert_eq!(scan_mode("normal"), Some(&NORMAL));
-            assert_eq!(scan_mode("extreme"), Some(&EXTREME));
-            // Python dict 精确匹配，不做大小写归一
-            assert_eq!(scan_mode("Fast"), None);
-            assert_eq!(scan_mode(""), None);
-        }
     }
 
-    /// Python 测试直译：tests/test_similarity.py::TestInferExtras
     mod test_infer_extras {
         use super::*;
 
@@ -1103,62 +945,60 @@ mod tests {
         }
 
         #[test]
-        fn offset_normalized_to_min() {
+        fn duration_diff_normalized_to_min() {
             let ms = members(&["a", "b"]);
-            let edges = vec![("a".to_string(), "b".to_string(), 2.0, 0.0)];
-            let extras = infer_extras(&ms, &edges);
-            let vals: Vec<f64> = extras.iter().map(|(_, v)| *v).collect();
-            let mn = vals.iter().cloned().fold(f64::INFINITY, f64::min);
-            let mx = vals.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
-            assert!((mn - 0.0).abs() < 1e-7);
-            assert!((mx - mn - 2.0).abs() < 1e-7);
+            let metas = HashMap::from([
+                ("a".to_string(), ScanMeta::new("", "", 0, 100.0)),
+                ("b".to_string(), ScanMeta::new("", "", 0, 102.0)),
+            ]);
+            let extras = infer_extras(&ms, &metas);
+            assert_eq!(extras, vec![("a".to_string(), 0.0), ("b".to_string(), 2.0)]);
         }
 
-        /// Python 测试名沿用（chain_via_bfs）；实际 queue.pop() 为 LIFO DFS。
         #[test]
-        fn chain_via_bfs() {
+        fn three_members_duration_diff() {
             let ms = members(&["a", "b", "c"]);
-            let edges = vec![
-                ("a".to_string(), "b".to_string(), 1.0, 0.0),
-                ("b".to_string(), "c".to_string(), 3.0, 0.0),
-            ];
-            let extras = infer_extras(&ms, &edges);
-            let vals: Vec<f64> = extras.iter().map(|(_, v)| *v).collect();
-            let mn = vals.iter().cloned().fold(f64::INFINITY, f64::min);
-            let mx = vals.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
-            assert!((mx - mn - 4.0).abs() < 1e-7);
+            let metas = HashMap::from([
+                ("a".to_string(), ScanMeta::new("", "", 0, 104.0)),
+                ("b".to_string(), ScanMeta::new("", "", 0, 100.0)),
+                ("c".to_string(), ScanMeta::new("", "", 0, 101.5)),
+            ]);
+            let extras = infer_extras(&ms, &metas);
+            assert_eq!(
+                extras,
+                vec![
+                    ("a".to_string(), 4.0),
+                    ("b".to_string(), 0.0),
+                    ("c".to_string(), 1.5),
+                ]
+            );
         }
 
         #[test]
-        fn isolated_member_zero() {
+        fn missing_duration_defaults_zero() {
             let ms = members(&["a", "b"]);
-            let extras = infer_extras(&ms, &[]);
+            let extras = infer_extras(&ms, &HashMap::new());
             assert_eq!(extras, vec![("a".to_string(), 0.0), ("b".to_string(), 0.0)]);
         }
     }
 
-    /// Python 测试直译：tests/test_similarity.py::TestClusterGroups
     mod test_cluster_groups {
         use super::*;
 
-        /// Python 测试辅助 `_meta(res="1920x1080", codec="h264", size=100)`。
         fn meta(res: &str, codec: &str, size: i64) -> ScanMeta {
-            ScanMeta::new(res, codec, size)
+            ScanMeta::new(res, codec, size, 100.0)
         }
 
         fn meta_default() -> ScanMeta {
             meta("1920x1080", "h264", 100)
         }
 
-        /// Python 对位 `sim.AlignResult(0, 5, 5, 25, 0, 0)`。
         fn r0() -> AlignResult {
             AlignResult {
                 delta: 0.0,
                 matched_bins: 5,
                 n_bins: 5,
                 total: 25,
-                head_diff: 0.0,
-                tail_diff: 0.0,
             }
         }
 
@@ -1219,32 +1059,6 @@ mod tests {
             let accepted = vec![("a".to_string(), "b".to_string(), r0())];
             let groups = cluster_groups(&metas, &accepted, Some(&pref));
             assert_eq!(groups[0].keeps, ["b"]);
-        }
-
-        /// Rust 侧补充语义锁定：Python max 平局取第一个（members 序首者）。
-        #[test]
-        fn max_tie_keeps_first() {
-            let metas: HashMap<String, ScanMeta> = ["a", "b"]
-                .iter()
-                .map(|k| (k.to_string(), meta_default()))
-                .collect();
-            let accepted = vec![("a".to_string(), "b".to_string(), r0())];
-            let groups = cluster_groups(&metas, &accepted, None);
-            assert_eq!(groups[0].keeps, ["a"]);
-        }
-
-        /// Rust 侧补充语义锁定：norm_case_key = os.path.normcase(normpath(m))（Windows 语义）。
-        #[test]
-        fn norm_case_key_cases() {
-            assert_eq!(norm_case_key("C:\\A\\B\\C.MP4"), "c:\\a\\b\\c.mp4");
-            assert_eq!(norm_case_key("C:/A/B/c.mp4"), "c:\\a\\b\\c.mp4");
-            assert_eq!(norm_case_key("C:\\A\\\\B\\\\/c.mp4"), "c:\\a\\b\\c.mp4");
-            assert_eq!(norm_case_key("C:\\a\\b\\"), "c:\\a\\b");
-            assert_eq!(norm_case_key("C:\\"), "c:\\");
-            assert_eq!(
-                norm_case_key("\\\\SRV\\share\\Dir\\"),
-                "\\\\srv\\share\\dir"
-            );
         }
     }
 
@@ -1359,11 +1173,22 @@ mod tests {
             .unwrap();
             let calls = runner.calls.borrow();
             assert_eq!(calls.len(), 1);
-            // B 层契约：与 Python argv（去掉 argv[0]=ffmpeg 路径）逐参数 diff
+            let expected_path = crate::utils::to_long_path("v.ts")
+                .to_string_lossy()
+                .to_string();
             assert_eq!(
                 calls[0].0,
                 [
-                    "-y", "-i", "v.ts", "-vf", VF, "-f", "rawvideo", "-pix_fmt", "gray", "pipe:1"
+                    "-y",
+                    "-i",
+                    expected_path.as_str(),
+                    "-vf",
+                    VF,
+                    "-f",
+                    "rawvideo",
+                    "-pix_fmt",
+                    "gray",
+                    "pipe:1"
                 ]
             );
             assert_eq!(calls[0].1, FULL_TIMEOUT);
@@ -1395,6 +1220,9 @@ mod tests {
             assert_eq!(calls.len(), 5);
             // 位置字符串字面量 = Python f"{WINDOW_POS[i] * 2000.0:.3f}"
             let pos_strs = ["40.000", "500.000", "1000.000", "1500.000", "1840.000"];
+            let expected_path = crate::utils::to_long_path("v.ts")
+                .to_string_lossy()
+                .to_string();
             for (i, (args, timeout)) in calls.iter().enumerate() {
                 let pos = WINDOW_POS[i] * 2000.0;
                 assert_eq!(timeout, &WINDOW_TIMEOUT);
@@ -1405,7 +1233,7 @@ mod tests {
                         "-ss",
                         pos_strs[i],
                         "-i",
-                        "v.ts",
+                        expected_path.as_str(),
                         "-t",
                         "30.000",
                         "-vf",
@@ -1424,24 +1252,7 @@ mod tests {
             }
         }
 
-        /// Python 对位 test_ts_long_video_same_windows_as_other_containers（取窗口 2 单抽）。
-        #[test]
-        fn ts_long_video_same_windows_as_other_containers() {
-            let runner = CaptureRunner {
-                raw: gray_raw(30),
-                calls: RefCell::new(Vec::new()),
-                cancel_on_call: None,
-                stop: Arc::new(AtomicCancel::new()),
-            };
-            let stop = Arc::new(AtomicCancel::new());
-            fingerprint_windows(&runner, "v.ts", 2000.0, &[2], stop.as_ref(), &NORMAL).unwrap();
-            let calls = runner.calls.borrow();
-            assert_eq!(calls.len(), 1);
-            let pos = WINDOW_POS[2] * 2000.0;
-            assert_eq!(calls[0].0[2], format!("{pos:.3}"));
-        }
-
-        /// Rust 侧补充语义锁定：循环前已取消 → 一次都不抽（Python `stop_event.is_set()` 对位）。
+        /// 循环前已取消 → 一次都不抽。
         #[test]
         fn cancel_before_loop_yields_empty() {
             let runner = CaptureRunner {

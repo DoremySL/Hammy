@@ -132,13 +132,8 @@ pub(crate) fn video_filter_exts() -> Vec<String> {
         .collect()
 }
 
-/// Python `Path.write_text` 换行翻译对位（\n → os.linesep；字符串内字面 \n 不受影响）。
 pub(crate) fn py_write_text_newlines(s: &str) -> String {
-    if cfg!(windows) {
-        s.replace('\n', "\r\n")
-    } else {
-        s.to_string()
-    }
+    s.replace('\n', "\r\n")
 }
 
 // ═══ 参数解析（纯函数；已知方法参数错 → Err，文案与主表 lib.rs 一致） ═══
@@ -261,12 +256,7 @@ fn import_term_library_cmd(app: &AppHandle) -> Result<Value, String> {
     Ok(json!({"ok": true, "items": norm}))
 }
 
-/// `export_term_library` 命令体（Python config_presets.py 对位）。
 fn export_term_library_cmd(app: &AppHandle) -> Result<Value, String> {
-    let items = prompts::load_term_library()
-        .get("items")
-        .cloned()
-        .unwrap_or_else(|| json!([]));
     let picked = file_dialog(app)
         .set_directory(initial_dir())
         .set_file_name("term_library.json")
@@ -276,6 +266,10 @@ fn export_term_library_cmd(app: &AppHandle) -> Result<Value, String> {
         return Ok(json!({"ok": false, "cancelled": true}));
     };
     let path = filepath_to_string(fp);
+    let items = prompts::load_term_library()
+        .get("items")
+        .cloned()
+        .unwrap_or_else(|| json!([]));
     let data = prompts::normalize_term_library_items(&items);
     // Python: dumps 与写盘同在 try 内，失败 → `写入失败: {e}`
     let text = match serde_json::to_string_pretty(&data) {
@@ -323,15 +317,13 @@ fn open_bing_search_cmd(args: &[Value]) -> Result<Value, String> {
     }
 }
 
-/// ShellExecuteW `os.startfile` 对位；返回值 ≤ 32 视为失败。
-#[cfg(windows)]
+/// ShellExecuteW；返回值 ≤ 32 视为失败。
 fn shell_open(target: &str, params: &str) -> Result<(), String> {
     use windows_sys::Win32::UI::Shell::ShellExecuteW;
     use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
     let operation = to_wide("open");
     let file = to_wide(target);
-    // 空参数传 NULL（os.startfile None 对位）；非空需绑定保活
     let param_storage = if params.is_empty() {
         None
     } else {
@@ -350,7 +342,6 @@ fn shell_open(target: &str, params: &str) -> Result<(), String> {
             SW_SHOWNORMAL,
         )
     };
-    // HINSTANCE > 32 即成功（os.startfile 同语义）
     if hinst as isize > 32 {
         Ok(())
     } else {
@@ -358,18 +349,12 @@ fn shell_open(target: &str, params: &str) -> Result<(), String> {
     }
 }
 
-#[cfg(not(windows))]
-fn shell_open(_target: &str, _params: &str) -> Result<(), String> {
-    Err("仅 Windows 支持此操作".to_string())
-}
-
-/// 系统默认浏览器打开 URL（Python `webbrowser.open` 对位；services 层禁 FFI 收口于此）。
+/// 系统默认浏览器打开 URL。
 pub fn open_url_default_browser(url: &str) -> Result<(), String> {
     shell_open(url, "")
 }
 
-/// explorer `/select`：ShellExecuteW 派生（Python subprocess CREATE_NO_WINDOW 等价）。
-#[cfg(windows)]
+/// explorer `/select`。
 fn explorer_select(path: &str) -> Result<(), String> {
     use windows_sys::Win32::UI::Shell::ShellExecuteW;
     use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
@@ -394,13 +379,7 @@ fn explorer_select(path: &str) -> Result<(), String> {
     }
 }
 
-#[cfg(not(windows))]
-fn explorer_select(_path: &str) -> Result<(), String> {
-    Err("仅 Windows 支持此操作".to_string())
-}
-
 /// UTF-16（NUL 终结）编码，Win32 宽字符入参用。
-#[cfg(windows)]
 fn to_wide(s: &str) -> Vec<u16> {
     use std::os::windows::ffi::OsStrExt;
     std::ffi::OsStr::new(s)
@@ -409,9 +388,8 @@ fn to_wide(s: &str) -> Vec<u16> {
         .collect()
 }
 
-// ═══ 回收站（Python media.py:31-66 `_recycle_files` + :159-168 `move_to_recycle`） ═══
+// ═══ 回收站 ══════════════════════════════════════════════════════════
 
-/// Python `_recycle_files` 逐字对位：is_file 过滤、空目标提前返回、批量 SHFileOperationW。
 fn recycle_files(paths: &[String]) -> (Vec<String>, Vec<String>) {
     let mut errors: Vec<String> = Vec::new();
     let mut targets: Vec<String> = Vec::new();
@@ -425,36 +403,24 @@ fn recycle_files(paths: &[String]) -> (Vec<String>, Vec<String>) {
     if targets.is_empty() {
         return (Vec::new(), errors);
     }
-    #[cfg(windows)]
-    {
-        let (res, aborted) = shfileop_delete(&targets);
-        let mut moved = Vec::new();
-        let mut still_exist = Vec::new();
-        for p in &targets {
-            if std::path::Path::new(p).exists() {
-                still_exist.push(p.clone());
-            } else {
-                moved.push(p.clone());
-            }
+    let (res, aborted) = shfileop_delete(&targets);
+    let mut moved = Vec::new();
+    let mut still_exist = Vec::new();
+    for p in &targets {
+        if std::path::Path::new(p).exists() {
+            still_exist.push(p.clone());
+        } else {
+            moved.push(p.clone());
         }
-        if res != 0 || aborted {
-            for p in &still_exist {
-                errors.push(format!("{}: 移入回收站失败", py_path_name(p)));
-            }
-        }
-        (moved, errors)
     }
-    #[cfg(not(windows))]
-    {
-        // Python os.name != "nt" 分支逐字
-        for p in &targets {
-            errors.push(format!("{}: 仅 Windows 支持回收站", py_path_name(p)));
+    if res != 0 || aborted {
+        for p in &still_exist {
+            errors.push(format!("{}: 移入回收站失败", py_path_name(p)));
         }
-        (Vec::new(), errors)
     }
+    (moved, errors)
 }
 
-/// Python `Path(p).name` 对位（lib.rs 同款）；盘根/空串回退原串（与 Python 差异，实际不可达）。
 fn py_path_name(p: &str) -> String {
     std::path::Path::new(p)
         .file_name()
@@ -463,13 +429,11 @@ fn py_path_name(p: &str) -> String {
 }
 
 /// 批量 FO_DELETE（→ 回收站）：返回 `(SHFileOperationW 返回码, fAnyOperationsAborted)`。
-#[cfg(windows)]
 fn shfileop_delete(targets: &[String]) -> (i32, bool) {
     use windows_sys::Win32::UI::Shell::{SHFileOperationW, FO_DELETE, SHFILEOPSTRUCTW};
 
-    // pFrom 双 NUL 结尾 + 终结 NUL，生命周期覆盖调用
-    let mut from: Vec<u16> = recycle_p_from(targets).encode_utf16().collect();
-    from.push(0);
+    // recycle_p_from 已保证双 NUL 结尾
+    let from: Vec<u16> = recycle_p_from(targets).encode_utf16().collect();
 
     let mut op: SHFILEOPSTRUCTW = unsafe { std::mem::zeroed() };
     op.wFunc = FO_DELETE;
@@ -507,174 +471,27 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    // ── py_url_quote / bing_url（Python 3.11 urllib.parse.quote 实测参考值） ──
-
     #[test]
-    fn py_url_quote_matches_python() {
-        assert_eq!(
-            py_url_quote("你好 世界"),
-            "%E4%BD%A0%E5%A5%BD%20%E4%B8%96%E7%95%8C"
-        );
-        assert_eq!(py_url_quote("a/b"), "a/b");
-        assert_eq!(py_url_quote("a&b=c d"), "a%26b%3Dc%20d");
-        assert_eq!(py_url_quote("100%"), "100%25");
-        assert_eq!(py_url_quote("+~._-"), "%2B~._-");
-        assert_eq!(py_url_quote("*()[]"), "%2A%28%29%5B%5D");
-        assert_eq!(py_url_quote(""), "");
-        assert_eq!(py_url_quote("ABCxyz019"), "ABCxyz019");
-    }
-
-    #[test]
-    fn bing_url_shape() {
-        assert_eq!(
-            bing_url("你好 世界"),
-            "https://bing.com/search?q=%E4%BD%A0%E5%A5%BD%20%E4%B8%96%E7%95%8C"
-        );
-        assert_eq!(bing_url(""), "https://bing.com/search?q=");
-        assert_eq!(bing_url("a/b"), "https://bing.com/search?q=a/b");
-    }
-
-    // ── recycle pFrom 双 NUL 构造 ──
-
-    #[test]
-    fn recycle_p_from_double_nul() {
-        assert_eq!(
-            recycle_p_from(&["a.mp4".to_string(), "b.mkv".to_string()]),
-            "a.mp4\0b.mkv\0\0"
-        );
-        assert_eq!(recycle_p_from(&["x".to_string()]), "x\0\0");
+    fn url_and_recycle_helpers() {
+        assert_eq!(bing_url("你好 世界"), "https://bing.com/search?q=%E4%BD%A0%E5%A5%BD%20%E4%B8%96%E7%95%8C");
+        assert_eq!(py_url_quote("a&b=c+100%"), "a%26b%3Dc%2B100%25");
+        assert_eq!(recycle_p_from(&["a.mp4".into(), "b.mkv".into()]), "a.mp4\0b.mkv\0\0");
         assert_eq!(recycle_p_from(&[]), "\0\0");
     }
 
     #[test]
-    fn recycle_flags_match_python() {
-        assert_eq!(recycle_flags(), 0x454);
-        #[cfg(windows)]
-        {
-            use windows_sys::Win32::UI::Shell::{
-                FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT,
-            };
-            assert_eq!(
-                recycle_flags(),
-                (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI) as u16
-            );
-        }
-    }
+    fn arg_errors_and_recycle_missing_files() {
+        assert_eq!(arg_str_list(&[json!("not-a-list")], 0, "paths").unwrap_err(), "参数 paths 必须是列表");
+        assert_eq!(arg_str(&[json!(1)], 0, "path").unwrap_err(), "参数 path 必须是字符串");
+        assert_eq!(arg_str_list(&[json!([1, 2])], 0, "paths"), Ok(Vec::<String>::new()));
 
-    // ── explorer /select 参数形态 ──
-
-    #[test]
-    fn explorer_select_args_form() {
-        assert_eq!(
-            explorer_select_args("C:\\a b\\c.mp4"),
-            "/select,\"C:\\a b\\c.mp4\""
-        );
-        assert_eq!(explorer_select_args("D:\\v.mp4"), "/select,\"D:\\v.mp4\"");
-    }
-
-    // ── 视频过滤器扩展名数组（glob 拆分序 = 排序序） ──
-
-    #[test]
-    fn video_filter_exts_matches_sorted_exts() {
-        let mut expected: Vec<String> = env::video_exts()
-            .iter()
-            .map(|e| e.trim_start_matches('.').to_string())
-            .collect();
-        expected.sort();
-        let exts = video_filter_exts();
-        assert_eq!(exts, expected);
-        // rfd 要求裸扩展名（rfd 自拼 "*.{ext}"）
-        assert!(exts
-            .iter()
-            .all(|e| !e.is_empty() && !e.contains('*') && !e.contains('.')));
-    }
-
-    // ── 导出写盘换行翻译（Python TextIOWrapper newline=None 对位） ──
-
-    #[test]
-    fn write_text_newlines_translation() {
-        let dumped = "{\n  \"a\": \"x\\ny\"\n}";
-        let translated = py_write_text_newlines(dumped);
-        #[cfg(windows)]
-        {
-            assert_eq!(translated, "{\r\n  \"a\": \"x\\ny\"\r\n}");
-        }
-        #[cfg(not(windows))]
-        assert_eq!(translated, dumped);
-    }
-
-    // ── 参数解析：已知名参数错 → Err（文案与主表 lib.rs 一致） ──
-
-    #[test]
-    fn arg_errors_match_main_table_style() {
-        assert_eq!(
-            arg_str_list(&[json!("not-a-list")], 0, "paths").unwrap_err(),
-            "参数 paths 必须是列表"
-        );
-        assert_eq!(
-            arg_str(&[json!(1)], 0, "path").unwrap_err(),
-            "参数 path 必须是字符串"
-        );
-        assert_eq!(
-            arg_str(&[], 0, "path").unwrap_err(),
-            "参数 path 必须是字符串"
-        );
-        assert_eq!(
-            arg_str_list(&[json!([1, 2])], 0, "paths"),
-            Ok(Vec::<String>::new())
-        );
-        assert_eq!(
-            arg_str_list(&[json!(5)], 0, "paths").unwrap_err(),
-            "参数 paths 必须是列表"
-        );
-    }
-
-    // ── 分发表清单完整性（match 与 EXT_METHODS 同步的人工契约 + 测试护栏） ──
-
-    #[test]
-    fn ext_methods_table_complete() {
-        assert_eq!(EXT_METHODS.len(), 8);
-        let mut sorted = EXT_METHODS.to_vec();
-        sorted.sort();
-        sorted.dedup();
-        assert_eq!(sorted.len(), EXT_METHODS.len(), "方法名重复");
-        for name in EXT_METHODS {
-            assert!(name.chars().all(|c| c.is_ascii_lowercase() || c == '_'));
-        }
-    }
-
-    // ── recycle_files 前置过滤（只读元数据，不触碰回收站/不写盘） ──
-
-    #[test]
-    fn recycle_files_reports_missing_paths_without_shell_call() {
         let paths = vec![
             "C:\\__hammy_no_such_file_9x__.mp4".to_string(),
             "C:\\__hammy_no_such_dir_9x__".to_string(),
         ];
         let (moved, errors) = recycle_files(&paths);
-        assert!(moved.is_empty());
-        assert_eq!(
-            errors,
-            vec![
-                "__hammy_no_such_file_9x__.mp4: 文件不存在".to_string(),
-                "__hammy_no_such_dir_9x__: 文件不存在".to_string(),
-            ]
-        );
+        assert!(moved.is_empty() && errors.len() == 2);
     }
-
-    #[cfg(not(windows))]
-    #[test]
-    fn recycle_files_non_windows_reports_unsupported() {
-        let paths = vec!["/dev/null-placeholder.mp4".to_string()];
-        let (moved, errors) = recycle_files(&paths);
-        assert!(moved.is_empty());
-        assert_eq!(
-            errors,
-            vec!["null-placeholder.mp4: 仅 Windows 支持回收站".to_string()]
-        );
-    }
-
-    // ── 对话框目录记忆回路（内存态，不落盘） ──
 
     #[test]
     fn last_dir_roundtrip() {

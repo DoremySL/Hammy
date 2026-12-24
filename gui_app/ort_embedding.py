@@ -5,9 +5,9 @@ import hashlib
 import json
 import os
 import queue
+import shutil
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 from dataclasses import dataclass
@@ -15,17 +15,19 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
 from batch_rename.env import SUBPROCESS_KWARGS
-from batch_rename.subprocess_registry import register_subprocess
-from batch_rename.utils import fmt_size
+from batch_rename.subprocess_registry import register_subprocess, unregister_subprocess
+from batch_rename.utils import force_rmtree
 from .env import APP_ROOT, PYTHON_EXE, make_logger
 from . import installer
 from .installer import (
     ensure_uv_and_mirror as _ensure_uv_and_mirror,
+    make_step_download_progress,
     pick_nvidia_mirror as _pick_nvidia_mirror,
     run_subprocess_streaming as _run_subprocess_streaming,
-    _terminate_proc,
-    _unlink_quiet,
+    terminate_proc,
+    unlink_quiet,
     venv_python_path,
+    write_params_tempfile,
     InstallSteps,
 )
 
@@ -81,15 +83,13 @@ def installed_variant() -> Optional[str]:
 
 def _ort_flavor() -> str:
     """venv 内实际安装的 onnxruntime 包（gpu = onnxruntime-gpu / cpu = onnxruntime）。"""
-    sites = [VENV_DIR / "Lib" / "site-packages"]
-    sites += sorted(VENV_DIR.glob("lib/python*/site-packages"))
-    for sp in sites:
-        if not sp.is_dir():
-            continue
-        if any(sp.glob("onnxruntime_gpu-*.dist-info")):
-            return "gpu"
-        if any(sp.glob("onnxruntime-*.dist-info")):
-            return "cpu"
+    sp = VENV_DIR / "Lib" / "site-packages"
+    if not sp.is_dir():
+        return ""
+    if any(sp.glob("onnxruntime_gpu-*.dist-info")):
+        return "gpu"
+    if any(sp.glob("onnxruntime-*.dist-info")):
+        return "cpu"
     return ""
 
 
@@ -175,7 +175,8 @@ def install_dependencies(
 
     steps.push(2)
     _log("━━ 步骤 2/4：创建虚拟环境 ━━", log_fn)
-    if not VENV_DIR.is_dir():
+    venv_existed = venv_python_path(VENV_DIR).exists()
+    if not venv_existed:
         rc, out = _run_subprocess_streaming(
             [uv, "venv", str(VENV_DIR), "--python", PYTHON_EXE],
             installer.UV_TIMEOUT_SEC, log_fn, stop_event,
@@ -189,16 +190,16 @@ def install_dependencies(
 
     steps.push(3)
     _log(f"━━ 步骤 3/4：安装 {ort_pkg} + numpy/tokenizers ━━", log_fn)
-    # 换设备重装前先卸旧包（含 nvidia CUDA 库，未装时 uv 跳过并告警）
-    rc, out = _run_subprocess_streaming(
-        [uv, "pip", "uninstall", "--python", venv_py,
-         "onnxruntime", "onnxruntime-gpu",
-         "nvidia-cuda-runtime", "nvidia-cuda-nvrtc", "nvidia-cufft",
-         "nvidia-curand", "nvidia-cudnn-cu13"],
-        _INSTALL_TIMEOUT_SEC, log_fn, stop_event,
-    )
-    if r := _cancelled():
-        return r
+    if venv_existed:
+        _run_subprocess_streaming(
+            [uv, "pip", "uninstall", "--python", venv_py,
+             "onnxruntime", "onnxruntime-gpu",
+             "nvidia-cuda-runtime", "nvidia-cuda-nvrtc", "nvidia-cufft",
+             "nvidia-curand", "nvidia-cudnn-cu13"],
+            _INSTALL_TIMEOUT_SEC, log_fn, stop_event,
+        )
+        if r := _cancelled():
+            return r
     rc, out = _run_subprocess_streaming(
         [uv, "pip", "install", "--python", venv_py,
          ort_pkg, "numpy", "tokenizers", "--index-url", pypi_url],
@@ -236,25 +237,13 @@ def install_dependencies(
     # ── 步骤 4：下载模型 ──
     label = "fp32（GPU 用）" if device == "gpu" else "int8（CPU 用）"
     _log(f"━━ 步骤 4/4：下载模型（{EMBED_TITLE} · {label}，魔搭）━━", log_fn)
-    last_mark = {"v": -1}
-
-    def _install_progress(ev: Dict[str, Any]):
-        if ev.get("type") == "progress" and ev.get("total") and ev.get("pct") is not None:
-            mark = int(ev["pct"] * 100 // 5)
-            if mark > last_mark["v"]:
-                last_mark["v"] = mark
-                _log(f"  {Path(ev['file']).name} {int(ev['pct'] * 100)}%"
-                     f"（{fmt_size(ev['done'])}/{fmt_size(ev['total'])}）", log_fn)
-            steps.push(4, ((ev.get("idx", 1) - 1) + ev["pct"]) / max(1, ev.get("count", 1)))
-        elif ev.get("type") in ("file_done", "file_skip"):
-            steps.push(4, ev.get("idx", 0) / max(1, ev.get("count", 1)))
-
     steps.push(4)
-    dl = _download_model(device, log_fn=log_fn, progress_cb=_install_progress,
-                         stop_event=stop_event)
-    if r := _cancelled():
-        return r
-    if dl.get("cancelled"):
+    dl = _download_model(
+        device, log_fn=log_fn,
+        progress_cb=make_step_download_progress(steps, 4, log_fn, _log),
+        stop_event=stop_event,
+    )
+    if dl.get("cancelled") or (stop_event is not None and stop_event.is_set()):
         return {"ok": False, "cancelled": True, "error": "模型下载已取消"}
     if not dl.get("ok"):
         return {"ok": False, "error": f"模型下载失败: {dl.get('error') or '未知错误'}"}
@@ -280,8 +269,7 @@ def remove_ort_embedding() -> Dict[str, Any]:
     existed = ORT_DIR.exists()
     if existed:
         try:
-            import shutil
-            shutil.rmtree(ORT_DIR)
+            force_rmtree(ORT_DIR)
         except Exception as e:
             return {"ok": False, "error": f"删除失败: {e}"}
     # 启用开关与设备选择一并复位
@@ -322,9 +310,10 @@ def stop_worker() -> None:
         handle = _worker
         _worker, _proc_key = None, None
         if handle is not None:
-            _unlink_quiet(handle.params_path)
+            unlink_quiet(handle.params_path)
             if handle.proc.poll() is None:
-                _terminate_proc(handle.proc, wait_sec=2.0)
+                terminate_proc(handle.proc, wait_sec=2.0)
+            unregister_subprocess(handle.proc)
 
 def _items_hash(items: List[Dict[str, str]]) -> str:
     """条目指纹：JSON 的 md5。"""
@@ -374,7 +363,7 @@ class OrtEmbedBackend:
             "device": self.device,
             "index_path": str(INDEX_PATH),
         }
-        params_path = _tempfile_params(params)
+        params_path = write_params_tempfile(params, prefix="ortembed_")
         try:
             proc = subprocess.Popen(
                 [str(py), str(WORKER_SCRIPT), params_path],
@@ -383,7 +372,7 @@ class OrtEmbedBackend:
                 **SUBPROCESS_KWARGS,
             )
         except Exception as e:
-            _unlink_quiet(params_path)
+            unlink_quiet(params_path)
             raise RuntimeError(f"worker 启动失败: {e}")
         register_subprocess(proc)
 
@@ -420,27 +409,31 @@ class OrtEmbedBackend:
         threading.Thread(target=_reader, name="ort-embed-reader", daemon=True).start()
         threading.Thread(target=_err_reader, name="ort-embed-err", daemon=True).start()
 
-        deadline = time.time() + _WORKER_READY_TIMEOUT_SEC
-        while time.time() < deadline:
-            if proc.poll() is not None:
-                tail = "；".join(err_tail[-3:])
-                raise RuntimeError(f"worker 启动即退出: {tail or '无输出'}")
-            try:
-                ev = ev_q.get(timeout=0.5)
-            except queue.Empty:
-                continue
-            if ev is None:
-                raise RuntimeError("worker 输出流中断")
-            if ev.get("event") == "ready":
-                actual = str(ev.get("device", ""))
-                note = ("；CUDA 不可用，已回退 CPU（fp32 模型仍可运行，速度较慢）"
-                        if self.device == "gpu" and "cpu" in actual.lower() else "")
-                self._log(f"嵌入 worker 就绪（device={actual}，模型 {ev.get('file')}，"
-                          f"dim={ev.get('dim')}，加载 {ev.get('load_s')}s{note}）")
-                return
-            if ev.get("event") == "error":
-                raise RuntimeError(str(ev.get("message", "worker 初始化失败")))
-        raise RuntimeError("worker 在 300 秒内未就绪")
+        try:
+            deadline = time.time() + _WORKER_READY_TIMEOUT_SEC
+            while time.time() < deadline:
+                if proc.poll() is not None:
+                    tail = "；".join(err_tail[-3:])
+                    raise RuntimeError(f"worker 启动即退出: {tail or '无输出'}")
+                try:
+                    ev = ev_q.get(timeout=0.5)
+                except queue.Empty:
+                    continue
+                if ev is None:
+                    raise RuntimeError("worker 输出流中断")
+                if ev.get("event") == "ready":
+                    actual = str(ev.get("device", ""))
+                    note = ("；CUDA 不可用，已回退 CPU（fp32 模型仍可运行，速度较慢）"
+                            if self.device == "gpu" and "cpu" in actual.lower() else "")
+                    self._log(f"嵌入 worker 就绪（device={actual}，模型 {ev.get('file')}，"
+                              f"dim={ev.get('dim')}，加载 {ev.get('load_s')}s{note}）")
+                    return
+                if ev.get("event") == "error":
+                    raise RuntimeError(str(ev.get("message", "worker 初始化失败")))
+            raise RuntimeError("worker 在 300 秒内未就绪")
+        except Exception:
+            stop_worker()
+            raise
 
     def _ensure(self) -> _WorkerHandle:
         handle = _worker
@@ -514,13 +507,3 @@ class OrtEmbedBackend:
         ev = self._request({"op": "query", "parts": parts, "top_k": int(top_k)},
                            "matches", _QUERY_TIMEOUT_SEC)
         return list(ev.get("matches", []) or [])
-
-def _tempfile_params(params: Dict[str, Any]) -> str:
-    fd, path = tempfile.mkstemp(suffix=".json", prefix="ortembed_")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(params, f, ensure_ascii=False)
-    except Exception:
-        _unlink_quiet(path)
-        raise
-    return path

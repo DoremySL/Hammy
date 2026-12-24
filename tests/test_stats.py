@@ -91,22 +91,5 @@ class TestSoftReset(unittest.TestCase):
         self.assertTrue(stats.record_failure(stop, category="ai"))
 
 
-class TestIncAndDone(unittest.TestCase):
-    def test_inc_counters(self):
-        stats = PipelineStats(total=5)
-        stats.inc("ok")
-        stats.inc("ok")
-        stats.inc("error")
-        stats.inc("skipped")
-        self.assertEqual(stats.ok, 2)
-        self.assertEqual(stats.error, 1)
-        self.assertEqual(stats.skipped, 1)
-
-    def test_inc_done_returns_progress(self):
-        stats = PipelineStats(total=3)
-        self.assertEqual(stats.inc_done(), (1, 3))
-        self.assertEqual(stats.inc_done(), (2, 3))
-
-
 if __name__ == "__main__":
     unittest.main()

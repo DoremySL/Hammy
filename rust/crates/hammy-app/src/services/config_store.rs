@@ -89,12 +89,11 @@ pub fn load_config() -> io::Result<Value> {
         let mut merged = _default_config();
         if let (Some(dst), Some(src)) = (merged.as_object_mut(), data.as_object()) {
             for (sec, fields) in src {
-                if let (Some(dm), Some(sm)) = (
-                    dst.get_mut(sec).and_then(Value::as_object_mut),
-                    fields.as_object(),
-                ) {
-                    for (k, v) in sm {
-                        dm.insert(k.clone(), v.clone());
+                if let Some(dm) = dst.get_mut(sec).and_then(Value::as_object_mut) {
+                    if let Some(sm) = fields.as_object() {
+                        for (k, v) in sm {
+                            dm.insert(k.clone(), v.clone());
+                        }
                     }
                 } else {
                     dst.insert(sec.clone(), fields.clone());

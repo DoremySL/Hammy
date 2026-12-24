@@ -9,7 +9,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import unittest
 
 from gui_app import llama_integration as li
-from gui_app import llama_cpp
 from gui_app.config_store import _default_config
 
 _ACTIVE = {"enabled": True, "integrate": True}
@@ -26,20 +25,14 @@ class TestIsActive(unittest.TestCase):
              mock.patch("pathlib.Path.is_file", return_value=is_file):
             return li.is_active()
 
-    def test_default_off(self):
-        # 未启用模块 → 不激活
+    def test_activation_conditions(self):
         self.assertFalse(self._is_active({}))
-        self.assertFalse(self._is_active({"integrate": True}))  # 开了集成但总开关未开
-        self.assertFalse(self._is_active({"enabled": True}))   # 开了总开关但集成未开
+        self.assertFalse(self._is_active({"integrate": True}))
+        self.assertFalse(self._is_active({"enabled": True}))
+        self.assertFalse(self._is_active(_ACTIVE, is_file=False))
+        self.assertTrue(self._is_active(_ACTIVE))
         with mock.patch("gui_app.config_store.load_llama_config", return_value={}):
             self.assertIsNone(li.ai_override())
-
-    def test_active_when_installed(self):
-        self.assertTrue(self._is_active(_ACTIVE))
-
-    def test_inactive_when_exe_missing(self):
-        # 可插拔：开关全开但 llama-server.exe 不存在（未安装/被删）→ 自动失效
-        self.assertFalse(self._is_active(_ACTIVE, is_file=False))
 
 
 class TestAiOverride(unittest.TestCase):
@@ -66,18 +59,14 @@ class TestAiOverride(unittest.TestCase):
             "ai_workers": 4,
         })
 
-    def test_workers_follow_parallel(self):
-        self.llama_cfg.return_value = {**_ACTIVE, "parallel": 4}
-        ov = li.ai_override()
-        self.assertEqual(ov["ai_workers"], 4)
-
-    def test_custom_host_port(self):
-        # 0.0.0.0 是监听地址，本机调用须归一为回环（_local_host）；端口取模型配置值
+    def test_custom_host_port_and_parallel(self):
+        # 0.0.0.0 归一为回环；端口与并发取 per-model 配置值
         self.llama_cfg.return_value = {**_ACTIVE, "last_model": "C:/m.gguf"}
         with mock.patch("gui_app.config_store.load_llama_model_configs",
-                        return_value={"C:/m.gguf": {"host": "0.0.0.0", "port": 11434}}):
+                        return_value={"C:/m.gguf": {"host": "0.0.0.0", "port": 11434, "parallel": 2}}):
             ov = li.ai_override()
         self.assertEqual(ov["base_url"], "http://127.0.0.1:11434/v1")
+        self.assertEqual(ov["ai_workers"], 2)
         with mock.patch("gui_app.config_store.load_llama_model_configs",
                         return_value={"C:/m.gguf": {"host": "192.168.1.5", "port": 8081}}):
             ov = li.ai_override()
@@ -140,20 +129,19 @@ class TestLaunchPlan(unittest.TestCase):
 
     @contextmanager
     def _patched(self, status, target="C:/m.gguf", params=None):
-        from gui_app.api_mixins.experimental import ExperimentalMixin
-        api = ExperimentalMixin()
-        with mock.patch("gui_app.api_mixins.experimental.load_llama_config",
+        from gui_app import llama_integration
+        with mock.patch("gui_app.llama_integration.load_llama_config",
                         return_value={"enabled": True}), \
              mock.patch("gui_app.llama_cpp.get_status", return_value=status), \
-             mock.patch.object(api, "_llama_autostart_target", return_value=target), \
-             mock.patch.object(api, "_llama_autostart_params",
+             mock.patch.object(llama_integration, "_autostart_target", return_value=target), \
+             mock.patch.object(llama_integration, "_autostart_params",
                                return_value=params or {"host": "127.0.0.1",
                                                        "port": 9999, "parallel": 2}):
-            yield api
+            yield llama_integration
 
     def test_override_from_params(self):
-        with self._patched({"ready": True, "running": False}) as api:
-            plan = api.llama_launch_plan()
+        with self._patched({"ready": True, "running": False}) as li:
+            plan = li.llama_launch_plan()
         self.assertEqual(plan["target"], "C:/m.gguf")
         self.assertEqual(plan["override"], {
             "model": "model", "api_key": "not-needed",
@@ -162,24 +150,20 @@ class TestLaunchPlan(unittest.TestCase):
 
     def test_running_port_wins(self):
         with self._patched({"ready": True, "running": True,
-                            "starting": False, "port": 7777}) as api:
-            plan = api.llama_launch_plan()
+                            "starting": False, "port": 7777}) as li:
+            plan = li.llama_launch_plan()
         self.assertTrue(plan["already_running"])
         self.assertEqual(plan["override"]["base_url"], "http://127.0.0.1:7777/v1")
 
     def test_disabled_returns_none(self):
-        with mock.patch("gui_app.api_mixins.experimental.load_llama_config",
+        with mock.patch("gui_app.llama_integration.load_llama_config",
                         return_value={"enabled": False}):
-            from gui_app.api_mixins.experimental import ExperimentalMixin
-            self.assertIsNone(ExperimentalMixin().llama_launch_plan())
+            from gui_app import llama_integration
+            self.assertIsNone(llama_integration.llama_launch_plan())
 
 
 class TestLlamaStartAndWait(unittest.TestCase):
     """llama_start_and_wait：按 plan 参数启动（不重新解析），状态判定就绪。"""
-
-    def _api(self):
-        from gui_app.api_mixins.experimental import ExperimentalMixin
-        return ExperimentalMixin()
 
     @staticmethod
     def _plan(running=False):
@@ -190,13 +174,13 @@ class TestLlamaStartAndWait(unittest.TestCase):
                              "base_url": "http://127.0.0.1:9999/v1", "ai_workers": 2}}
 
     def test_launch_with_plan_params_and_record(self):
-        api = self._api()
+        from gui_app import llama_integration
         with mock.patch("gui_app.llama_cpp.launch",
                         return_value={"ok": True, "model": "C:/m.gguf"}) as lp, \
-             mock.patch("gui_app.api_mixins.experimental._record_last_model") as rec, \
+             mock.patch("gui_app.llama_integration.record_last_model") as rec, \
              mock.patch("gui_app.llama_cpp.get_status",
                         return_value={"running": True, "starting": False}):
-            ok = api.llama_start_and_wait(self._plan(), threading.Event())
+            ok = llama_integration.llama_start_and_wait(self._plan(), threading.Event())
         self.assertTrue(ok)
         lp.assert_called_once_with(
             "C:/m.gguf", {"host": "127.0.0.1", "port": 9999, "parallel": 2},
@@ -204,21 +188,21 @@ class TestLlamaStartAndWait(unittest.TestCase):
         rec.assert_called_once_with("C:/m.gguf")
 
     def test_launch_failure_returns_false(self):
-        api = self._api()
+        from gui_app import llama_integration
         with mock.patch("gui_app.llama_cpp.launch",
                         return_value={"ok": False, "error": "boom"}), \
              mock.patch("gui_app.llama_cpp.get_status",
                         return_value={"running": False, "starting": False,
                                       "launch_failed": "boom"}):
-            ok = api.llama_start_and_wait(self._plan(), threading.Event())
+            ok = llama_integration.llama_start_and_wait(self._plan(), threading.Event())
         self.assertFalse(ok)
 
     def test_already_running_skips_launch(self):
-        api = self._api()
+        from gui_app import llama_integration
         with mock.patch("gui_app.llama_cpp.launch") as lp, \
              mock.patch("gui_app.llama_cpp.get_status",
                         return_value={"running": True, "starting": False}):
-            ok = api.llama_start_and_wait(self._plan(running=True), threading.Event())
+            ok = llama_integration.llama_start_and_wait(self._plan(running=True), threading.Event())
         self.assertTrue(ok)
         lp.assert_not_called()
 

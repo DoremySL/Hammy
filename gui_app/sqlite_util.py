@@ -161,11 +161,26 @@ def connect_db(path: Path, schema: str = "", cache: bool = False) -> Iterator[sq
             raise
         remove_db_files(path)
         conn = _ensure_init(path, schema)
+    closed = False
     try:
         yield conn
         conn.commit()
+    except sqlite3.DatabaseError:
+        try:
+            conn.rollback()
+        except sqlite3.Error:
+            pass
+        if cache:
+            conn.close()
+            closed = True
+            remove_db_files(path)
+        raise
     except Exception:
-        conn.rollback()
+        try:
+            conn.rollback()
+        except sqlite3.Error:
+            pass
         raise
     finally:
-        conn.close()
+        if not closed:
+            conn.close()

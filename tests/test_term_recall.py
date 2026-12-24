@@ -184,7 +184,7 @@ class TestRelatedRecall(unittest.TestCase):
         # 向量索引材料应携带关联词（build_index 收到的 items 含 related 字段）
         items = [{"keyword": "4K", "description": "高分辨率", "related": "2160p"}]
         tr = TermRecall(items, mode="enhanced")
-        self.assertEqual(tr.items, [{**items[0], "group": ""}])
+        self.assertEqual(tr.items, items)
 
 
 class TestMergedInjection(unittest.TestCase):

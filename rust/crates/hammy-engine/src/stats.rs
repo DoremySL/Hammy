@@ -7,7 +7,6 @@ use std::time::Instant;
 use log::{error, warn};
 
 use crate::config::Config;
-use crate::env::{SEP_CHAR, SEP_WIDTH};
 use crate::similarity::CancelFlag;
 use crate::types::SummaryStats;
 
@@ -211,7 +210,6 @@ impl PipelineStats {
                 s.frame_success_streak += 1;
                 if s.frame_success_streak >= SUCCESS_RESET_STREAK {
                     s.frame_window.clear();
-                    s.frame_tripped = false;
                     s.frame_success_streak = 0;
                 }
             }
@@ -219,7 +217,6 @@ impl PipelineStats {
                 s.ai_success_streak += 1;
                 if s.ai_success_streak >= SUCCESS_RESET_STREAK {
                     s.ai_window.clear();
-                    s.ai_tripped = false;
                     s.ai_success_streak = 0;
                 }
             }
@@ -234,15 +231,12 @@ impl PipelineStats {
             }
             s.context_warning_shown = true;
         }
-        let bar = SEP_CHAR.repeat(SEP_WIDTH);
-        warn!("\n{bar}");
         warn!("检测到上下文窗口溢出错误 (Context Length Exceeded)");
         warn!("建议方案：");
         warn!(" 1. 减少采样点位 (当前: {})", config.sampling_points);
         warn!(" 2. 减少每点帧数 (当前: {})", config.frames_per_point);
         warn!(" 3. 降低抽帧分辨率 (当前长边: {})", config.frame_max_side);
         warn!(" 4. 检查本地模型配置是否限制了 Context Window");
-        warn!("{bar}\n");
     }
 
     pub fn to_summary(&self, elapsed: f64) -> SummaryStats {
@@ -363,27 +357,16 @@ mod tests {
     use super::*;
     use crate::similarity::AtomicCancel;
 
-    // ═══ TestCircuitBreakerAI（Python tests/test_stats.py 直译）═══
-
     #[test]
     fn trips_after_threshold() {
         let stats = PipelineStats::with_circuit_params(10, 3, 60.0, 10, 120.0);
         let stop = AtomicCancel::new();
         assert!(!stats.record_failure(&stop, "处理失败", Circuit::Ai));
         assert!(!stats.record_failure(&stop, "处理失败", Circuit::Ai));
-        assert!(stats.record_failure(&stop, "处理失败", Circuit::Ai));
-        assert!(stop.is_cancelled());
-        assert!(stats.ai_tripped());
-    }
-
-    #[test]
-    fn no_trip_below_threshold() {
-        let stats = PipelineStats::with_circuit_params(10, 5, 60.0, 10, 120.0);
-        let stop = AtomicCancel::new();
-        for _ in 0..4 {
-            assert!(!stats.record_failure(&stop, "处理失败", Circuit::Ai));
-        }
         assert!(!stop.is_cancelled());
+        assert!(stats.record_failure(&stop, "处理失败", Circuit::Ai));
+        assert!(stop.is_cancelled() && stats.ai_tripped());
+        assert!(stats.record_failure(&stop, "处理失败", Circuit::Ai));
     }
 
     #[test]
@@ -398,16 +381,6 @@ mod tests {
     }
 
     #[test]
-    fn already_tripped_returns_true() {
-        let stats = PipelineStats::with_circuit_params(10, 1, 60.0, 10, 120.0);
-        let stop = AtomicCancel::new();
-        stats.record_failure(&stop, "处理失败", Circuit::Ai);
-        assert!(stats.record_failure(&stop, "处理失败", Circuit::Ai));
-    }
-
-    // ═══ TestCircuitBreakerFrame ═══
-
-    #[test]
     fn frame_category_independent() {
         let stats = PipelineStats::with_circuit_params(10, 2, 60.0, 2, 60.0);
         let stop = AtomicCancel::new();
@@ -417,17 +390,15 @@ mod tests {
         assert!(stats.frame_tripped());
     }
 
-    // ═══ TestSoftReset ═══
-
     #[test]
     fn consecutive_success_clears_window() {
         let stats = PipelineStats::with_circuit_params(10, 3, 60.0, 10, 120.0);
         let stop = AtomicCancel::new();
         stats.record_failure(&stop, "处理失败", Circuit::Ai);
         stats.record_failure(&stop, "处理失败", Circuit::Ai);
-        stats.record_success(Circuit::Ai);
-        stats.record_success(Circuit::Ai);
-        stats.record_success(Circuit::Ai);
+        for _ in 0..3 {
+            stats.record_success(Circuit::Ai);
+        }
         assert!(!stats.record_failure(&stop, "处理失败", Circuit::Ai));
         assert!(!stats.record_failure(&stop, "处理失败", Circuit::Ai));
         assert!(!stop.is_cancelled());
@@ -447,37 +418,18 @@ mod tests {
         assert!(stats.record_failure(&stop, "处理失败", Circuit::Ai));
     }
 
-    // ═══ TestIncAndDone ═══
-
     #[test]
-    fn inc_counters() {
+    fn counters_and_summary() {
         let stats = PipelineStats::new(5);
         stats.inc(StatKey::Ok);
         stats.inc(StatKey::Ok);
         stats.inc(StatKey::Error);
         stats.inc(StatKey::Skipped);
-        assert_eq!(stats.ok(), 2);
-        assert_eq!(stats.error(), 1);
-        assert_eq!(stats.skipped(), 1);
-    }
-
-    #[test]
-    fn inc_done_returns_progress() {
-        let stats = PipelineStats::new(3);
-        assert_eq!(stats.inc_done(), (1, 3));
-        assert_eq!(stats.inc_done(), (2, 3));
-    }
-
-    #[test]
-    fn to_summary_uses_done() {
-        let stats = PipelineStats::new(3);
-        stats.inc(StatKey::Ok);
         stats.inc_cancelled();
-        stats.inc_done();
+        assert_eq!(stats.inc_done(), (1, 5));
+        assert_eq!((stats.ok(), stats.error(), stats.skipped()), (2, 1, 1));
         let summary = stats.to_summary(12.5);
-        assert_eq!(summary.ok, 1);
-        assert_eq!(summary.cancelled, 1);
-        assert_eq!(summary.processed_count, 1);
-        assert_eq!(summary.elapsed, 12.5);
+        assert_eq!((summary.ok, summary.cancelled, summary.processed_count, summary.elapsed),
+                   (2, 1, 1, 12.5));
     }
 }

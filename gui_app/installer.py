@@ -23,6 +23,7 @@ from .config_store import load_config
 from .env import APP_ROOT, make_logger
 from .js_push import js_pusher
 from batch_rename.env import SUBPROCESS_KWARGS
+from batch_rename.utils import fmt_size
 
 from batch_rename.subprocess_registry import register_subprocess, unregister_subprocess
 
@@ -48,12 +49,6 @@ _NVIDIA_SOURCES = [
     _WheelSource("nvidia-cn", "https://pypi.nvidia.cn"),
     _WheelSource("nvidia-com", "https://pypi.nvidia.com"),
 ]
-
-# ── GPU 档位表 ──
-_CUDA_TIERS = {
-    "cu132": {"cuda": "13.2"},
-    "cu126": {"cuda": "12.6"},
-}
 
 # ── 超时 ──
 UV_TIMEOUT_SEC = 120.0
@@ -100,44 +95,33 @@ def pick_cuda_version(cuda_max: str, candidates: List[Tuple[str, str]]) -> Optio
     return None
 
 
-# GPU 档位候选（按所需 CUDA 版本降序）
-_CUDA_CANDIDATES: List[Tuple[str, str]] = sorted(
-    ((k, v["cuda"]) for k, v in _CUDA_TIERS.items()),
-    key=lambda kv: ver_tuple(kv[1]), reverse=True,
-)
-
-
 # ── 镜像 / GPU 检测 ──
 _GPU_CACHE: Optional[Dict[str, Any]] = None
 
 
 def detect_gpu() -> Dict[str, Any]:
-    """检测 NVIDIA GPU：型号 / 驱动版本 / 驱动支持的 CUDA 上限 + 推荐档位 + 显存。"""
+    """检测 NVIDIA GPU：型号 / 驱动版本 / 驱动支持的 CUDA 上限。"""
     result = {
         "has_nvidia": False,
         "gpu_name": "",
         "driver_version": "",
         "cuda_max": "",
-        "recommended": "cpu",
     }
     try:
-        p = subprocess.Popen(
+        r = subprocess.run(
             ["nvidia-smi", "--query-gpu=name,driver_version", "--format=csv,noheader"],
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            text=True, encoding="utf-8", errors="replace",
-            **SUBPROCESS_KWARGS,
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=5, **SUBPROCESS_KWARGS,
         )
-        out, _ = p.communicate(timeout=5)
-        if p.returncode == 0 and out.strip():
-            line = out.strip().splitlines()[0]
+        if r.returncode == 0 and r.stdout.strip():
+            line = r.stdout.strip().splitlines()[0]
             parts = [x.strip() for x in line.split(",")]
             if len(parts) >= 2:
                 result["has_nvidia"] = True
                 result["gpu_name"] = parts[0]
                 result["driver_version"] = parts[1]
                 result["cuda_max"] = _query_cuda_version()
-                result["recommended"] = _recommend_cuda(result["cuda_max"])
-    except OSError:
+    except (OSError, subprocess.TimeoutExpired):
         pass
     return result
 
@@ -153,31 +137,24 @@ def detect_gpu_cached() -> Dict[str, Any]:
 def _query_cuda_version() -> str:
     """从 nvidia-smi 表头解析驱动支持的最高 CUDA 版本。"""
     try:
-        p = subprocess.Popen(
+        r = subprocess.run(
             ["nvidia-smi"],
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            text=True, encoding="utf-8", errors="replace",
-            **SUBPROCESS_KWARGS,
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=5, **SUBPROCESS_KWARGS,
         )
-        out, _ = p.communicate(timeout=5)
-        if p.returncode == 0:
-        # 表头：新版 CUDA UMD Version / 英文 CUDA Version / 中文 CUDA 版本
+        if r.returncode == 0:
             patterns = [
                 r"CUDA\s+UMD\s+Version\s*:?\s*([\d.]+)",
                 r"CUDA\s+Version\s*:?\s*([\d.]+)",
                 r"CUDA\s*版本\s*:?\s*([\d.]+)",
             ]
             for _pat in patterns:
-                m = re.search(_pat, out)
+                m = re.search(_pat, r.stdout)
                 if m:
                     return m.group(1)
-    except Exception:
+    except (OSError, subprocess.TimeoutExpired):
         pass
     return ""
-
-
-def _recommend_cuda(cuda_max: str) -> str:
-    return pick_cuda_version(cuda_max, _CUDA_CANDIDATES) or "cpu"
 
 
 # ── TensorRT 显卡判定（Hammy-tagger）──
@@ -215,35 +192,38 @@ def _subprocess_env() -> Dict[str, str]:
     return env
 
 
-def _terminate_proc(p: subprocess.Popen, wait_sec: float = 3.0) -> None:
+def terminate_proc(p: subprocess.Popen, wait_sec: float = 3.0) -> None:
     """terminate → 短等 → kill 的统一收尾（Windows 下 taskkill 连子树一起杀，防孤儿）。"""
-    if sys.platform == "win32":
-        try:
-            subprocess.run(["taskkill", "/T", "/F", "/PID", str(p.pid)],
-                           capture_output=True, timeout=10, **SUBPROCESS_KWARGS)
-            return
-        except Exception:
-            pass
+    try:
+        subprocess.run(["taskkill", "/T", "/F", "/PID", str(p.pid)],
+                       capture_output=True, timeout=10, **SUBPROCESS_KWARGS)
+        return
+    except (OSError, subprocess.TimeoutExpired):
+        pass
     try:
         p.terminate()
         p.wait(timeout=wait_sec)
     except subprocess.TimeoutExpired:
         try:
             p.kill()
-        except Exception:
+        except OSError:
             pass
-    except Exception:
+    except OSError:
         pass
 
 
-def start_cancel_watcher(cancel_event: threading.Event,
-                         closer: Callable[[], None]) -> Callable[[], None]:
+def start_cancel_watcher(cancel_event: Optional[threading.Event],
+                         closer: Callable[[], None],
+                         extra_event: Optional[threading.Event] = None) -> Callable[[], None]:
     """启动取消监视线程并返回停止回调（finally 中调用）。"""
     quit_ev = threading.Event()
+    if cancel_event is None and extra_event is None:
+        return quit_ev.set
 
     def _watch() -> None:
         while not quit_ev.wait(0.1):
-            if cancel_event.is_set():
+            if ((cancel_event is not None and cancel_event.is_set())
+                    or (extra_event is not None and extra_event.is_set())):
                 try:
                     closer()
                 except Exception:
@@ -252,29 +232,6 @@ def start_cancel_watcher(cancel_event: threading.Event,
 
     threading.Thread(target=_watch, name="dl-cancel-watcher", daemon=True).start()
     return quit_ev.set
-
-
-def run_subprocess(cmd: list, timeout: float) -> Tuple[int, str, str]:
-    """运行子进程并返回 (returncode, stdout, stderr)。超时/异常返回 -1。"""
-    p = None
-    try:
-        p = subprocess.Popen(
-            cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            text=True, encoding="utf-8", errors="replace",
-            env=_subprocess_env(), **SUBPROCESS_KWARGS,
-        )
-        register_subprocess(p)
-        stdout, stderr = p.communicate(timeout=timeout)
-        return p.returncode, stdout or "", stderr or ""
-    except subprocess.TimeoutExpired:
-        if p is not None:
-            _terminate_proc(p)
-        return -1, "", "超时"
-    except Exception as e:
-        return -1, "", str(e)
-    finally:
-        if p is not None:
-            unregister_subprocess(p)
 
 
 def run_subprocess_streaming(
@@ -319,11 +276,11 @@ def run_subprocess_streaming(
     try:
         while True:
             if stop_event is not None and stop_event.is_set():
-                _terminate_proc(p, wait_sec=1.0)
+                terminate_proc(p, wait_sec=1.0)
                 rc = RC_CANCEL
                 break
             if time.time() > deadline:
-                _terminate_proc(p)
+                terminate_proc(p)
                 log("操作超时", log_fn)
                 rc = RC_TIMEOUT
                 break
@@ -346,7 +303,7 @@ def run_subprocess_streaming(
             try:
                 p.wait(timeout=10)
             except subprocess.TimeoutExpired:
-                _terminate_proc(p)
+                terminate_proc(p)
             rc = p.returncode if p.returncode is not None else -1
         return rc, "".join(lines)
     finally:
@@ -354,9 +311,7 @@ def run_subprocess_streaming(
 
 
 def venv_python_path(venv_dir: Path) -> Path:
-    if sys.platform == "win32":
-        return venv_dir / "Scripts" / "python.exe"
-    return venv_dir / "bin" / "python"
+    return venv_dir / "Scripts" / "python.exe"
 
 
 def run_venv_script(
@@ -378,10 +333,7 @@ def run_venv_script(
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(params, f, ensure_ascii=False)
     except Exception as e:
-        try:
-            os.unlink(params_path)
-        except OSError:
-            pass
+        unlink_quiet(params_path)
         return -1, "", f"参数文件写入失败: {e}"
 
     try:
@@ -392,7 +344,7 @@ def run_venv_script(
             **SUBPROCESS_KWARGS,
         )
     except Exception as e:
-        _unlink_quiet(params_path)
+        unlink_quiet(params_path)
         return -1, "", f"启动失败: {e}"
 
     register_subprocess(p)
@@ -425,11 +377,11 @@ def run_venv_script(
     try:
         while True:
             if stop_event is not None and stop_event.is_set():
-                _terminate_proc(p, wait_sec=1.0)
+                terminate_proc(p, wait_sec=1.0)
                 rc = RC_CANCEL
                 break
             if time.time() > deadline:
-                _terminate_proc(p)
+                terminate_proc(p)
                 rc = RC_TIMEOUT
                 break
             try:
@@ -448,19 +400,60 @@ def run_venv_script(
             try:
                 p.wait(timeout=10)
             except subprocess.TimeoutExpired:
-                _terminate_proc(p)
+                terminate_proc(p)
             rc = p.returncode if p.returncode is not None else -1
         return rc, last_line, "\n".join(list(err_buf)[-20:])
     finally:
         unregister_subprocess(p)
-        _unlink_quiet(params_path)
+        unlink_quiet(params_path)
 
 
-def _unlink_quiet(path: str | Path) -> None:
+def unlink_quiet(path: str | Path) -> None:
     try:
         os.unlink(path)
     except OSError:
         pass
+
+
+def write_params_tempfile(params: Dict[str, Any], prefix: str = "modjob_") -> str:
+    """将 worker 参数写入临时 JSON 文件并返回路径。"""
+    fd, path = tempfile.mkstemp(suffix=".json", prefix=prefix)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(params, f, ensure_ascii=False)
+    except Exception:
+        unlink_quiet(path)
+        raise
+    return path
+
+
+def make_step_download_progress(
+    steps: "InstallSteps",
+    step: int,
+    log_fn: Optional[Callable[[str], None]],
+    emit_log: Callable[[str, Optional[Callable[[str], None]]], None],
+    slot: int = 0,
+    slots: int = 1,
+) -> Callable[[Dict[str, Any]], None]:
+    """生成 5% 节流的下载进度回调，同步推进 InstallSteps。"""
+    last_mark = {"v": -1}
+
+    def _cb(ev: Dict[str, Any]) -> None:
+        typ = ev.get("type")
+        if typ == "progress" and ev.get("total") and ev.get("pct") is not None:
+            mark = int(ev["pct"] * 100 // 5)
+            if mark > last_mark["v"]:
+                last_mark["v"] = mark
+                emit_log(f"  {Path(ev['file']).name} {int(ev['pct'] * 100)}%"
+                         f"（{fmt_size(ev['done'])}/{fmt_size(ev['total'])}）", log_fn)
+            frac = ((ev.get("idx", 1) - 1) + ev["pct"]) / max(1, ev.get("count", 1))
+        elif typ in ("file_done", "file_skip"):
+            frac = ev.get("idx", 0) / max(1, ev.get("count", 1))
+        else:
+            return
+        steps.push(step, (slot + frac) / max(1, slots))
+
+    return _cb
 
 
 # ── 安装进度推送 ──
@@ -504,8 +497,7 @@ def invalidate_uv_which() -> None:
 
 def find_uv() -> Optional[str]:
     """查找 UV 可执行文件：UV-Tool/ → 系统 PATH。"""
-    ext = ".exe" if sys.platform == "win32" else ""
-    uv_shared = UV_RUNTIME_DIR / f"uv{ext}"
+    uv_shared = UV_RUNTIME_DIR / "uv.exe"
     if uv_shared.exists():
         return str(uv_shared)
     global _uv_which_result, _uv_which_cached
@@ -653,24 +645,28 @@ def _race_probe(cands: List[_Candidate], stop_event: Optional[threading.Event],
         try:
             req = urllib.request.Request(url, headers={"User-Agent": _HTTP_UA})
             with urllib.request.urlopen(req, timeout=_HTTP_TIMEOUT_SEC) as resp:
-                buf = bytearray()
-                n = 0
-                while True:
-                    if _aborted():
-                        return
-                    chunk = resp.read(64 * 1024)
-                    if not chunk:
-                        _set(src.name, err="响应提前结束")
-                        return
-                    buf += chunk
-                    n += len(chunk)
-                    if len(buf) >= 4 and bytes(buf[:4]) != b"PK\x03\x04":
-                        _set(src.name, err="响应非 wheel（zip 魔数不符）")
-                        return
-                    _set(src.name, n=n)
-                    if n >= _RACE_PROBE_BYTES:
-                        _set(src.name, done_at=time.monotonic())
-                        return
+                stop_watch = start_cancel_watcher(stop_event, resp.close, abort)
+                try:
+                    buf = bytearray()
+                    n = 0
+                    while True:
+                        if _aborted():
+                            return
+                        chunk = resp.read(64 * 1024)
+                        if not chunk:
+                            _set(src.name, err="响应提前结束")
+                            return
+                        buf += chunk
+                        n += len(chunk)
+                        if len(buf) >= 4 and bytes(buf[:4]) != b"PK\x03\x04":
+                            _set(src.name, err="响应非 wheel（zip 魔数不符）")
+                            return
+                        _set(src.name, n=n)
+                        if n >= _RACE_PROBE_BYTES:
+                            _set(src.name, done_at=time.monotonic())
+                            return
+                finally:
+                    stop_watch()
         except Exception as e:
             if not _aborted():
                 _set(src.name, err=str(e) or "连接失败")
@@ -709,27 +705,33 @@ def _download_wheel_to(url: str, sha256: str, dest: Path, src_name: str,
     try:
         req = urllib.request.Request(url, headers={"User-Agent": _HTTP_UA})
         with urllib.request.urlopen(req, timeout=_HTTP_TIMEOUT_SEC) as resp:
-            total = int(resp.headers.get("Content-Length") or 0)
-            digest = hashlib.sha256()
-            last_log = time.monotonic()
-            n = 0
-            with open(dest, "wb") as fh:
-                while True:
-                    if stop_event is not None and stop_event.is_set():
-                        return "已取消"
-                    chunk = resp.read(64 * 1024)
-                    if not chunk:
-                        break
-                    digest.update(chunk)
-                    fh.write(chunk)
-                    n += len(chunk)
-                    if time.monotonic() - last_log >= 5:
-                        last_log = time.monotonic()
-                        log(f"  下载中 {n >> 20}/{total >> 20} MB（{src_name}）", log_fn)
-            if digest.hexdigest() != sha256:
-                return f"sha256 不匹配（实收 {n} 字节）"
-            return None
+            stop_watch = start_cancel_watcher(stop_event, resp.close)
+            try:
+                total = int(resp.headers.get("Content-Length") or 0)
+                digest = hashlib.sha256()
+                last_log = time.monotonic()
+                n = 0
+                with open(dest, "wb") as fh:
+                    while True:
+                        if stop_event is not None and stop_event.is_set():
+                            return "已取消"
+                        chunk = resp.read(64 * 1024)
+                        if not chunk:
+                            break
+                        digest.update(chunk)
+                        fh.write(chunk)
+                        n += len(chunk)
+                        if time.monotonic() - last_log >= 5:
+                            last_log = time.monotonic()
+                            log(f"  下载中 {n >> 20}/{total >> 20} MB（{src_name}）", log_fn)
+                if sha256 and digest.hexdigest() != sha256:
+                    return f"sha256 不匹配（实收 {n} 字节）"
+                return None
+            finally:
+                stop_watch()
     except Exception as e:
+        if stop_event is not None and stop_event.is_set():
+            return "已取消"
         return str(e) or "连接失败"
 
 
@@ -793,7 +795,7 @@ def ensure_uv_and_mirror(log_fn: Optional[Callable[[str], None]] = None,
             log("UV 安装完成", log_fn)
             return str(dest), index
         finally:
-            _unlink_quiet(tmp)
+            unlink_quiet(tmp)
     except OSError as e:
         log(f"UV 安装失败: {e}", log_fn)
         return None, None
@@ -822,14 +824,8 @@ def _unpack_uv_exe(whl: Path) -> Optional[bytes]:
 def clean_uv_cache(log_fn: Optional[Callable[[str], None]] = None) -> Dict[str, Any]:
     if not UV_CACHE_DIR.is_dir():
         return {"ok": True, "message": "缓存目录不存在，无需清理"}
-    uv = find_uv()
-    cleaned = False
-    if uv:
-        rc, _, _ = run_subprocess([uv, "cache", "clean"], UV_TIMEOUT_SEC)
-        cleaned = (rc == 0)
-    if not cleaned:
-        shutil.rmtree(UV_CACHE_DIR, ignore_errors=True)
-        UV_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    shutil.rmtree(UV_CACHE_DIR, ignore_errors=True)
+    UV_CACHE_DIR.mkdir(parents=True, exist_ok=True)
     log("已清理 UV 包缓存", log_fn)
     return {"ok": True, "message": "已清理 UV 包缓存"}
 

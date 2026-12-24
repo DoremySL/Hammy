@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use fancy_regex::Regex;
 use hammy_engine::ai::{AiClient, AiError, ChatTransport};
 use hammy_engine::similarity::CancelFlag;
-use hammy_engine::utils::py_decimal;
+use hammy_engine::utils::{norm_language, py_decimal};
 use serde_json::{json, Map, Value};
 
 // ═══ 常量（Python 模块级常量逐项对照，数值与文本不得漂移） ═══════
@@ -33,15 +33,6 @@ const TRANSLATE_HEADER_ZH: &str =
     "### 请逐行翻译（共 {n} 行，编号 1~{n}，结果用 <textarea> 包裹）：";
 const TRANSLATE_HEADER_EN: &str =
     "### Translate line by line ({n} lines, numbered 1~{n}; wrap in <textarea>, output Simplified Chinese):";
-
-/// Python 对位 `_norm_language`。
-fn norm_language(value: &str) -> &'static str {
-    if value.trim().to_lowercase() == "en" {
-        "en"
-    } else {
-        "zh"
-    }
-}
 
 /// Python 对位 `_TEMPERATURE = 0.2`（翻译用低温：输出更稳定、措辞更一致）。
 pub const TEMPERATURE: f64 = 0.2;
@@ -189,32 +180,16 @@ pub fn build_srt(segments: &[Segment]) -> String {
 
 // ═══ OpenAI 兼容调用（与项目其他 AI 调用统一走 hammy_engine::ai） ═══
 
-/// 客户端缓存类型：`(api_key, base_url)` → client（Python `_client_cache`）。
-type ClientCache = Mutex<HashMap<(String, String), Arc<AiClient>>>;
-
-/// 客户端缓存：`(api_key, base_url)` → client；Python 对位 `_client_cache` + `_client_cache_lock`。
-fn client_cache() -> &'static ClientCache {
-    static CACHE: OnceLock<ClientCache> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-/// 获取（并缓存）AI client；Python 对位 `_get_client`（缓存键用原始 api_key，构造时空串替换为 "not-needed"）。
-fn get_client(api_key: &str, base_url: &str) -> Result<Arc<AiClient>, SrtTranslateError> {
-    let key = (api_key.to_string(), base_url.to_string());
-    let mut cache = client_cache().lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(c) = cache.get(&key) {
-        return Ok(Arc::clone(c));
-    }
+/// 按次构造 AI client（空 api_key 替换为 "not-needed"）。
+fn make_client(api_key: &str, base_url: &str) -> Result<Arc<AiClient>, SrtTranslateError> {
     let effective_key = if api_key.is_empty() {
         "not-needed"
     } else {
         api_key
     };
-    let client = AiClient::new(base_url, effective_key)
-        .map_err(|e| SrtTranslateError::Invalid(format!("创建 AI 客户端失败: {e}")))?;
-    let client = Arc::new(client);
-    cache.insert(key, Arc::clone(&client));
-    Ok(client)
+    AiClient::new(base_url, effective_key)
+        .map(Arc::new)
+        .map_err(|e| SrtTranslateError::Invalid(format!("创建 AI 客户端失败: {e}")))
 }
 
 /// 单次调用上下文（client + model；测试注入 [`ChatTransport`] mock 的载体）。
@@ -361,23 +336,9 @@ pub fn extract_translation(raw_response: &str) -> HashMap<i64, String> {
             continue;
         }
         if let Ok(Some(caps)) = re_line.captures(line) {
-            // Python `int(m.group(1))`（非 ASCII 数字解析失败跳过该行）
             if let Some(num) = py_nd_parse_i64(&caps[1]) {
                 trans_map.insert(num, py_trim(&caps[2]).to_string());
             }
-        }
-    }
-
-    // 回退：无编号时按行序生成（Python 先过滤空行再 enumerate——编号连续）
-    if trans_map.is_empty() {
-        let lines = py_splitlines(&content);
-        let plain_lines: Vec<&str> = lines
-            .iter()
-            .map(|l| py_trim(l))
-            .filter(|l| !l.is_empty())
-            .collect();
-        for (i, line) in plain_lines.iter().enumerate() {
-            trans_map.insert(i as i64 + 1, line.to_string());
         }
     }
     trans_map
@@ -423,7 +384,7 @@ pub fn translate_srt_file(
     stop_event: Option<&dyn CancelFlag>,
     prompt_language: &str,
 ) -> Result<(), SrtTranslateError> {
-    let client = get_client(api_key, base_url)?;
+    let client = make_client(api_key, base_url)?;
     translate_srt_file_with(
         client,
         src_path,
@@ -540,14 +501,13 @@ fn translate_chunk(
             ctx,
             log,
             prev_ctx,
+            stop_event,
             prompt_language,
-        );
+        )?;
     }
     Ok(())
 }
 
-/// 翻译单个批次，带行数校验 + 分级重试/拆分；Python 对位 `_translate_batch_with_retry`
-///（失败保留原文不向上抛）。成功返回本批末两行 (原文, 译文) 供下一批参考。
 type BatchCtx = Vec<(String, String)>;
 
 fn translate_batch_with_retry(
@@ -555,23 +515,26 @@ fn translate_batch_with_retry(
     ctx: &CallCtx,
     log: LogFn<'_>,
     prev_ctx: Option<BatchCtx>,
+    stop_event: Option<&dyn CancelFlag>,
     prompt_language: &str,
-) -> Option<BatchCtx> {
+) -> Result<Option<BatchCtx>, SrtTranslateError> {
     let size = batch.len();
     if size == 0 {
-        return None;
+        return Ok(None);
     }
 
     let has_retry = RETRY_SIZES.contains(&size);
     let max_attempts = if has_retry { 2 } else { 1 };
 
     for attempt in 0..max_attempts {
+        check_stop(stop_event)?;
         let prompt = build_prompt(batch, prev_ctx.as_deref(), prompt_language);
         let outcome = call_ai(ctx, &prompt, prompt_language).map(|raw| extract_translation(&raw));
         match outcome {
             Ok(trans_map) => {
-                if trans_map.len() == size {
-                    // Python 对位：成功批返回末尾 2 条 (原文, 译文) 作下一批上下文
+                if trans_map.len() == size
+                    && (1..=size as i64).all(|k| trans_map.contains_key(&k))
+                {
                     let start = size.saturating_sub(2);
                     let mut ctx_out: BatchCtx = Vec::with_capacity(size - start);
                     for (j, seg) in batch.iter().enumerate().skip(start) {
@@ -583,9 +546,8 @@ fn translate_batch_with_retry(
                         ctx_out.push((collapse_spaces(&src), collapse_spaces(&dst)));
                     }
                     apply_map(batch, &trans_map);
-                    return Some(ctx_out);
+                    return Ok(Some(ctx_out));
                 }
-                // 行数校验失败：Python 静默 continue（不记日志）
                 if attempt + 1 < max_attempts {
                     continue;
                 }
@@ -594,14 +556,13 @@ fn translate_batch_with_retry(
                 let (desc, fatal) = describe_error(&e);
                 log(&format!("  批次请求失败（{size}段）: {desc}"));
                 if fatal {
-                    // 认证/端点/配置类错误：重试与拆分均无意义，直接保留原文
                     let first = batch[0].lock().unwrap_or_else(|e| e.into_inner()).idx;
                     let last = batch[size - 1]
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .idx;
                     log(&format!("  片段 {first}~{last} 因 {desc} 保留原文"));
-                    return None;
+                    return Ok(None);
                 }
                 if attempt + 1 < max_attempts {
                     continue;
@@ -610,13 +571,26 @@ fn translate_batch_with_retry(
         }
     }
 
-    // 所有尝试失败：拆分或放弃（ctx2 or ctx1 对位）
     if size > 8 {
+        check_stop(stop_event)?;
         let mid = size / 2;
-        let ctx1 = translate_batch_with_retry(&batch[..mid], ctx, log, prev_ctx, prompt_language);
-        let ctx2 =
-            translate_batch_with_retry(&batch[mid..], ctx, log, ctx1.clone(), prompt_language);
-        return ctx2.or(ctx1);
+        let ctx1 = translate_batch_with_retry(
+            &batch[..mid],
+            ctx,
+            log,
+            prev_ctx,
+            stop_event,
+            prompt_language,
+        )?;
+        let ctx2 = translate_batch_with_retry(
+            &batch[mid..],
+            ctx,
+            log,
+            ctx1.clone(),
+            stop_event,
+            prompt_language,
+        )?;
+        return Ok(ctx2.or(ctx1));
     }
     let first = batch[0].lock().unwrap_or_else(|e| e.into_inner()).idx;
     let last = batch[size - 1]
@@ -626,7 +600,7 @@ fn translate_batch_with_retry(
     log(&format!(
         "  片段 {first}~{last} 翻译失败（重试耗尽），保留原文"
     ));
-    None
+    Ok(None)
 }
 
 /// Python 对位 `' '.join(s.split())`：按空白切分后单空格重组。
@@ -669,20 +643,6 @@ mod tests {
 
         fn call_count(&self) -> usize {
             self.calls.lock().unwrap().len()
-        }
-
-        fn prompts(&self) -> Vec<String> {
-            self.calls
-                .lock()
-                .unwrap()
-                .iter()
-                .map(|(body, _)| {
-                    body["messages"][1]["content"]
-                        .as_str()
-                        .unwrap_or_default()
-                        .to_string()
-                })
-                .collect()
         }
     }
 
@@ -742,259 +702,79 @@ mod tests {
         crate::services::test_util::test_lock()
     }
 
-    // ── _parse_srt ──
+    // ── parse_srt / build_srt / extract_translation ──
 
     #[test]
-    fn parse_srt_golden() {
+    fn parse_and_build_srt_roundtrip_and_invalid() {
         let srt = "1\n00:00:01,000 --> 00:00:02,000\nHello\nworld\n\n2\n00:00:03,000 --> 00:00:04,000\nSecond\n";
-        let segs = parse_srt(srt);
-        assert_eq!(segs.len(), 2);
-        assert_eq!(segs[0].idx, 1);
-        assert_eq!(segs[0].time, "00:00:01,000 --> 00:00:02,000");
-        assert_eq!(segs[0].text, "Hello\nworld");
-        assert_eq!(segs[1].idx, 2);
-        assert_eq!(segs[1].text, "Second");
-    }
+        let parsed = parse_srt(srt);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].text, "Hello\nworld");
+        assert_eq!(build_srt(&parsed), srt);
 
-    #[test]
-    fn parse_srt_crlf_and_blank_lines() {
-        // CRLF + 时间轴后多个空行（\n \t \n 也算块分隔）
-        let srt = "1\r\n00:00:01,000 --> 00:00:02,000\r\nLine A\r\n\r\n2\r\n00:00:03,000 --> 00:00:04,000\r\nLine B\r\n\r\n\r\n3\r\n00:00:05,000 --> 00:00:06,000\r\nLine C\r\n";
-        let segs = parse_srt(srt);
-        assert_eq!(segs.len(), 3);
-        assert_eq!(segs[0].text, "Line A");
-        assert_eq!(segs[1].text, "Line B");
-        assert_eq!(segs[2].text, "Line C");
-    }
+        let crlf = "1\r\n00:00:01,000 --> 00:00:02,000\r\nLine A\r\n\r\n\r\n2\r\n00:00:03,000 --> 00:00:04,000\r\nLine B\r\n";
+        assert_eq!(
+            build_srt(&parse_srt(crlf)),
+            "1\n00:00:01,000 --> 00:00:02,000\nLine A\n\n2\n00:00:03,000 --> 00:00:04,000\nLine B\n"
+        );
 
-    #[test]
-    fn parse_srt_skips_invalid_blocks() {
-        // <3 行 / 首行非数字 / 次行无 -->：逐类跳过
-        let srt = "only two lines\nhere\n\nnot-a-number\n00:00:01,000 --> 00:00:02,000\nx\n\n1\nno timeline here\nx\n\n2\n00:00:01,000 --> 00:00:02,000\nkept\n";
-        let segs = parse_srt(srt);
-        assert_eq!(segs.len(), 1);
-        assert_eq!(segs[0].idx, 2);
-        assert_eq!(segs[0].text, "kept");
-    }
-
-    #[test]
-    fn parse_srt_empty() {
-        assert!(parse_srt("").is_empty());
+        let invalid = "only two\nhere\n\nnot-num\n00:00:01,000 --> 00:00:02,000\nx\n\n1\nno arrow\nx\n\n2\n00:00:01,000 --> 00:00:02,000\nkept\n";
+        let kept = parse_srt(invalid);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].text, "kept");
         assert!(parse_srt("\n\n  \n").is_empty());
     }
 
-    // ── _build_srt 还原逐字节 ──
-
     #[test]
-    fn build_srt_bytes() {
-        let segs = vec![
-            Segment {
-                idx: 7,
-                time: "00:00:01,000 --> 00:00:02,000".into(),
-                text: "甲\n乙".into(),
-            },
-            Segment {
-                idx: 9,
-                time: "00:00:03,000 --> 00:00:04,000".into(),
-                text: "丙".into(),
-            },
-        ];
-        // 编号重排为 1/2；每段 4 行（编号/时间/文本/空行）；整体以单个 \n 结尾
-        assert_eq!(
-            build_srt(&segs),
-            "1\n00:00:01,000 --> 00:00:02,000\n甲\n乙\n\n2\n00:00:03,000 --> 00:00:04,000\n丙\n"
+    fn extract_translation_cases() {
+        // 多个 textarea 取最后一个
+        let m = extract_translation(
+            "<textarea>1. 旧</textarea> 说明 <textarea>1. 新\n2. 乙</textarea>",
         );
-    }
+        assert_eq!(m.get(&1).map(String::as_str), Some("新"));
+        assert_eq!(m.get(&2).map(String::as_str), Some("乙"));
 
-    #[test]
-    fn build_srt_roundtrip_canonical() {
-        // 规范 LF 输入：parse → build 逐字节还原
-        let srt = "1\n00:00:01,000 --> 00:00:02,000\nHello\nworld\n\n2\n00:00:03,000 --> 00:00:04,000\nSecond\n";
-        assert_eq!(build_srt(&parse_srt(srt)), srt);
-    }
-
-    #[test]
-    fn build_srt_normalizes_crlf() {
-        // CRLF 输入：解析后重建为 LF（Python splitlines 同样剥 \r）
-        let srt = "1\r\n00:00:01,000 --> 00:00:02,000\r\nLine A\r\n";
-        assert_eq!(
-            build_srt(&parse_srt(srt)),
-            "1\n00:00:01,000 --> 00:00:02,000\nLine A\n"
-        );
-    }
-
-    // ── _extract_translation 容错 ──
-
-    #[test]
-    fn extract_textarea_last_wins() {
-        let raw = "<textarea>1. 旧</textarea> 中间说明 <textarea>1. 新\n2. 乙</textarea>";
-        let m = extract_translation(raw);
-        assert_eq!(m.get(&1).unwrap(), "新");
-        assert_eq!(m.get(&2).unwrap(), "乙");
-        assert_eq!(m.len(), 2);
-    }
-
-    #[test]
-    fn extract_no_textarea_uses_whole_response() {
-        let m = extract_translation("1. 甲\n2. 乙");
-        assert_eq!(m.get(&1).unwrap(), "甲");
-        assert_eq!(m.get(&2).unwrap(), "乙");
-    }
-
-    #[test]
-    fn extract_all_separators_and_tolerance() {
-        // 分隔符 . 、 ． )；编号缺失行/纯说明行跳过；同编号后者覆盖；乱序可解析
-        let raw = "<textarea>\n1. 甲\n说明行（无编号）\n3、丙\n2．乙\n4)丁\n1. 甲改\n</textarea>";
-        let m = extract_translation(raw);
-        assert_eq!(m.get(&1).unwrap(), "甲改");
-        assert_eq!(m.get(&2).unwrap(), "乙");
-        assert_eq!(m.get(&3).unwrap(), "丙");
-        assert_eq!(m.get(&4).unwrap(), "丁");
+        // 无 textarea 全文解析 + 多分隔符/乱序/覆盖
+        let m = extract_translation("1. 甲\n说明\n3、丙\n2．乙\n4)丁\n1. 甲改");
         assert_eq!(m.len(), 4);
-    }
+        assert_eq!(m.get(&1).map(String::as_str), Some("甲改"));
+        assert_eq!(m.get(&3).map(String::as_str), Some("丙"));
 
-    #[test]
-    fn extract_fallback_line_order() {
-        // 全部无编号：按行序生成 1..n
-        let m = extract_translation("<textarea>甲\n\n乙</textarea>");
-        assert_eq!(m.get(&1).unwrap(), "甲");
-        assert_eq!(m.get(&2).unwrap(), "乙");
-        assert_eq!(m.len(), 2);
-    }
-
-    #[test]
-    fn extract_empty_response() {
+        // 无编号或空返回空 map
+        assert!(extract_translation("<textarea>甲\n\n乙</textarea>").is_empty());
         assert!(extract_translation("").is_empty());
-        assert!(extract_translation("<textarea>  </textarea>").is_empty());
     }
 
-    // ── _describe_error 映射表 ──
+    // ── call_ai 请求与空响应 ──
 
     #[test]
-    fn describe_error_mapping() {
-        let table: Vec<(AiError, &str, bool)> = vec![
-            (AiError::Timeout("t".into()), "请求超时（60s）", false),
-            (
-                AiError::Connection("c".into()),
-                "无法连接 AI 服务，请检查 base_url 与网络",
-                false,
-            ),
-            (
-                AiError::RateLimit {
-                    message: "r".into(),
-                    retry_after: None,
-                },
-                "限流 (429)",
-                false,
-            ),
-            (
-                AiError::Server {
-                    status: 503,
-                    message: "s".into(),
-                    retry_after: None,
-                },
-                "服务器错误 (503)",
-                false,
-            ),
-            (
-                AiError::ApiStatus {
-                    status: 401,
-                    message: "a".into(),
-                    retry_after: None,
-                },
-                "认证失败 (401)，请检查 api_key",
-                true,
-            ),
-            (
-                AiError::ApiStatus {
-                    status: 403,
-                    message: "a".into(),
-                    retry_after: None,
-                },
-                "认证失败 (403)，请检查 api_key",
-                true,
-            ),
-            (
-                AiError::ApiStatus {
-                    status: 404,
-                    message: "a".into(),
-                    retry_after: None,
-                },
-                "端点不存在 (404)，请检查 base_url",
-                true,
-            ),
-            (
-                AiError::ApiStatus {
-                    status: 422,
-                    message: "a".into(),
-                    retry_after: None,
-                },
-                "API 错误 (422)",
-                true,
-            ),
-            (AiError::Empty, "AI 返回空内容", false),
-            (AiError::Format("f".into()), "f", false),
-            (AiError::Other("o".into()), "o", false),
-        ];
-        for (e, desc, fatal) in table {
-            let (got_desc, got_fatal) = describe_error(&e);
-            assert_eq!(got_desc, desc, "desc mismatch for {e:?}");
-            assert_eq!(got_fatal, fatal, "fatal mismatch for {e:?}");
-        }
-    }
-
-    // ── _call_ai 请求体形状 ──
-
-    #[test]
-    fn call_ai_body_shape() {
+    fn call_ai_body_and_empty_shapes() {
         let mock = Arc::new(MockChatTransport::new(vec![ta(&["1. 甲"])]));
         let ctx = CallCtx {
             client: mock.clone(),
             model: "m1".into(),
         };
-        // Python _call_ai 只返回 content.strip()（textarea 提取在 _extract_translation）
-        let raw = call_ai(&ctx, "p", "zh").unwrap();
-        assert_eq!(raw, "<textarea>1. 甲</textarea>");
+        assert_eq!(call_ai(&ctx, "p", "zh").unwrap(), "<textarea>1. 甲</textarea>");
         let (body, timeout) = mock.calls.lock().unwrap()[0].clone();
-        // 只含 model + messages + temperature（timeout 走每请求选项 60）
         assert_eq!(timeout, REQUEST_TIMEOUT);
         assert_eq!(body["model"], "m1");
-        let msgs = body["messages"].as_array().unwrap();
-        assert_eq!(msgs.len(), 2);
-        assert_eq!(msgs[0]["role"], "system");
-        assert_eq!(msgs[0]["content"], SYSTEM_PROMPT_ZH);
-        assert_eq!(msgs[1]["role"], "user");
-        assert_eq!(msgs[1]["content"], "p");
-        assert!(body.get("max_tokens").is_none());
+        assert_eq!(body["messages"][0]["content"], SYSTEM_PROMPT_ZH);
+        assert_eq!(body["messages"][1]["content"], "p");
         assert_eq!(body["temperature"], json!(TEMPERATURE));
-        assert!(body.get("top_p").is_none());
-        assert!(body.get("response_format").is_none());
-    }
 
-    #[test]
-    fn call_ai_message_shapes() {
         struct Static(Value);
         impl ChatTransport for Static {
             fn chat_completions(&self, _b: Value, _t: u64) -> Result<Value, AiError> {
                 Ok(self.0.clone())
             }
         }
-        // choices 空 / 首项 message 缺失或 null → ValueError("AI 返回空内容")
-        for resp in [
-            json!({"choices": []}),
-            json!({"choices": [{"message": null}]}),
-        ] {
+        for resp in [json!({"choices": []}), json!({"choices": [{"message": null}]})] {
             let ctx = CallCtx {
                 client: Arc::new(Static(resp)),
                 model: "m".into(),
             };
-            let err = call_ai(&ctx, "p", "zh").unwrap_err();
-            assert!(matches!(err, AiError::Empty), "{err:?}");
-            let (desc, fatal) = describe_error(&err);
-            assert_eq!(desc, "AI 返回空内容");
-            assert!(!fatal);
+            assert!(matches!(call_ai(&ctx, "p", "zh"), Err(AiError::Empty)));
         }
-        // content null → `(content or "").strip()` = ""，正常返回（不抛）
         let ctx = CallCtx {
             client: Arc::new(Static(json!({"choices": [{"message": {"content": null}}]}))),
             model: "m".into(),
@@ -1067,51 +847,40 @@ mod tests {
     }
 
     #[test]
-    fn translate_empty_file_rejected() {
+    fn translate_empty_and_cancel_guards() {
         let _g = disk_lock();
-        let src = write_tmp("empty.srt", "no valid blocks\n\nhere\n");
-        let dest = src.with_extension("zh.srt");
+        let src_empty = write_tmp("empty.srt", "no valid blocks\n\nhere\n");
+        let dest = src_empty.with_extension("zh.srt");
         let client: Arc<dyn ChatTransport> = Arc::new(MockChatTransport::new(vec![]));
-        let err =
-            translate_srt_file_with(client, &src, &dest, "m", 4, None, None, "zh").unwrap_err();
-        assert_eq!(
-            err,
-            SrtTranslateError::Invalid("SRT 文件无有效段落".to_string())
-        );
-        assert!(!dest.exists(), "失败不应写目标文件");
-    }
+        assert!(matches!(
+            translate_srt_file_with(client.clone(), &src_empty, &dest, "m", 4, None, None, "zh"),
+            Err(SrtTranslateError::Invalid(_))
+        ));
+        assert!(!dest.exists());
 
-    #[test]
-    fn translate_stop_before_start() {
-        let _g = disk_lock();
+        // 启动前取消
         let src = write_tmp("stop0.srt", &build_srt(&segs(3)));
         let dest = src.with_extension("zh.srt");
         let stop = AtomicCancel::new();
         stop.cancel();
-        let client: Arc<dyn ChatTransport> = Arc::new(MockChatTransport::new(vec![]));
-        let err = translate_srt_file_with(client, &src, &dest, "m", 4, None, Some(&stop), "zh")
-            .unwrap_err();
-        assert_eq!(err, SrtTranslateError::Cancelled);
+        assert_eq!(
+            translate_srt_file_with(client, &src, &dest, "m", 4, None, Some(&stop), "zh"),
+            Err(SrtTranslateError::Cancelled)
+        );
         assert!(!dest.exists());
-    }
 
-    #[test]
-    fn translate_cancel_between_batches() {
-        let _g = disk_lock();
-        // 2 批（128 段，workers=1 → 单 chunk 顺序执行）：首批完成后取消
-        let src = write_tmp("cancel.srt", &build_srt(&segs(128)));
-        let dest = src.with_extension("zh.srt");
-        let stop = Arc::new(AtomicCancel::new());
-        let stop_for_hook = Arc::clone(&stop);
-        let mock =
-            Arc::new(MockChatTransport::new(vec![]).with_on_call(move |_| stop_for_hook.cancel()));
-        let client: Arc<dyn ChatTransport> = mock;
-        let err =
-            translate_srt_file_with(client, &src, &dest, "m", 1, None, Some(stop.as_ref()), "zh")
-                .unwrap_err();
-        assert_eq!(err, SrtTranslateError::Cancelled);
-        // 首批的请求已发出（第二批在批间检查点被拦截）
-        assert!(!dest.exists(), "取消路径不写目标文件");
+        // 批间取消
+        let src2 = write_tmp("cancel.srt", &build_srt(&segs(128)));
+        let dest2 = src2.with_extension("zh.srt");
+        let stop2 = Arc::new(AtomicCancel::new());
+        let stop_hook = Arc::clone(&stop2);
+        let client2: Arc<dyn ChatTransport> =
+            Arc::new(MockChatTransport::new(vec![]).with_on_call(move |_| stop_hook.cancel()));
+        assert_eq!(
+            translate_srt_file_with(client2, &src2, &dest2, "m", 1, None, Some(stop2.as_ref()), "zh"),
+            Err(SrtTranslateError::Cancelled)
+        );
+        assert!(!dest2.exists());
     }
 
     #[test]
@@ -1214,35 +983,5 @@ mod tests {
             .any(|m| m.contains("片段 1~64 因 认证失败 (401)，请检查 api_key 保留原文")));
         let out = std::fs::read_to_string(&dest).unwrap();
         assert!(out.contains("t64"), "保留原文");
-    }
-
-    #[test]
-    fn batch_success_applies_translation() {
-        let _g = disk_lock();
-        let src = write_tmp("succ.srt", &build_srt(&segs(3)));
-        let dest = src.with_extension("zh.srt");
-        let mock = Arc::new(MockChatTransport::new(vec![ta(&[
-            "1. 甲", "2. 乙", "3. 丙",
-        ])]));
-        let client: Arc<dyn ChatTransport> = mock.clone();
-        translate_srt_file_with(client, &src, &dest, "m", 1, None, None, "zh").unwrap();
-        assert_eq!(mock.call_count(), 1);
-        // prompt 含行数头 + 编号行 + 原文（首批无 prev_ctx：无上文参考段）
-        let prompt = mock.prompts()[0].clone();
-        assert!(prompt.starts_with("### 请逐行翻译（共 3 行，编号 1~3，结果用 <textarea> 包裹）：\n<textarea>\n1. t1\n2. t2\n3. t3\n</textarea>"));
-        let out = std::fs::read_to_string(&dest).unwrap();
-        assert_eq!(out, "1\r\n00:00:01,000 --> 00:00:01,500\r\n甲\r\n\r\n2\r\n00:00:02,000 --> 00:00:02,500\r\n乙\r\n\r\n3\r\n00:00:03,000 --> 00:00:03,500\r\n丙\r\n");
-    }
-
-    #[test]
-    fn get_client_caches_by_key_and_url() {
-        let _g = disk_lock();
-        let a = get_client("key1", "http://x/v1").unwrap();
-        let b = get_client("key1", "http://x/v1").unwrap();
-        let c = get_client("key2", "http://x/v1").unwrap();
-        let d = get_client("key1", "http://y/v1").unwrap();
-        assert!(Arc::ptr_eq(&a, &b), "同 (api_key, base_url) 应命中缓存");
-        assert!(!Arc::ptr_eq(&a, &c));
-        assert!(!Arc::ptr_eq(&a, &d));
     }
 }

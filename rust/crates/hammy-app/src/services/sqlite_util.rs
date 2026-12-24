@@ -163,6 +163,17 @@ fn ensure_init(path: &Path, schema: &str) -> rusqlite::Result<Connection> {
     Ok(conn)
 }
 
+fn is_corrupt_err(e: &rusqlite::Error) -> bool {
+    matches!(
+        e,
+        rusqlite::Error::SqliteFailure(err, _)
+            if matches!(
+                err.code,
+                rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase
+            )
+    )
+}
+
 /// 打开数据库连接并按需初始化表；cache=true 时库损坏自动删库重建。
 pub fn connect_db(path: &Path, schema: &str, cache: bool) -> io::Result<Connection> {
     if let Some(parent) = path.parent() {
@@ -171,15 +182,7 @@ pub fn connect_db(path: &Path, schema: &str, cache: bool) -> io::Result<Connecti
     match ensure_init(path, schema) {
         Ok(conn) => Ok(conn),
         Err(e) => {
-            let is_corrupt = matches!(
-                e,
-                rusqlite::Error::SqliteFailure(err, _)
-                    if matches!(
-                        err.code,
-                        rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase
-                    )
-            );
-            if !cache || !is_corrupt {
+            if !cache || !is_corrupt_err(&e) {
                 return Err(io::Error::other(e.to_string()));
             }
             remove_db_files(path);
@@ -188,18 +191,32 @@ pub fn connect_db(path: &Path, schema: &str, cache: bool) -> io::Result<Connecti
     }
 }
 
+fn map_db_err(path: &Path, cache: bool, e: rusqlite::Error) -> io::Error {
+    if cache && is_corrupt_err(&e) {
+        remove_db_files(path);
+    }
+    io::Error::other(e.to_string())
+}
+
 /// 在事务中执行数据库操作并自动提交。
 pub fn with_db_tx<T, F>(path: &Path, schema: &str, cache: bool, f: F) -> io::Result<T>
 where
     F: FnOnce(&rusqlite::Transaction<'_>) -> rusqlite::Result<T>,
 {
     let mut conn = connect_db(path, schema, cache)?;
-    let tx = conn
-        .transaction()
-        .map_err(|e| io::Error::other(e.to_string()))?;
-    let res = f(&tx).map_err(|e| io::Error::other(e.to_string()))?;
-    tx.commit().map_err(|e| io::Error::other(e.to_string()))?;
-    Ok(res)
+    let res = (|| -> rusqlite::Result<T> {
+        let tx = conn.transaction()?;
+        let out = f(&tx)?;
+        tx.commit()?;
+        Ok(out)
+    })();
+    match res {
+        Ok(v) => Ok(v),
+        Err(e) => {
+            drop(conn);
+            Err(map_db_err(path, cache, e))
+        }
+    }
 }
 
 /// 执行只读或非事务操作（如 VACUUM）。
@@ -208,5 +225,11 @@ where
     F: FnOnce(&mut Connection) -> rusqlite::Result<T>,
 {
     let mut conn = connect_db(path, schema, cache)?;
-    f(&mut conn).map_err(|e| io::Error::other(e.to_string()))
+    match f(&mut conn) {
+        Ok(v) => Ok(v),
+        Err(e) => {
+            drop(conn);
+            Err(map_db_err(path, cache, e))
+        }
+    }
 }

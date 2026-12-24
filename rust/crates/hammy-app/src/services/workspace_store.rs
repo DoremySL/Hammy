@@ -136,6 +136,7 @@ fn current_sig(path: &Path) -> Option<(SystemTime, u64)> {
 
 /// read_json 的 mtime 缓存版：签名未变返回缓存深拷贝；写后主动失效。
 pub fn read_json_cached(path: &Path) -> Value {
+    let _g = json_lock();
     let key = path.to_string_lossy().into_owned();
     let sig = current_sig(path);
     {

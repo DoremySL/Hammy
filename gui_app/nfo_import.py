@@ -1,9 +1,7 @@
 """添加源时扫描带 hammy 标记的 NFO，重建 history 与 NFO 数据。"""
 from __future__ import annotations
 
-import codecs
 import os
-import re
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set
@@ -12,14 +10,12 @@ from xml.etree import ElementTree as ET
 from .workspace_paths import stable_id
 from .workspace_store import append_history_entry, load_history_paths
 from batch_rename.collector import is_video_file
-from batch_rename.utils import norm_path, to_long_path
+from batch_rename.env import SKIP_DIRS
+from batch_rename.utils import THUMB_TIME_RE, norm_path, to_long_path
 
 MARKER_TAG = "hammy"
 MARKER_VERSION = "1"
-_SKIP_DIRS = frozenset({"_failed", "_duplicates"})
-_THUMB_TIME_RE = re.compile(r"\d{1,3}:\d{2}:\d{2}")
-_XML_ENC_RE = re.compile(rb'(?:^|\s)encoding\s*=\s*(["\'])([A-Za-z0-9._-]+)\1')
-_XML_DECL_ENC_RE = re.compile(rb'(<\?xml[^>]*?encoding\s*=\s*)(["\'])([A-Za-z0-9._-]+)\2')
+_SKIP_DIRS = SKIP_DIRS
 
 
 def _collect_nfo_files(path: str) -> List[str]:
@@ -60,33 +56,6 @@ def _stem_video_map(directory: str) -> Dict[str, List[str]]:
     return mapping
 
 
-def _decode_nfo_bytes(data: bytes) -> Optional[bytes]:
-    """按 XML 声明编码解码并以 UTF-8 重编码（声明同步改写）；无法解码返回 None。
-
-    pyexpat 仅支持 UTF-8/UTF-16 与单字节声明，GBK 等多字节声明抛 ValueError。
-    """
-    data = data[3:] if data.startswith(b"\xef\xbb\xbf") else data
-    if not data.startswith(b"<?xml"):
-        return data
-    end = data.find(b"?>")
-    if end < 0:
-        return data
-    m = _XML_ENC_RE.search(data[:end])
-    if not m:
-        return data
-    enc = m.group(2).decode("ascii", "replace").lower()
-    if enc in ("utf-8", "utf8"):
-        return data
-    if enc in ("us-ascii", "ascii"):
-        return data if all(b < 0x80 for b in data) else None
-    try:
-        codecs.lookup(enc)
-        text = data.decode(enc)
-    except (LookupError, UnicodeDecodeError):
-        return None
-    return _XML_DECL_ENC_RE.sub(rb"\1\2utf-8\2", text.encode("utf-8"), count=1)
-
-
 def _parse_marker(nfo_path: str) -> Optional[tuple[Dict[str, Any], ET.Element, str]]:
     """解析 hammy 标记块，返回 (标记字段, NFO root, XML 文本)。"""
     try:
@@ -96,12 +65,10 @@ def _parse_marker(nfo_path: str) -> Optional[tuple[Dict[str, Any], ET.Element, s
         return None
     if b"hammy" not in data:
         return None
-    data = _decode_nfo_bytes(data)
-    if data is None:
-        return None
+    data = data[3:] if data.startswith(b"\xef\xbb\xbf") else data
     try:
         root = ET.fromstring(data)
-    except ET.ParseError:
+    except (ET.ParseError, ValueError, LookupError):
         return None
     marker_el = root.find(MARKER_TAG)
     if marker_el is None or (marker_el.get("version") or "") != MARKER_VERSION:
@@ -114,9 +81,9 @@ def _parse_marker(nfo_path: str) -> Optional[tuple[Dict[str, Any], ET.Element, s
     except ValueError:
         processed_at = time.time()
     thumb_time = (marker_el.findtext("thumb_time") or "").strip()
-    if not _THUMB_TIME_RE.fullmatch(thumb_time):
+    if not THUMB_TIME_RE.fullmatch(thumb_time):
         thumb_time = ""
-    return {"status": status, "processed_at": processed_at, "thumb_time": thumb_time}, root, data.decode("utf-8")
+    return {"status": status, "processed_at": processed_at, "thumb_time": thumb_time}, root, data.decode("utf-8", errors="replace")
 
 
 def _build_entry(video_path: str, marker: Dict[str, Any], root: ET.Element, nfo_xml: str = "") -> Dict[str, Any]:

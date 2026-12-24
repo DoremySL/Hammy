@@ -8,7 +8,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import unittest
 
 from batch_rename import similarity as sim
-from batch_rename import video as video_mod
 from gui_app import discovery
 
 
@@ -55,14 +54,6 @@ class TestFingerprintWindows(unittest.TestCase):
             self.assertLess(cmd.index("-ss"), cmd.index("-i"))
             first = frames[i][0]
             self.assertAlmostEqual(first[0], pos)
-
-    def test_ts_long_video_same_windows_as_other_containers(self):
-        calls, fake_run = self._capture_run()
-        with mock.patch.object(sim, "run_subprocess_with_cancel", fake_run):
-            sim.fingerprint_windows("v.ts", 2000.0, (2,), threading.Event())
-        cmd = calls[0][0]
-        pos = sim.WINDOW_POS[2] * 2000.0
-        self.assertEqual(cmd[cmd.index("-ss") + 1], f"{pos:.3f}")
 
     def test_window_positions_snapped_to_integer_seconds(self):
         # pos 取整秒，对齐 fps=1 采样栅格

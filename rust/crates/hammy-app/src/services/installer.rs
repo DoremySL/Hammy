@@ -186,13 +186,27 @@ impl InstallSteps {
     }
 }
 
-/// Python 对位各模块 `_install_progress`：5% 去抖日志 + idx/count 步内分数。
+/// 下载进度回调：5% 去抖日志 + idx/count 步内分数（可选多段 slot）。
 pub fn install_progress(
     steps: InstallSteps,
     log_fn: Option<LogFn>,
     step: usize,
     last_pct: Arc<Mutex<i64>>,
 ) -> ProgressFn {
+    install_progress_slot(steps, log_fn, step, last_pct, 0, 1)
+}
+
+/// 多段下载进度回调：把单次下载映射到 step 的 `[slot/slots, (slot+1)/slots]` 区间。
+pub fn install_progress_slot(
+    steps: InstallSteps,
+    log_fn: Option<LogFn>,
+    step: usize,
+    last_pct: Arc<Mutex<i64>>,
+    slot: usize,
+    slots: usize,
+) -> ProgressFn {
+    let slots = slots.max(1) as f64;
+    let slot = slot as f64;
     Arc::new(move |ev: &ProgressEvent| match ev {
         ProgressEvent::Progress {
             file,
@@ -221,12 +235,14 @@ pub fn install_progress(
             }
             let idx = idx.unwrap_or(1) as f64;
             let count = count.unwrap_or(1).max(1) as f64;
-            steps.push(step, (idx - 1.0 + pct) / count);
+            let local = (idx - 1.0 + pct) / count;
+            steps.push(step, (slot + local) / slots);
         }
         ProgressEvent::FileDone { idx, count, .. } | ProgressEvent::FileSkip { idx, count, .. } => {
             let idx = idx.unwrap_or(0) as f64;
             let count = count.unwrap_or(1).max(1) as f64;
-            steps.push(step, idx / count);
+            let local = idx / count;
+            steps.push(step, (slot + local) / slots);
         }
         _ => {}
     })

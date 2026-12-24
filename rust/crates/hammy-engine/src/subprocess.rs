@@ -44,6 +44,32 @@ pub fn unregister_subprocess(key: RegistryKey) {
         .remove(&key);
 }
 
+fn safe_duration(secs: f64) -> Duration {
+    if secs.is_finite() && secs > 0.0 {
+        Duration::from_secs_f64(secs)
+    } else {
+        Duration::ZERO
+    }
+}
+
+fn kill_and_reap(child: &Arc<Mutex<Child>>, reap_ms: u64) {
+    {
+        let mut c = child.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = c.kill();
+    }
+    let deadline = Instant::now() + Duration::from_millis(reap_ms);
+    loop {
+        let done = {
+            let mut c = child.lock().unwrap_or_else(|e| e.into_inner());
+            matches!(c.try_wait(), Ok(Some(_)) | Err(_))
+        };
+        if done || Instant::now() >= deadline {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
 /// 终止所有活跃子进程。只清除已终止的条目，避免抹掉并发新注册的进程。
 pub fn terminate_all_subprocesses(timeout: f64) {
     let procs: Vec<Arc<Mutex<Child>>> = {
@@ -52,29 +78,22 @@ pub fn terminate_all_subprocesses(timeout: f64) {
     };
     for p in &procs {
         let mut c = p.lock().unwrap_or_else(|e| e.into_inner());
-        if c.try_wait().map(|s| s.is_none()).unwrap_or(false) {
-            // Windows：terminate==kill
-            if let Err(e) = c.kill() {
-                eprintln!("[subprocess_registry] kill 失败: {e}");
-            }
+        if c.try_wait().map(|s| s.is_none()).unwrap_or(false)
+            && let Err(e) = c.kill()
+        {
+            eprintln!("[subprocess_registry] kill 失败: {e}");
         }
     }
-    let deadline = Instant::now() + Duration::from_secs_f64(timeout.max(0.0));
+    let deadline = Instant::now() + safe_duration(timeout);
     for p in &procs {
         loop {
             let done = {
                 let mut c = p.lock().unwrap_or_else(|e| e.into_inner());
-                match c.try_wait() {
-                    Ok(Some(_)) | Err(_) => true,
-                    Ok(None) => false,
-                }
+                matches!(c.try_wait(), Ok(Some(_)) | Err(_))
             };
             if done || Instant::now() > deadline {
                 if !done {
-                    let mut c = p.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Err(e) = c.kill() {
-                        eprintln!("[subprocess_registry] kill 失败: {e}");
-                    }
+                    kill_and_reap(p, 500);
                 }
                 break;
             }
@@ -88,23 +107,21 @@ pub fn terminate_all_subprocesses(timeout: f64) {
     }
 }
 
-/// 运行子进程，支持 cancel 提前取消：取消/超时返回 `(None, None)`；spawn 失败 → Err（Python FileNotFoundError 上传播）。
+/// 运行子进程，支持 cancel 提前取消：取消/超时返回 `(None, None, None)`；spawn 失败 → Err。
 pub fn run_subprocess_with_cancel(
     cmd: &[String],
     timeout: f64,
     cancel: &dyn CancelFlag,
 ) -> Result<SubprocessOutput, String> {
+    use std::os::windows::process::CommandExt;
+
     let (prog, args) = cmd.split_first().ok_or("empty command")?;
     let mut command = Command::new(prog);
     command
         .args(args)
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(CREATE_NO_WINDOW);
-    }
+        .stderr(Stdio::piped())
+        .creation_flags(CREATE_NO_WINDOW);
     let mut child = command.spawn().map_err(|e| e.to_string())?;
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
@@ -125,51 +142,31 @@ pub fn run_subprocess_with_cancel(
     let child = Arc::new(Mutex::new(child));
     let key = register_subprocess(&child);
 
-    let deadline = Instant::now() + Duration::from_secs_f64(timeout);
+    let deadline = Instant::now() + safe_duration(timeout);
     let mut poll = Duration::from_millis(10);
     loop {
         if cancel.is_cancelled() || Instant::now() > deadline {
-            {
-                let mut c = child.lock().unwrap_or_else(|e| e.into_inner());
-                let _ = c.kill(); // Python terminate 对位（Windows 一步强杀）
-            }
-            // Python communicate(timeout=2) 对位
-            let grace = Instant::now() + Duration::from_secs(2);
-            loop {
-                let exited = {
-                    let mut c = child.lock().unwrap_or_else(|e| e.into_inner());
-                    match c.try_wait() {
-                        Ok(Some(_)) | Err(_) => true,
-                        Ok(None) => false,
-                    }
-                };
-                if exited || Instant::now() > grace {
-                    if !exited {
-                        let mut c = child.lock().unwrap_or_else(|e| e.into_inner());
-                        let _ = c.kill();
-                    }
-                    break;
-                }
-                thread::sleep(Duration::from_millis(50));
-            }
+            kill_and_reap(&child, 2000);
             unregister_subprocess(key);
-            // 读线程不 join（Python communicate 的内部线程同样泄漏到管道 EOF）
             return Ok((None, None, None));
         }
-        let status = {
+        let waited = {
             let mut c = child.lock().unwrap_or_else(|e| e.into_inner());
-            match c.try_wait() {
-                Ok(Some(status)) => Some(status),
-                _ => None,
-            }
+            c.try_wait()
         };
-        if let Some(status) = status {
-            unregister_subprocess(key);
-            let out = out_handle.join().unwrap_or_default();
-            let err = err_handle.join().unwrap_or_default();
-            return Ok((status.code(), Some(out), Some(err)));
+        match waited {
+            Ok(Some(status)) => {
+                unregister_subprocess(key);
+                let out = out_handle.join().unwrap_or_default();
+                let err = err_handle.join().unwrap_or_default();
+                return Ok((status.code(), Some(out), Some(err)));
+            }
+            Err(_) => {
+                unregister_subprocess(key);
+                return Ok((None, None, None));
+            }
+            Ok(None) => {}
         }
-        // Python 对位固定 0.1s 轮询；此处 10ms 起步指数退避封顶 50ms，避免每进程平均多等 ~50ms
         thread::sleep(poll);
         poll = (poll * 2).min(Duration::from_millis(50));
     }

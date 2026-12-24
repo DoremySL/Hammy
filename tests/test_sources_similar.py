@@ -11,6 +11,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from gui_app import similar_service
 from gui_app.api_mixins.sources import SourcesMixin
 from batch_rename import similarity as sim
 
@@ -31,7 +32,7 @@ class _SimilarTestBase(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
         self.root = Path(self._tmp.name)
-        p = mock.patch("gui_app.api_mixins.sources.CACHE_DB_FILE",
+        p = mock.patch("gui_app.similar_service.CACHE_DB_FILE",
                        self.root / "cache.db")
         p.start()
         self.addCleanup(p.stop)
@@ -43,14 +44,14 @@ class TestSimilarPairs(_SimilarTestBase):
         metas = {"a": _meta(100), "b": _meta(105), "c": _meta(200), "d": _meta(100)}
         aspect = {"a": 16 / 9, "b": 16 / 9, "c": 16 / 9, "d": 4 / 3}
         order = ["a", "d", "b", "c"]   # 时长升序
-        pairs = SourcesMixin._similar_pairs(order, metas, aspect, sim.NORMAL)
+        pairs = similar_service._similar_pairs(order, metas, aspect, sim.NORMAL)
         self.assertEqual(pairs, [("a", "b")])   # d 宽高比不符；c 超容差被 break
 
     def test_tiered_tol_fast_only_same_duration_below_60s(self):
         metas = {"a": _meta(50), "b": _meta(52), "c": _meta(50)}
         order = ["a", "c", "b"]
         aspect = {p: 16 / 9 for p in order}
-        pairs = SourcesMixin._similar_pairs(order, metas, aspect, sim.FAST)
+        pairs = similar_service._similar_pairs(order, metas, aspect, sim.FAST)
         self.assertEqual(pairs, [("a", "c")])
 
 
@@ -59,7 +60,7 @@ class TestPhase1(_SimilarTestBase):
         frames = _const_frames(0b1111, 5)
         get_fp = lambda p, idxs: {i: list(frames) for i in idxs}
         metas = {"a": _meta(60), "b": _meta(62)}   # ≤ FAST.short_sec → single
-        fps1, accepted, surv = SourcesMixin._similar_phase1(
+        fps1, accepted, surv = similar_service._similar_phase1(
             ["a", "b"], [("a", "b")], {"a", "b"}, get_fp, metas, sim.FAST)
         self.assertEqual(len(accepted), 1)
         self.assertEqual(surv, set())
@@ -68,7 +69,7 @@ class TestPhase1(_SimilarTestBase):
         fps = {"a": {1: _const_frames(0x0000, 5)}, "b": {1: _const_frames(FULL64, 5)}}
         get_fp = lambda p, idxs: fps[p]
         metas = {"a": _meta(60), "b": _meta(62)}
-        fps1, accepted, surv = SourcesMixin._similar_phase1(
+        fps1, accepted, surv = similar_service._similar_phase1(
             ["a", "b"], [("a", "b")], {"a", "b"}, get_fp, metas, sim.FAST)
         self.assertEqual(accepted, [])
         self.assertEqual(surv, set())
@@ -77,7 +78,7 @@ class TestPhase1(_SimilarTestBase):
         frames = _const_frames(0xF0F0, 10)
         get_fp = lambda p, idxs: {i: list(frames) for i in idxs}
         metas = {"a": _meta(200), "b": _meta(200)}   # > short_sec → 非 single
-        fps1, accepted, surv = SourcesMixin._similar_phase1(
+        fps1, accepted, surv = similar_service._similar_phase1(
             ["a", "b"], [("a", "b")], set(), get_fp, metas, sim.FAST)
         self.assertEqual(accepted, [])
         self.assertEqual(surv, {"a", "b"})
@@ -87,7 +88,7 @@ class TestPhase2(_SimilarTestBase):
     def test_accepts_and_records_full_edge(self):
         get_fp = lambda p, idxs: {i: _const_frames(0xF0F0, 30) for i in idxs}
         metas = {"a": _meta(200), "b": _meta(200)}
-        fpsf, accepted, full_edges = SourcesMixin._similar_phase2(
+        fpsf, accepted, full_edges = similar_service._similar_phase2(
             {"a", "b"}, [("a", "b")], get_fp, metas, sim.FAST)
         self.assertEqual(len(accepted), 1)
         self.assertIn(frozenset(("a", "b")), full_edges)
@@ -95,7 +96,7 @@ class TestPhase2(_SimilarTestBase):
     def test_non_survivor_pairs_skipped(self):
         get_fp = lambda p, idxs: {i: _const_frames(0xF0F0, 30) for i in idxs}
         metas = {"a": _meta(200), "b": _meta(200), "c": _meta(200)}
-        fpsf, accepted, full_edges = SourcesMixin._similar_phase2(
+        fpsf, accepted, full_edges = similar_service._similar_phase2(
             {"a", "b"}, [("a", "b"), ("a", "c")], get_fp, metas, sim.FAST)
         self.assertEqual([(a, b) for a, b, _ in accepted], [("a", "b")])
         self.assertEqual(len(accepted), 1)
@@ -105,7 +106,7 @@ class TestFinalize(_SimilarTestBase):
     def test_reuses_phase2_edge_without_recompute(self):
         frames = {i: _const_frames(0xF0F0, 30) for i in (1, 2, 3)}
         fpsf = {"a": frames, "b": {i: list(v) for i, v in frames.items()}}
-        accepted = [("a", "b", sim.AlignResult(0, 3, 3, 90, 0, 0))]
+        accepted = [("a", "b", sim.AlignResult(0, 3, 3, 90))]
         full_edges = {frozenset(("a", "b")): accepted[0][2]}
         calls = []
         real_align = sim.align
@@ -115,7 +116,7 @@ class TestFinalize(_SimilarTestBase):
             return real_align(*args, **kwargs)
 
         with mock.patch.object(sim, "align", side_effect=counting):
-            groups = SourcesMixin._similar_finalize(
+            groups = similar_service._similar_finalize(
                 {"a": _meta(200), "b": _meta(200)}, ["a", "b"],
                 accepted, {}, fpsf, sim.FAST, full_edges)
         self.assertEqual(calls, [])              # 命中 full_edges，不再重算
@@ -126,8 +127,8 @@ class TestFinalize(_SimilarTestBase):
         frames = {i: _const_frames(0xF0F0, 30) for i in (1, 2, 3)}
         fps1 = {p: {i: list(v) for i, v in frames.items()} for p in "abc"}
         metas = {p: _meta(200) for p in "abc"}
-        r = sim.AlignResult(0, 3, 3, 90, 0, 0)
-        groups = SourcesMixin._similar_finalize(
+        r = sim.AlignResult(0, 3, 3, 90)
+        groups = similar_service._similar_finalize(
             metas, ["a", "b", "c"],
             [("a", "b", r), ("b", "c", r)], fps1, {}, sim.FAST, {}, {"a", "c"})
         self.assertEqual(len(groups), 1)
@@ -139,8 +140,8 @@ class TestFinalize(_SimilarTestBase):
         hashes = {"a": 0x0000, "b": 0x3FF, "c": 0x1FFF}
         fps1 = {p: {i: _const_frames(h, 10) for i in range(5)} for p, h in hashes.items()}
         metas = {p: _meta(200) for p in "abc"}
-        r = sim.AlignResult(0, 3, 3, 30, 0, 0)
-        groups = SourcesMixin._similar_finalize(
+        r = sim.AlignResult(0, 3, 3, 30)
+        groups = similar_service._similar_finalize(
             metas, ["a", "b", "c"],
             [("a", "b", r), ("b", "c", r)], fps1, {}, sim.NORMAL, {})
         self.assertEqual(len(groups), 1)
@@ -158,8 +159,8 @@ class TestFinalize(_SimilarTestBase):
             "d": {i: list(v) for i, v in frames.items()},
         }
         metas = {p: _meta(200) for p in "abcd"}
-        r = sim.AlignResult(0, 3, 3, 90, 0, 0)
-        groups = SourcesMixin._similar_finalize(
+        r = sim.AlignResult(0, 3, 3, 90)
+        groups = similar_service._similar_finalize(
             metas, ["a", "b", "c", "d"],
             [("a", "b", r), ("b", "c", r), ("c", "d", r)],
             fps1, {}, sim.NORMAL, {}, {"a", "c"})
@@ -189,10 +190,9 @@ class TestSimilarScanFlow(_SimilarTestBase):
             self.addCleanup(p.stop)
 
     def test_busy_when_another_scan_holds_lock(self):
-        from gui_app.api_mixins import sources as src
-        if not src._similar_lock.acquire(blocking=False):
+        if not similar_service._similar_lock.acquire(blocking=False):
             self.skipTest("锁被占用")
-        self.addCleanup(src._similar_lock.release)
+        self.addCleanup(similar_service._similar_lock.release)
         r = SourcesMixin().find_similar_versions("fast")
         self.assertTrue(r.get("busy"))
         self.assertNotIn("groups", r)
@@ -215,7 +215,6 @@ class TestSimilarScanFlow(_SimilarTestBase):
         self.assertEqual(paths, {a, b})          # c 时长差过大未配对，不进组
 
     def test_stop_event_wired_and_cleared_after_scan(self):
-        from gui_app.api_mixins import sources as src
         a, b = self._write_fake_videos(["a.mp4", "b.mp4"])
         metas = {a: _meta(200), b: _meta(200)}
         self._patch_discovery([a, b], metas)
@@ -239,7 +238,7 @@ class TestSimilarScanFlow(_SimilarTestBase):
             th.join(10)
         self.assertFalse(th.is_alive())
         self.assertEqual(result["r"], {"groups": []})
-        self.assertIsNone(src._similar_stop)      # 扫描结束后事件引用被清理
+        self.assertIsNone(similar_service._similar_stop)      # 扫描结束后事件引用被清理
         self.assertFalse(SourcesMixin().stop_similar_scan()["stopped"])
 
 

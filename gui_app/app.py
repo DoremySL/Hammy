@@ -8,6 +8,7 @@ import tempfile
 import threading
 import traceback
 from pathlib import Path
+from typing import Callable
 
 # ── 确保可以 import gui_app 子模块 ──
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -23,14 +24,6 @@ if sys.stdout is None:
     sys.stdout = open(os.devnull, "w", encoding="utf-8")
 if sys.stderr is None:
     sys.stderr = open(os.devnull, "w", encoding="utf-8")
-
-# pythonnet 状态供 mainthread 选择对话框实现
-from gui_app.mainthread import set_pythonnet_status
-try:
-    __import__("clr")
-    set_pythonnet_status(True)
-except Exception:
-    set_pythonnet_status(False)
 
 
 _TEMP_DIR = APP_ROOT / "_workspace" / "temp"
@@ -101,6 +94,7 @@ except ImportError:
 
 from gui_app.api import Api
 from gui_app.env import check_all_startup_deps
+from gui_app.sqlite_util import CACHE_SCHEMA, connect_db
 from gui_app.workspace_paths import CACHE_DB_FILE
 from gui_app.workspace_store import clear_sources, ensure_workspace
 from gui_app import ui_loader
@@ -117,11 +111,6 @@ HTML_PATH = APP_ROOT / "ui" / "index.html"
 # ── 启动期依赖检测 ──
 
 
-def _check_startup_deps() -> dict:
-    """依赖检测：返回 {ok, missing: [str], ...}。"""
-    return check_all_startup_deps()
-
-
 def _show_dep_error(deps: dict) -> None:
     missing = deps.get("missing", [])
     msg = "启动前缺少以下依赖：\n\n"
@@ -129,11 +118,7 @@ def _show_dep_error(deps: dict) -> None:
         msg += f"  • {m}\n"
 
     needs_ffmpeg = any("ffmpeg" in m for m in missing)
-    needs_libs = any(
-        ("openai" in m or "pywebview" in m) and "未安装" in m for m in missing
-    )
-    needs_wv2 = any("WebView2" in m for m in missing)
-    needs_dotnet = any(".NET" in m for m in missing)
+    needs_libs = any("openai" in m and "未安装" in m for m in missing)
 
     msg += "\n请按以下步骤处理：\n"
     step = 1
@@ -141,16 +126,8 @@ def _show_dep_error(deps: dict) -> None:
         msg += f"  {step}. 把 ffmpeg.exe / ffprobe.exe 放到 {APP_ROOT}\\ffmpeg\\ 或加入系统 PATH\n"
         step += 1
     if needs_libs:
-        # 用当前生效的 Python 解释器给出安装命令（portable 或系统 python 均适用）
         py = deps.get("python_path") or sys.executable
         msg += f"  {step}. 安装 Python 依赖库：\n     \"{py}\" -m pip install openai pywebview\n"
-        step += 1
-    if needs_wv2:
-        msg += f"  {step}. WebView2 Runtime: https://developer.microsoft.com/microsoft-edge/webview2/\n"
-        step += 1
-    if needs_dotnet:
-        msg += f"  {step}. .NET Framework 4.8: 请启用 Windows 功能或安装 .NET Framework（pythonnet 需要）\n"
-        step += 1
     _msgbox(msg, "依赖缺失")
 
 
@@ -186,6 +163,12 @@ def _ensure_single_instance() -> None:
             u32 = ctypes.WinDLL("user32", use_last_error=True)
             u32.FindWindowW.restype = ctypes.wintypes.HWND
             u32.FindWindowW.argtypes = [ctypes.c_wchar_p, ctypes.c_wchar_p]
+            u32.IsIconic.argtypes = [ctypes.wintypes.HWND]
+            u32.IsIconic.restype = ctypes.wintypes.BOOL
+            u32.IsWindowVisible.argtypes = [ctypes.wintypes.HWND]
+            u32.IsWindowVisible.restype = ctypes.wintypes.BOOL
+            u32.ShowWindow.argtypes = [ctypes.wintypes.HWND, ctypes.c_int]
+            u32.SetForegroundWindow.argtypes = [ctypes.wintypes.HWND]
             hwnd = u32.FindWindowW(None, WINDOW_TITLE)
             if hwnd:
                 if u32.IsIconic(hwnd):
@@ -219,13 +202,16 @@ def _init_workspace() -> str:
     except Exception:
         pass
 
-    deps = _check_startup_deps()
+    deps = check_all_startup_deps()
     if not deps["ok"]:
         _show_dep_error(deps)
         sys.exit(1)
 
     ensure_workspace()
-    init_probe_cache(str(CACHE_DB_FILE))
+    init_probe_cache(
+        str(CACHE_DB_FILE),
+        db_opener=lambda p: connect_db(p, CACHE_SCHEMA, cache=True),
+    )
     # 启动时清空源记录（缩略图/NFO 保留）
     try:
         clear_sources()
@@ -251,7 +237,7 @@ def _create_window(api: "Api", html_content: str):
         easy_drag=False,
     )
     window = webview.create_window(**window_kwargs)
-    api.set_window(window)
+    api._set_window(window)
     return window
 
 
@@ -324,6 +310,33 @@ def _bind_window_events(window, api: "Api"):
     except Exception as e:
         sys.stderr.write(f"[events] closed hook 注册失败: {e}\n")
 
+    # 在 webview.start() 前绑定 loaded：避免页面先于 on_started 加载完成而丢事件
+    _loaded_handled = threading.Event()
+
+    def _on_loaded(*_a):
+        if _loaded_handled.is_set():
+            return
+        _loaded_handled.set()
+        try:
+            READY_FLAG.write_text("ok", encoding="utf-8")
+        except OSError:
+            pass
+        from gui_app.js_push import js_pusher
+        import time as _time
+
+        def _flush_loop():
+            while True:
+                js_pusher.flush()
+                _time.sleep(0.06)
+
+        threading.Thread(target=_flush_loop, name="js-flush", daemon=True).start()
+
+    try:
+        window.events.loaded += _on_loaded
+    except Exception as e:
+        sys.stderr.write(f"[events] loaded hook 注册失败，直接就绪: {e}\n")
+        _on_loaded()
+
 
 def _find_window_icon_file():
     """任务栏/标题栏图标路径。"""
@@ -372,73 +385,11 @@ def _apply_window_icon_async() -> None:
             pass
 
 
-def _start_background_loops(api: "Api") -> callable:
-    """构建 webview.start 的启动回调（就绪信号 / flush / 托盘 / 图标 / 自动运行）。"""
+def _start_background_loops(api: "Api") -> Callable[[], None]:
+    """构建 webview.start 的启动回调（托盘 / 图标 / 自动运行）。"""
 
     def _on_started():
-        from gui_app.js_push import js_pusher
-        import time as _time
-
-        # 页面加载完成才通知启动器退出，避免闪退感
-        _ready_signaled = threading.Event()
-
-        def _signal_ready():
-            if _ready_signaled.is_set():
-                return
-            _ready_signaled.set()
-            try:
-                READY_FLAG.write_text("ok", encoding="utf-8")
-            except Exception:
-                pass
-
         window = api._window
-        if window is not None:
-            try:
-                window.events.loaded += lambda *_a: _signal_ready()
-                # 兜底：loaded 不触发时 5s 后放行
-                def _ready_fallback():
-                    _time.sleep(5)
-                    _signal_ready()
-                threading.Thread(
-                    target=_ready_fallback, name="ready-fallback", daemon=True
-                ).start()
-            except Exception as e:
-                sys.stderr.write(f"[events] loaded hook 注册失败，直接写就绪标志: {e}\n")
-                _signal_ready()
-        else:
-            _signal_ready()
-
-        def _flush_loop():
-            while True:
-                js_pusher.flush()
-                _time.sleep(0.06)
-
-        # flush 线程等页面加载完成再启动：过早启动会因 evaluate_js 连续失败
-        # 触发 js_push 的暂停并清空队列，丢启动期事件
-        _flush_started = threading.Event()
-
-        def _start_flush():
-            if _flush_started.is_set():
-                return
-            _flush_started.set()
-            t1 = threading.Thread(target=_flush_loop, name="js-flush", daemon=True)
-            t1.start()
-
-        if window is not None:
-            try:
-                window.events.loaded += lambda *_a: _start_flush()
-                # 兜底：loaded 已错过时延迟启动，积压事件随后统一发出
-                def _flush_fallback():
-                    _time.sleep(15)
-                    _start_flush()
-                threading.Thread(
-                    target=_flush_fallback, name="js-flush-fallback", daemon=True
-                ).start()
-            except Exception as e:
-                sys.stderr.write(f"[events] loaded hook 注册失败，直接启动 flush: {e}\n")
-                _start_flush()
-        else:
-            _start_flush()
 
         # 托盘（pystray 缺失自动降级为普通最小化）
         if window is not None:
@@ -455,7 +406,8 @@ def _start_background_loops(api: "Api") -> callable:
         # 本地推理自动运行（未安装/未启用时内部跳过）
         def _auto_run():
             try:
-                api.auto_run_llama()
+                from .llama_integration import auto_run_llama
+                auto_run_llama()
             except Exception as e:
                 sys.stderr.write(f"[auto_run] 启动本地推理失败: {e}\n")
         threading.Thread(target=_auto_run, name="llama-auto-run", daemon=True).start()

@@ -14,12 +14,8 @@ _subprocess_lock = threading.Lock()
 def register_subprocess(p: subprocess.Popen) -> None:
     with _subprocess_lock:
         _active_subprocesses.add(p)
-    # 挂入作业对象，退出时内核统一终止；失败静默降级
-    try:
-        if init_job_object():
-            assign_process(p.pid)
-    except Exception as e:
-        sys.stderr.write(f"[subprocess_registry] 绑定作业对象失败: {e}\n")
+    if init_job_object():
+        assign_process(p.pid)
 
 
 def unregister_subprocess(p: subprocess.Popen) -> None:
@@ -30,7 +26,7 @@ def unregister_subprocess(p: subprocess.Popen) -> None:
 def _safe_call(func, *args) -> None:
     try:
         func(*args)
-    except Exception as e:
+    except OSError as e:
         sys.stderr.write(f"[subprocess_registry] {func.__name__} 失败: {e}\n")
 
 
@@ -50,6 +46,10 @@ def terminate_all_subprocesses(timeout: float = 2.0) -> None:
                 p.wait(timeout=max(0, deadline - time.time()))
             except subprocess.TimeoutExpired:
                 _safe_call(p.kill)
+                try:
+                    p.wait(timeout=1.0)
+                except (subprocess.TimeoutExpired, OSError):
+                    pass
 
     # 只移除已处理项，不清空集合
     with _subprocess_lock:

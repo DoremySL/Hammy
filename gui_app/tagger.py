@@ -6,7 +6,6 @@ import os
 import queue
 import shutil
 import subprocess
-import tempfile
 import threading
 import time
 from collections import deque
@@ -16,19 +15,22 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 from batch_rename.subprocess_registry import register_subprocess, unregister_subprocess
 from batch_rename.env import SUBPROCESS_KWARGS
 from batch_rename.config import Config
-from batch_rename.utils import fmt_size, safe_int
+from batch_rename.utils import force_rmtree, safe_int
 from batch_rename.video import probe_and_extract_point_keyframes
 from .env import APP_ROOT, PYTHON_EXE, make_logger
 from .js_push import js_pusher
 from . import installer
 from .installer import (
     ensure_uv_and_mirror as _ensure_uv_and_mirror,
+    make_step_download_progress,
     pick_nvidia_mirror as _pick_nvidia_mirror,
     run_subprocess_streaming as _run_subprocess_streaming,
     InstallSteps,
     UV_TIMEOUT_SEC,
+    unlink_quiet,
     venv_python_path,
-    _terminate_proc,
+    write_params_tempfile,
+    terminate_proc,
 )
 
 # ── 路径常量 ──
@@ -120,12 +122,12 @@ _lib_cache: Dict[str, Any] = {"sig": None, "map": None}
 
 def load_term_library_map() -> Optional[Dict[str, Dict[str, str]]]:
     """词条库英文名 → {zh, desc, group}（A/C 组全量）；None = 库缺失/空。"""
-    from . import prompts
+    from . import term_store
     from .workspace_paths import WORKSPACE_DB_FILE
     global _lib_cache
     try:
         st = WORKSPACE_DB_FILE.stat()
-        sig = (str(WORKSPACE_DB_FILE), st.st_mtime_ns, st.st_size, prompts.term_library_version())
+        sig = (str(WORKSPACE_DB_FILE), st.st_mtime_ns, st.st_size, term_store.term_library_version())
     except OSError:
         _lib_cache = {"sig": None, "map": None}
         return None
@@ -133,7 +135,7 @@ def load_term_library_map() -> Optional[Dict[str, Dict[str, str]]]:
         return _lib_cache["map"]
     mapping: Optional[Dict[str, Dict[str, str]]] = None
     try:
-        rows = prompts.load_tagger_term_rows()
+        rows = term_store.load_tagger_term_rows()
         if rows is not None:
             lib: Dict[str, Dict[str, str]] = {}
             dup: List[str] = []
@@ -159,7 +161,7 @@ def load_term_library_map() -> Optional[Dict[str, Dict[str, str]]]:
 
 def import_preset_terms(log_fn: Optional[Callable[[str], None]] = None) -> Dict[str, Any]:
     """安装尾部导入预设标签包到词条检索库（幂等，按英文名去重）。"""
-    from .prompts import import_terms
+    from .term_store import import_terms
     from .workspace_store import read_json
     src = _repo_dir() / PRESET_TERMS_FILE
     if not src.is_file():
@@ -201,6 +203,23 @@ def tagger_injection(entry: Dict[str, Any], lib: Optional[Dict[str, Dict[str, st
     hits.sort(key=lambda h: h[0])
     general_hits.sort(key=lambda h: h[0])
     return [h[1] for h in hits], [g[1] for g in general_hits[:max(0, gen_n)]]
+
+
+def filter_display_tags(entry: Dict[str, Any],
+                        lib: Optional[Dict[str, Dict[str, str]]],
+                        gen_n: int) -> Dict[str, List[Dict[str, Any]]]:
+    """按词条库映射过滤 tagger 条目并截取 general_tags 前 gen_n 个。"""
+    out: Dict[str, List[Dict[str, Any]]] = {}
+    for key in _SEC_KEYS:
+        tags = list(entry.get(key) or [])
+        if lib is not None:
+            tags = [{**t, "zh": v["zh"], "desc": v["desc"]}
+                    for t in tags
+                    if (v := lib.get(str(t.get("name") or "").lower())) is not None]
+        if key == "general_tags":
+            tags = tags[:gen_n]
+        out[key] = tags
+    return out
 
 
 def processed_tagger_items(entry: Optional[Dict[str, Any]],
@@ -308,13 +327,16 @@ def load_tagger_map(vids: Optional[List[str]] = None) -> Dict[str, Dict[str, Any
             keys = [str(v) for v in vids]
             if not keys:
                 return {}
-            ph = ",".join("?" for _ in keys)
-            vrows = conn.execute(f"SELECT vid, category FROM tagger_videos WHERE vid IN ({ph})", keys)
-            trows = conn.execute(
-                f"SELECT vid, group_name, name, score FROM tagger_tags "
-                f"WHERE vid IN ({ph}) ORDER BY vid, pos ASC",
-                keys,
-            )
+            vrows, trows = [], []
+            for i in range(0, len(keys), 500):
+                chunk = keys[i:i + 500]
+                ph = ",".join("?" for _ in chunk)
+                vrows.extend(conn.execute(f"SELECT vid, category FROM tagger_videos WHERE vid IN ({ph})", chunk))
+                trows.extend(conn.execute(
+                    f"SELECT vid, group_name, name, score FROM tagger_tags "
+                    f"WHERE vid IN ({ph}) ORDER BY vid, pos ASC",
+                    chunk,
+                ))
         else:
             vrows = conn.execute("SELECT vid, category FROM tagger_videos")
             trows = conn.execute(
@@ -455,6 +477,8 @@ def install_dependencies(
     stop_event: Optional[threading.Event] = None,
 ) -> Dict[str, Any]:
     """按后端安装依赖（uv + venv + 推理依赖 + 模型下载；TRT 额外构建引擎）。"""
+    if backend not in ("trt", "webgpu", "ort"):
+        return {"ok": False, "error": f"不支持的后端: {backend}"}
     is_trt = backend == "trt"
     is_webgpu = backend == "webgpu"
     precision = "fp32"
@@ -571,21 +595,7 @@ def install_dependencies(
                 return r
             if precision is None:
                 return {"ok": False, "error": "WebGPU 探针失败，请尝试重新安装"}
-        last_pct = {"v": -1}
         model_step = step
-
-        def _model_progress(ev: Dict[str, Any]):
-            if ev.get("type") == "progress" and ev.get("total") and ev.get("pct") is not None:
-                pct5 = int(ev["pct"] * 100 // 5)
-                if pct5 > last_pct["v"]:
-                    last_pct["v"] = pct5
-                    _log(f"  {Path(ev['file']).name} {int(ev['pct'] * 100)}%"
-                         f"（{fmt_size(ev['done'])}/{fmt_size(ev['total'])}）", log_fn)
-                steps.push(model_step, ((ev.get("idx", 1) - 1) + ev["pct"])
-                           / max(1, ev.get("count", 1)))
-            elif ev.get("type") in ("file_done", "file_skip"):
-                steps.push(model_step, ev.get("idx", 0) / max(1, ev.get("count", 1)))
-
         steps.push(model_step)
         files = [f"{precision}-onnx/tagger.onnx", *SHARED_FILES]
         if is_trt:
@@ -594,7 +604,8 @@ def install_dependencies(
              f"（{precision.upper()}，共 {len(files)} 个文件）━━", log_fn)
         dl = models_downloader.download_files(
             "ms", REPO_ID, files, str(MODEL_DIR),
-            log_fn=lambda m: _log(m, log_fn), progress_cb=_model_progress,
+            log_fn=lambda m: _log(m, log_fn),
+            progress_cb=make_step_download_progress(steps, model_step, log_fn, _log),
             cancel_event=stop_event, cleanup_on_cancel=True)
         if dl.get("cancelled"):
             return {"ok": False, "cancelled": True, "error": "模型下载已取消"}
@@ -650,13 +661,12 @@ def remove_tagger() -> Dict[str, Any]:
     existed = TAGGER_DIR.exists()
     if existed:
         try:
-            shutil.rmtree(TAGGER_DIR)
+            force_rmtree(TAGGER_DIR)
         except Exception as e:
             return {"ok": False, "error": f"删除失败: {e}"}
-    # 模块配置/开关/标签结果一并删除
     from .sqlite_util import remove_db_files
     from .workspace_paths import TAGGER_CONFIG_FILE, TAGGER_DB_FILE
-    remove_db_files(TAGGER_CONFIG_FILE.parent / TAGGER_DB_FILE.name)
+    remove_db_files(TAGGER_DB_FILE)
     shutil.rmtree(TAGGER_CONFIG_FILE.parent, ignore_errors=True)
     return {"ok": True,
             "message": "已删除 Tagger 文件夹" if existed else "目录不存在，无需删除"}
@@ -729,12 +739,9 @@ class AnalyzeStream:
         if not script.is_file():
             raise RuntimeError(f"分析服务脚本不存在: {script}")
 
-        fd, self._params_path = tempfile.mkstemp(suffix=".json", prefix="modjob_")
         try:
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                json.dump(params, f, ensure_ascii=False)
+            self._params_path = write_params_tempfile(params, prefix="modjob_")
         except Exception as e:
-            os.unlink(self._params_path)
             raise RuntimeError(f"参数文件写入失败: {e}")
 
         try:
@@ -745,10 +752,7 @@ class AnalyzeStream:
                 **SUBPROCESS_KWARGS,
             )
         except Exception as e:
-            try:
-                os.unlink(self._params_path)
-            except OSError:
-                pass
+            unlink_quiet(self._params_path)
             raise RuntimeError(f"启动失败: {e}")
         register_subprocess(self.p)
 
@@ -821,7 +825,7 @@ class AnalyzeStream:
             if time.time() > self._deadline:
                 self.broken = True
                 self._error = "推理超时"
-                _terminate_proc(self.p)
+                terminate_proc(self.p)
                 return None
             try:
                 vr = self._result_q.get(timeout=0.25)
@@ -842,7 +846,7 @@ class AnalyzeStream:
             if time.time() > end:
                 self.broken = True
                 self._error = "引擎启动超时"
-                _terminate_proc(self.p)
+                terminate_proc(self.p)
                 return False
         if self.p.poll() is not None or self._error:
             self.broken = True
@@ -867,7 +871,7 @@ class AnalyzeStream:
         stopped = self.stop_event is not None and self.stop_event.is_set()
         if stopped or self.broken:
             try:
-                _terminate_proc(self.p, wait_sec=1.0)
+                terminate_proc(self.p, wait_sec=1.0)
             except Exception:
                 pass
         else:
@@ -885,7 +889,7 @@ class AnalyzeStream:
         try:
             self.p.wait(timeout=wait_sec)
         except subprocess.TimeoutExpired:
-            _terminate_proc(self.p)
+            terminate_proc(self.p)
         try:
             self._out_thread.join(timeout=join_sec)
             self._err_thread.join(timeout=join_sec)

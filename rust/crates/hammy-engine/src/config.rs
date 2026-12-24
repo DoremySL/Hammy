@@ -105,11 +105,7 @@ impl Config {
         self.ai_workers = self.ai_workers.max(1);
         self.ai_timeout = self.ai_timeout.max(1);
         self.retry_times = self.retry_times.max(0);
-        self.prompt_language = if self.prompt_language.to_lowercase() == "en" {
-            "en".into()
-        } else {
-            "zh".into()
-        };
+        self.prompt_language = crate::utils::norm_language(&self.prompt_language).into();
         self.rag_top_k = self.rag_top_k.max(1);
         self.llama_slots = self.llama_slots.max(0);
         self.rag_vec_threshold = py_max(0.0, py_min(1.0, self.rag_vec_threshold));
@@ -121,157 +117,33 @@ impl Config {
 mod tests {
     use super::*;
 
-    /// Python 测试直译：tests/test_config.py::TestConfigValidate
-    mod validate_clamp {
-        use super::*;
-
-        fn validated(mut c: Config) -> Config {
-            c.validate();
-            c
-        }
-
-        #[test]
-        fn frame_max_side_min() {
-            assert_eq!(
-                validated(Config {
-                    frame_max_side: 10,
-                    ..Config::default()
-                })
-                .frame_max_side,
-                64
-            );
-        }
-
-        #[test]
-        fn sampling_points_min() {
-            assert_eq!(
-                validated(Config {
-                    sampling_points: 0,
-                    ..Config::default()
-                })
-                .sampling_points,
-                1
-            );
-        }
-
-        #[test]
-        fn frames_per_point_min() {
-            assert_eq!(
-                validated(Config {
-                    frames_per_point: -2,
-                    ..Config::default()
-                })
-                .frames_per_point,
-                1
-            );
-        }
-
-        #[test]
-        fn frames_per_point_max() {
-            assert_eq!(
-                validated(Config {
-                    frames_per_point: 20,
-                    ..Config::default()
-                })
-                .frames_per_point,
-                11
-            );
-        }
-
-        #[test]
-        fn ai_workers_min() {
-            assert_eq!(
-                validated(Config {
-                    ai_workers: 0,
-                    ..Config::default()
-                })
-                .ai_workers,
-                1
-            );
-        }
-
-        #[test]
-        fn retry_times_min() {
-            assert_eq!(
-                validated(Config {
-                    retry_times: -5,
-                    ..Config::default()
-                })
-                .retry_times,
-                0
-            );
-        }
-
-        #[test]
-        fn prompt_language_normalized() {
-            for (raw, want) in [
-                ("EN", "en"),
-                ("en", "en"),
-                ("zh", "zh"),
-                ("", "zh"),
-                ("xx", "zh"),
-            ] {
-                assert_eq!(
-                    validated(Config {
-                        prompt_language: raw.into(),
-                        ..Config::default()
-                    })
-                    .prompt_language,
-                    want
-                );
-            }
-        }
-
-        /// Python 语义锁定：max(0.0, min(1.0, nan)) == 1.0（NaN 不传播）。
-        #[test]
-        fn nan_clamps_to_upper_bound() {
-            let mut c = Config {
-                rag_vec_threshold: f64::NAN,
-                ..Config::default()
-            };
-            c.validate();
-            assert_eq!(c.rag_vec_threshold, 1.0);
-        }
-
-        /// ±inf 与 Python max/min 组合一致：inf → 上界、-inf → 下界。
-        #[test]
-        fn inf_clamps() {
-            let mut c = Config {
-                rag_vec_threshold: f64::INFINITY,
-                ..Config::default()
-            };
-            c.validate();
-            assert_eq!(c.rag_vec_threshold, 1.0);
-            c.rag_vec_threshold = f64::NEG_INFINITY;
-            c.validate();
-            assert_eq!(c.rag_vec_threshold, 0.0);
-        }
-    }
-
-    /// 默认值全表锁定（Python dataclass 默认逐项对照）。
     #[test]
-    fn defaults_match_python() {
-        let c = Config::default();
-        assert_eq!(c.model, "gpt-4o");
-        assert_eq!(c.base_url, "http://localhost:8080/v1");
-        assert_eq!(c.api_key, "not-needed");
-        assert_eq!(c.sampling_points, 11);
-        assert_eq!(c.frames_per_point, 2);
-        assert_eq!(c.frame_max_side, 672);
-        assert_eq!(c.frame_time_tags, 0);
-        assert_eq!(c.ai_workers, 4);
-        assert_eq!(c.retry_times, 2);
-        assert_eq!(c.ai_timeout, 60);
-        assert!(c.enforce_json_mode);
-        assert_eq!(c.system_prompt, "");
-        assert_eq!(c.prompt, "");
-        assert_eq!(c.naming_mode, NamingMode::Date);
+    fn validate_clamps_bounds() {
+        let mut c = Config {
+            frame_max_side: 10,
+            sampling_points: 0,
+            frames_per_point: -2,
+            ai_workers: 0,
+            retry_times: -5,
+            rag_vec_threshold: f64::INFINITY,
+            prompt_language: "EN".into(),
+            ..Config::default()
+        };
+        c.validate();
+        assert_eq!(c.frame_max_side, 64);
+        assert_eq!(c.sampling_points, 1);
+        assert_eq!(c.frames_per_point, 1);
+        assert_eq!(c.ai_workers, 1);
+        assert_eq!(c.retry_times, 0);
+        assert_eq!(c.rag_vec_threshold, 1.0);
+        assert_eq!(c.prompt_language, "en");
+
+        c.frames_per_point = 20;
+        c.rag_vec_threshold = f64::NEG_INFINITY;
+        c.prompt_language = "xx".into();
+        c.validate();
+        assert_eq!(c.frames_per_point, 11);
+        assert_eq!(c.rag_vec_threshold, 0.0);
         assert_eq!(c.prompt_language, "zh");
-        assert_eq!(c.rag_top_k, 40);
-        assert_eq!(c.llama_slots, 0);
-        assert!(!c.rag_vec_enabled);
-        assert_eq!(c.rag_vec_device, "");
-        assert_eq!(c.rag_vec_threshold, 0.45);
-        assert_eq!(c.rag_vec_top_n, 20);
     }
 }

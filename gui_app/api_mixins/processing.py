@@ -114,9 +114,8 @@ class ProcessingMixin:
                 except Exception as e:
                     js_pusher.push("onProcessDone", summary, {"error": str(e)})
 
-            # llama 集成：启动计划一次解析，就绪门在 AI 阶段前
-            from ..llama_integration import is_active as llama_integration_active
-            plan = self.llama_launch_plan() if llama_integration_active() else None
+            from .. import llama_integration
+            plan = llama_integration.llama_launch_plan() if llama_integration.is_active() else None
 
             return self._runner.run(
                 paths=paths,
@@ -124,14 +123,16 @@ class ProcessingMixin:
                 on_progress=_on_progress,
                 on_file_done=_on_file_done,
                 on_done=_on_done,
-                llama_ensure=(lambda stop: self.llama_start_and_wait(plan, stop))
+                llama_ensure=(lambda stop: llama_integration.llama_start_and_wait(plan, stop))
                              if plan else None,
                 llama_override=plan["override"] if plan else None,
             )
 
     def stop(self) -> Dict[str, Any]:
-        if self._runner and self._runner.is_running:
-            self._runner.stop()
+        with self._process_lock:
+            r = self._runner
+        if r and r.is_running:
+            r.stop()
             return {"ok": True}
         return {"ok": False, "error": "无运行中的任务"}
 

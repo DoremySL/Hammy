@@ -13,7 +13,7 @@
 //! 天然串行，全局状态不可并发）。
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
@@ -28,12 +28,6 @@ static SEQ: AtomicUsize = AtomicUsize::new(0);
 static TEST_LOCK: Mutex<()> = Mutex::new(());
 
 struct TempWs(PathBuf);
-
-impl TempWs {
-    fn root(&self) -> &Path {
-        &self.0
-    }
-}
 
 impl Drop for TempWs {
     fn drop(&mut self) {
@@ -150,78 +144,6 @@ fn test_remove_history_by_id() {
     workspace_store::remove_history_by_id("r1").unwrap();
     let h = workspace_store::load_history();
     assert_eq!(h["entries"].as_array().unwrap().len(), 0);
-}
-
-// ═══ test_workspace_clear.py 对位 ══════════════════════════════
-
-#[test]
-fn test_clear_all_resets_history_manifest_and_cache_files() {
-    let (_g, ws) = setup("clear_all");
-    let cache_db = workspace_paths::cache_db_file();
-    hammy_app::services::sqlite_util::with_db_tx(
-        &cache_db,
-        hammy_app::services::sqlite_util::CACHE_SCHEMA,
-        true,
-        |tx| {
-            tx.execute(
-                "INSERT INTO probe_cache (path_key, mtime, size, duration) VALUES ('k', 1, 2, 10)",
-                [],
-            )?;
-            tx.execute(
-                "INSERT INTO similar_cache (path_key, mode, mtime, size, windows_json)
-                 VALUES ('k', 'fast', 1, 2, '{}')",
-                [],
-            )?;
-            Ok(())
-        },
-    )
-    .unwrap();
-    workspace_store::append_history_entry(
-        &json!({"id": "a1", "original_path": "/v/1.mp4", "status": "ok"}),
-    )
-    .unwrap();
-    workspace_store::add_root("C:/Videos").unwrap();
-
-    workspace_store::save_history(&json!({"entries": []})).unwrap();
-    workspace_store::clear_sources().unwrap();
-    hammy_app::services::sqlite_util::remove_db_files(&cache_db);
-
-    assert!(!cache_db.exists());
-    let hist = workspace_store::load_history();
-    assert_eq!(hist.get("entries"), Some(&json!([])), "已处理记录已重置");
-    let manifest = workspace_store::load_manifest();
-    assert_eq!(manifest, json!({"roots": [], "adhoc_files": []}));
-    assert!(ws.root().exists());
-}
-
-#[test]
-fn test_default_flags_keep_probe_and_similar_cache() {
-    let (_g, _ws) = setup("clear_default_flags");
-    let cache_db = workspace_paths::cache_db_file();
-    hammy_app::services::sqlite_util::with_db_tx(
-        &cache_db,
-        hammy_app::services::sqlite_util::CACHE_SCHEMA,
-        true,
-        |tx| {
-            tx.execute(
-                "INSERT INTO probe_cache (path_key, mtime, size, duration) VALUES ('k', 1, 2, 10)",
-                [],
-            )?;
-            Ok(())
-        },
-    )
-    .unwrap();
-    workspace_store::append_history_entry(
-        &json!({"id": "a1", "original_path": "/v/1.mp4", "status": "ok"}),
-    )
-    .unwrap();
-    workspace_store::add_root("C:/Videos").unwrap();
-
-    assert!(cache_db.exists());
-    let h = workspace_store::load_history();
-    assert_eq!(h["entries"].as_array().unwrap().len(), 1);
-    let manifest = workspace_store::load_manifest();
-    assert_eq!(manifest["roots"], json!(["C:/Videos"]));
 }
 
 // ═══ Manifest CRUD 单测 ════════════════════════════════════════

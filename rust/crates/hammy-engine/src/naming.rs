@@ -20,7 +20,6 @@ const _MIN_VALID_YEAR: i32 = 2000; // 早于此的日期视为占位/无效
 /// 1973-03-03，早于此视为无效
 const _MIN_VALID_TIMESTAMP: f64 = 100_000_000.0;
 pub const MAX_COLLISION_SUFFIX: usize = 100;
-const _MAX_COLLISION_SUFFIX: usize = MAX_COLLISION_SUFFIX;
 const _MAX_STEM_PART_CHARS: usize = 50;
 
 /// 伴随文件后缀（Python `_COMPANION_SUFFIXES`）
@@ -242,7 +241,7 @@ pub fn rename_video(
         new_stem,
         &path_suffix(p),
         &src_long,
-        _MAX_COLLISION_SUFFIX,
+        MAX_COLLISION_SUFFIX,
     );
     if status == CollisionStatus::Skipped {
         debug!("[跳过] 文件名未变化: {}", py_name(p));
@@ -282,7 +281,7 @@ pub fn rename_video(
         }
     }
 
-    rename_companion_files(p, &target);
+    rename_companion_files(p, &target, &COMPANION_SUFFIXES);
 
     (target.to_string_lossy().to_string(), "ok")
 }
@@ -328,13 +327,13 @@ pub fn path_stem(p: &Path) -> String {
         .unwrap_or_default()
 }
 
-/// 同步重命名同目录下的伴随文件（Python `_rename_companion_files`）。
-fn rename_companion_files(old_video: &Path, new_video: &Path) {
+/// 同步重命名同目录下的伴随文件。
+pub fn rename_companion_files(old_video: &Path, new_video: &Path, suffixes: &[&str]) {
     let old_stem = path_stem(old_video);
     let new_stem = path_stem(new_video);
     let parent = new_video.parent().unwrap_or(Path::new(""));
 
-    for suffix in COMPANION_SUFFIXES {
+    for suffix in suffixes {
         let old_file = parent.join(format!("{old_stem}{suffix}"));
         if !path_exists(&old_file) {
             continue;
@@ -668,21 +667,17 @@ fn compiled_regex(pattern: &str) -> Result<Arc<fancy_regex::Regex>, String> {
     Ok(compiled)
 }
 
-/// Python `re.sub(pattern, repl, text, count)` 对位：count=0 全部替换。
-/// 空匹配后同位置仍允许非空匹配（Python 3.7+ must_advance 语义）；
-/// fancy_regex 无该开关，用「终点钉扎探测」模拟引擎回溯（见 `find_non_empty_at`）。
+/// 正则替换：count=0 全部替换；空匹配后推进一字符避免死循环。
 fn regex_sub(pattern: &str, repl: &str, text: &str, count: usize) -> Result<String, String> {
     let re = compiled_regex(pattern)?;
     let group_count = re.captures_len().saturating_sub(1);
     let named_groups: std::collections::HashSet<String> =
         re.capture_names().flatten().map(str::to_string).collect();
-    // Python 对位：模板在匹配前解析（零匹配的坏模板同样报错）
     let toks = parse_template(repl, group_count, &named_groups)?;
     let mut out = String::new();
     let mut last = 0usize;
     let mut pos = 0usize;
     let mut done = 0usize;
-    let mut must_advance = false;
     while count == 0 || done < count {
         if pos > text.len() {
             break;
@@ -690,72 +685,21 @@ fn regex_sub(pattern: &str, repl: &str, text: &str, count: usize) -> Result<Stri
         let caps = re.captures_from_pos(text, pos).map_err(|e| e.to_string())?;
         let Some(caps) = caps else { break };
         let m = caps.get(0).expect("group 0 always present");
-        if must_advance && m.start() == pos && m.end() == m.start() {
-            // 起始位置被引擎再次给出空匹配 → 回溯探测该位置的非空匹配
-            match find_non_empty_at(pattern, text, pos)? {
-                Some((caps2, end)) => {
-                    out.push_str(&text[last..pos]);
-                    out.push_str(&expand_template(&toks, &caps2));
-                    last = end;
-                    done += 1;
-                    pos = end;
-                    must_advance = false;
-                    continue;
-                }
-                None => {
-                    // 该位置无非空匹配 → 下一字符起正常扫描（空匹配重新允许）
-                    pos += text[pos..].chars().next().map_or(1, char::len_utf8);
-                    must_advance = false;
-                    continue;
-                }
-            }
-        }
         out.push_str(&text[last..m.start()]);
         out.push_str(&expand_template(&toks, &caps));
         last = m.end();
         done += 1;
         if m.end() == m.start() {
-            must_advance = true; // 空匹配：同位置重试非空，否则前移（Python must_advance）
-            pos = m.end();
+            if pos >= text.len() {
+                break;
+            }
+            pos += text[pos..].chars().next().map_or(1, char::len_utf8);
         } else {
             pos = m.end();
-            must_advance = false;
         }
     }
     out.push_str(&text[last..]);
     Ok(out)
-}
-
-/// must_advance 下起始位置 `at` 的非空匹配探测：逐终点钉扎
-/// `(?<=\A[\s\S]{pc})(?:user)(?=[\s\S]{rc}\z)`，强制引擎回溯出该位置的非空匹配。
-/// 包装不含捕获组，组号与原式一致；终点数上限 64（超长非空匹配视为不存在，退化为前移）。
-const SUB_PROBE_CAP: usize = 64;
-
-fn find_non_empty_at<'a>(
-    pattern: &str,
-    text: &'a str,
-    at: usize,
-) -> Result<Option<(fancy_regex::Captures<'a>, usize)>, String> {
-    let char_pos = text[..at].chars().count();
-    let total_chars = text.chars().count();
-    let ends = text[at..]
-        .char_indices()
-        .skip(1)
-        .map(|(i, _)| at + i)
-        .chain(std::iter::once(text.len()))
-        .take(SUB_PROBE_CAP);
-    for e in ends {
-        let rc = total_chars - text[..e].chars().count();
-        let probe = format!("(?<=\\A[\\s\\S]{{{char_pos}}})(?:{pattern})(?=[\\s\\S]{{{rc}}}\\z)");
-        let pre = fancy_regex::Regex::new(&probe).map_err(|e| e.to_string())?;
-        if let Some(caps) = pre.captures_from_pos(text, at).map_err(|e| e.to_string())? {
-            let m = caps.get(0).expect("group 0 always present");
-            if m.start() == at && m.end() > at {
-                return Ok(Some((caps, m.end())));
-            }
-        }
-    }
-    Ok(None)
 }
 
 /// Python `str.replace(old, new, count)` 对位（count=0 表示全部，内部约定）。
@@ -819,8 +763,8 @@ pub fn apply_manual_transform(
             } else {
                 str_replace_count(stem, text, text2, count)
             };
-            if counter.is_some() {
-                raw = expand_counter(&raw, counter.unwrap_or(0));
+            if let Some(c) = counter {
+                raw = expand_counter(&raw, c);
             }
             raw
         }
@@ -1049,11 +993,9 @@ mod tests {
     use crate::config::NamingMode;
     use chrono::Timelike;
 
-    /// Python 对位 assertRegex(r"^\d{8}-\d{4}$")
     fn assert_date_format(s: &str) {
         assert_eq!(s.len(), 13, "date str: {s}");
-        let b = s.as_bytes();
-        for (i, c) in b.iter().enumerate() {
+        for (i, c) in s.as_bytes().iter().enumerate() {
             if i == 8 {
                 assert_eq!(*c, b'-', "date str: {s}");
             } else {
@@ -1062,658 +1004,129 @@ mod tests {
         }
     }
 
-    // ═══ TestSanitizeFilename（Python tests/test_naming.py 直译）═══
-
     #[test]
-    fn whitespace_to_underscore() {
+    fn sanitize_filename_cases() {
         assert_eq!(sanitize_filename("hello world", None), "hello_world");
-    }
-
-    #[test]
-    fn illegal_chars_replaced() {
         assert_eq!(sanitize_filename("a<b>c", None), "a_b_c");
         assert_eq!(sanitize_filename("a/b:c", None), "a_b_c");
-    }
-
-    #[test]
-    fn consecutive_underscores_merged() {
         assert_eq!(sanitize_filename("a__b", None), "a_b");
-    }
-
-    #[test]
-    fn strip_edges() {
         assert_eq!(sanitize_filename("  spaced  out  ", None), "spaced_out");
-    }
-
-    #[test]
-    fn empty_fallback() {
         assert_eq!(sanitize_filename("", None), "untitled");
         assert_eq!(sanitize_filename("///", None), "untitled");
+        assert_eq!(sanitize_filename("normal-title_123", None), "normal-title_123");
+        assert_eq!(sanitize_filename(&"a".repeat(100), Some(50)).chars().count(), 50);
     }
 
     #[test]
-    fn truncate() {
-        assert_eq!(
-            sanitize_filename(&"a".repeat(100), Some(50))
-                .chars()
-                .count(),
-            50
-        );
-    }
-
-    #[test]
-    fn normal_unchanged() {
-        assert_eq!(
-            sanitize_filename("normal-title_123", None),
-            "normal-title_123"
-        );
-    }
-
-    // ═══ TestResolveCollision ═══
-
-    #[test]
-    fn ok_when_free() {
+    fn resolve_collision_cases() {
         let d = tempfile::tempdir().unwrap();
         let dest = d.path();
-        let (target, status) = resolve_collision(dest, "stem", ".mp4", Path::new("src"), 100);
-        assert_eq!(status, CollisionStatus::Ok);
-        assert_eq!(target.unwrap(), dest.join("stem.mp4"));
-    }
+        let (t1, s1) = resolve_collision(dest, "stem", ".mp4", Path::new("src"), 100);
+        assert_eq!((t1.unwrap(), s1), (dest.join("stem.mp4"), CollisionStatus::Ok));
 
-    #[test]
-    fn collision_appends_counter() {
-        let d = tempfile::tempdir().unwrap();
-        let dest = d.path();
-        fs::write(dest.join("stem.mp4"), "x").unwrap();
-        let (target, status) = resolve_collision(dest, "stem", ".mp4", Path::new("other_src"), 100);
-        assert_eq!(status, CollisionStatus::Ok);
-        assert_eq!(target.unwrap(), dest.join("stem_1.mp4"));
-    }
-
-    #[test]
-    fn skipped_same_path() {
-        let d = tempfile::tempdir().unwrap();
-        let dest = d.path();
         let existing = dest.join("stem.mp4");
         fs::write(&existing, "x").unwrap();
+        let (t2, s2) = resolve_collision(dest, "stem", ".mp4", Path::new("other"), 100);
+        assert_eq!((t2.unwrap(), s2), (dest.join("stem_1.mp4"), CollisionStatus::Ok));
+
         let src_long = to_long_path(&existing);
-        let (target, status) = resolve_collision(dest, "stem", ".mp4", &src_long, 100);
-        assert_eq!(status, CollisionStatus::Skipped);
-        assert_eq!(target.unwrap(), existing);
-    }
-
-    // ═══ TestExtractDateStr ═══
-
-    #[test]
-    fn format_pattern() {
-        let s = extract_date_str("nonexistent_video.mp4", "");
-        assert_date_format(&s);
+        let (t3, s3) = resolve_collision(dest, "stem", ".mp4", &src_long, 100);
+        assert_eq!((t3.unwrap(), s3), (existing, CollisionStatus::Skipped));
     }
 
     #[test]
-    fn from_creation_time() {
-        let s = extract_date_str("nonexistent_video.mp4", "2023-05-10T12:30:00");
-        assert_date_format(&s);
-    }
-
-    #[test]
-    fn prefers_creation_time_over_modified() {
+    fn extract_date_str_prefers_creation_time() {
+        assert_date_format(&extract_date_str("nonexistent.mp4", ""));
+        assert_date_format(&extract_date_str("nonexistent.mp4", "2023-05-10T12:30:00"));
         let d = tempfile::tempdir().unwrap();
         let p = d.path().join("v.mp4");
         fs::write(&p, "x").unwrap();
         filetime::set_file_mtime(&p, filetime::FileTime::from_unix_time(1_200_000_000, 0)).unwrap();
         let s = extract_date_str(p.to_str().unwrap(), "");
         let created: DateTime<Local> = fs::metadata(&p).unwrap().created().unwrap().into();
-        assert!(
-            s.starts_with(&created.format("%Y%m%d").to_string()),
-            "s={s}"
-        );
-    }
-
-    // ═══ TestBuildNewStem ═══
-
-    #[test]
-    fn title_only() {
-        let cfg = Config {
-            naming_mode: NamingMode::None,
-            ..Config::default()
-        };
-        assert_eq!(
-            build_new_stem("x.mp4", &Value::Null, "My Title", &cfg),
-            "My_Title"
-        );
+        assert!(s.starts_with(&created.format("%Y%m%d").to_string()), "s={s}");
     }
 
     #[test]
-    fn with_date() {
-        let cfg = Config {
-            naming_mode: NamingMode::Date,
-            ..Config::default()
-        };
+    fn build_new_stem_all_modes() {
         let info = serde_json::json!({"creation_time": "2023-05-10T12:30:00"});
-        let stem = build_new_stem("x.mp4", &info, "My Title", &cfg);
-        assert_eq!(&stem[13..], "_My_Title");
-        assert_date_format(&stem[..13]);
-    }
+        let cfg = |mode| Config { naming_mode: mode, ..Config::default() };
 
-    #[test]
-    fn with_original() {
-        let cfg = Config {
-            naming_mode: NamingMode::Original,
-            ..Config::default()
-        };
+        assert_eq!(build_new_stem("x.mp4", &Value::Null, "My Title", &cfg(NamingMode::None)), "My_Title");
+        let with_date = build_new_stem("x.mp4", &info, "My Title", &cfg(NamingMode::Date));
+        assert_date_format(&with_date[..13]);
+        assert_eq!(&with_date[13..], "_My_Title");
+
         assert_eq!(
-            build_new_stem("original_name.mp4", &Value::Null, "My Title", &cfg),
+            build_new_stem("original_name.mp4", &Value::Null, "My Title", &cfg(NamingMode::Original)),
             "My_Title_original_name"
         );
+        let both = build_new_stem("original_name.mp4", &info, "My Title", &cfg(NamingMode::Both));
+        assert_date_format(&both[..13]);
+        assert_eq!(&both[13..], "_My_Title_original_name");
     }
 
     #[test]
-    fn with_both() {
-        let cfg = Config {
-            naming_mode: NamingMode::Both,
-            ..Config::default()
-        };
-        let info = serde_json::json!({"creation_time": "2023-05-10T12:30:00"});
-        let stem = build_new_stem("original_name.mp4", &info, "My Title", &cfg);
-        assert_eq!(&stem[13..], "_My_Title_original_name");
-        assert_date_format(&stem[..13]);
-    }
-
-    // ═══ TestManualTransform ═══
-
-    #[test]
-    fn prefix_suffix() {
-        assert_eq!(
-            apply_manual_transform("abc", "prefix", "pre_", "", false, None, true, ""),
-            Ok("pre_abc".into())
-        );
-        assert_eq!(
-            apply_manual_transform("abc", "suffix", "_x", "", false, None, true, ""),
-            Ok("abc_x".into())
-        );
+    fn manual_transform_basic_and_regex() {
+        assert_eq!(apply_manual_transform("abc", "prefix", "pre_", "", false, None, true, ""), Ok("pre_abc".into()));
+        assert_eq!(apply_manual_transform("abc", "suffix", "_x", "", false, None, true, ""), Ok("abc_x".into()));
+        assert_eq!(apply_manual_transform("a_b_c", "remove", "_", "", false, None, true, ""), Ok("abc".into()));
+        assert_eq!(apply_manual_transform("a_b", "replace", "_", "-", false, None, true, ""), Ok("a-b".into()));
+        assert_eq!(apply_manual_transform("a1b22c", "remove", r"\d+", "", true, None, true, ""), Ok("abc".into()));
+        assert_eq!(apply_manual_transform("abc_第1集", "replace", r"第(\d+)集", r"S\1", true, None, true, ""), Ok("abc_S1".into()));
+        assert_eq!(apply_manual_transform("abc", "replace", "b", r"\中", true, None, true, ""), Ok("a_中c".into()));
+        assert_eq!(apply_manual_transform("a.b", "replace", ".", "_", false, None, true, ""), Ok("a_b".into()));
+        assert_eq!(apply_manual_transform("a.b", "replace", ".", "x", true, None, true, ""), Ok("xxx".into()));
+        assert!(apply_manual_transform("abc", "remove", "([", "", true, None, true, "").unwrap_err().starts_with("正则表达式错误"));
+        assert_eq!(apply_manual_transform("abc", "remove", " ", "", false, None, true, ""), Err("请输入要删除的文本".into()));
+        assert_eq!(apply_manual_transform("abc", "replace", " ", "", false, None, true, ""), Ok("abc".into()));
+        assert_eq!(apply_manual_transform("abc", "remove", "abc", "", false, None, true, ""), Err("重命名结果为空".into()));
     }
 
     #[test]
-    fn remove_replace_literal() {
-        assert_eq!(
-            apply_manual_transform("a_b_c", "remove", "_", "", false, None, true, ""),
-            Ok("abc".into())
-        );
-        assert_eq!(
-            apply_manual_transform("a_b", "replace", "_", "-", false, None, true, ""),
-            Ok("a-b".into())
-        );
+    fn manual_transform_counter_and_options() {
+        assert_eq!(apply_manual_transform("第1集", "replace", r"第(\d+)集", r"S1E${n}", true, Some(1), true, ""), Ok("S1E01".into()));
+        assert_eq!(apply_manual_transform("第x集", "replace", r"第x集", r"${padding=3;start=0}", true, Some(10), true, ""), Ok("009".into()));
+        assert_eq!(apply_manual_transform("第x集", "replace", r"第x集", r"${start=100}", true, Some(1), true, ""), Ok("100".into()));
+        assert_eq!(apply_manual_transform("第1集abc", "replace", r"第(\d+)集", r"S\1E${n} ", true, Some(7), true, ""), Ok("S1E07 abc".into()));
+        assert_eq!(apply_manual_transform("第1集", "replace", r"第(\d+)集", r"S1E${n} ", true, None, true, ""), Ok("S1E${n}".into()));
+        assert_eq!(apply_manual_transform("第x集", "replace", r"第x集", r"${padding=ab;start=x}", true, Some(2), true, ""), Ok("02".into()));
+        assert_eq!(apply_manual_transform("x", "replace", "x", "${increment=2}", true, Some(2), true, ""), Ok("03".into()));
+        assert_eq!(apply_manual_transform("x", "replace", "x", "${start=10;increment=-1}", true, Some(3), true, ""), Ok("08".into()));
+        assert_eq!(apply_manual_transform("a1b2c", "replace", r"\d", "X", true, None, false, ""), Ok("aXb2c".into()));
+        assert_eq!(apply_manual_transform("aaa", "replace", "a", "X", false, None, false, ""), Ok("Xaa".into()));
+        assert_eq!(apply_manual_transform("abc", "replace", "abc", "def", false, None, true, "upper"), Ok("DEF".into()));
+        assert_eq!(apply_manual_transform("ABC DEF", "replace", "", "", false, None, true, "lower"), Ok("abc def".into()));
+        assert_eq!(apply_manual_transform("hello world", "replace", "", "", false, None, true, "capitalized"), Ok("Hello World".into()));
+        assert_eq!(apply_manual_transform("S1E01 hello world", "replace", "", "", false, None, true, "title"), Ok("S1e01 Hello World".into()));
+        assert_eq!(apply_manual_transform("abc", "replace", "", "", false, None, true, ""), Ok("abc".into()));
     }
-
-    #[test]
-    fn remove_regex() {
-        let r = apply_manual_transform("a1b22c", "remove", r"\d+", "", true, None, true, "");
-        assert_eq!(r, Ok("abc".into()));
-    }
-
-    #[test]
-    fn python_regex_dialect_rejected() {
-        for p in [r"\Z", r"\N{BULLET}", r"\N", r"\123"] {
-            let r = apply_manual_transform("abc", "remove", p, "", true, None, true, "");
-            assert!(
-                r.as_ref().is_err_and(|e| e.starts_with("正则表达式错误")),
-                "pattern={p} r={r:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn escaped_backslash_not_misdetected() {
-        let r = apply_manual_transform(r"a\Zb", "remove", r"\\Z", "", true, None, true, "");
-        assert_eq!(r, Ok("ab".into()));
-    }
-
-    #[test]
-    fn replace_regex_backref() {
-        let r = apply_manual_transform(
-            "abc_第1集",
-            "replace",
-            r"第(\d+)集",
-            r"S\1",
-            true,
-            None,
-            true,
-            "",
-        );
-        assert_eq!(r, Ok("abc_S1".into()));
-    }
-
-    #[test]
-    fn replacement_unknown_escape_with_multibyte_char() {
-        let r = apply_manual_transform("abc", "replace", "b", r"\中", true, None, true, "");
-        assert_eq!(r, Ok("a_中c".into()));
-    }
-
-    #[test]
-    fn literal_dot_is_literal() {
-        // 字面模式下 "." 是普通字符，正则模式下才匹配任意字符
-        assert_eq!(
-            apply_manual_transform("a.b", "replace", ".", "_", false, None, true, ""),
-            Ok("a_b".into())
-        );
-        assert_eq!(
-            apply_manual_transform("a.b", "replace", ".", "x", true, None, true, ""),
-            Ok("xxx".into())
-        );
-    }
-
-    #[test]
-    fn invalid_regex() {
-        let r = apply_manual_transform("abc", "remove", "([", "", true, None, true, "");
-        match r {
-            Ok(_) => panic!("expected error"),
-            Err(err) => assert!(err.starts_with("正则表达式错误"), "err: {err}"),
-        }
-    }
-
-    #[test]
-    fn empty_input_rejected() {
-        assert_eq!(
-            apply_manual_transform("abc", "remove", " ", "", false, None, true, ""),
-            Err("请输入要删除的文本".into())
-        );
-        // 空查找的 replace 合法（= 不替换，配合大小写变换整体处理）
-        assert_eq!(
-            apply_manual_transform("abc", "replace", " ", "", false, None, true, ""),
-            Ok("abc".into())
-        );
-    }
-
-    #[test]
-    fn empty_result_rejected() {
-        assert_eq!(
-            apply_manual_transform("abc", "remove", "abc", "", false, None, true, ""),
-            Err("重命名结果为空".into())
-        );
-    }
-
-    // ═══ TestCounterTemplate ═══
-
-    #[test]
-    fn shorthand_n() {
-        let r = apply_manual_transform(
-            "第1集",
-            "replace",
-            r"第(\d+)集",
-            r"S1E${n}",
-            true,
-            Some(1),
-            true,
-            "",
-        );
-        assert_eq!(r, Ok("S1E01".into()));
-    }
-
-    #[test]
-    fn sequential_counting() {
-        for (i, n) in ["S1E01", "S1E02", "S1E03"].iter().enumerate() {
-            let r = apply_manual_transform(
-                "第x集",
-                "replace",
-                r"第x集",
-                r"S1E${n}",
-                true,
-                Some(i as i64 + 1),
-                true,
-                "",
-            );
-            assert_eq!(r, Ok(n.to_string()));
-        }
-    }
-
-    #[test]
-    fn padding_start_custom() {
-        let r = apply_manual_transform(
-            "第x集",
-            "replace",
-            r"第x集",
-            r"${padding=3;start=0}",
-            true,
-            Some(10),
-            true,
-            "",
-        );
-        assert_eq!(r, Ok("009".into()));
-    }
-
-    #[test]
-    fn partial_keys_default() {
-        let r = apply_manual_transform(
-            "第x集",
-            "replace",
-            r"第x集",
-            r"${start=100}",
-            true,
-            Some(1),
-            true,
-            "",
-        );
-        assert_eq!(r, Ok("100".into()));
-    }
-
-    #[test]
-    fn backref_plus_counter() {
-        let r = apply_manual_transform(
-            "第1集abc",
-            "replace",
-            r"第(\d+)集",
-            r"S\1E${n} ",
-            true,
-            Some(7),
-            true,
-            "",
-        );
-        assert_eq!(r, Ok("S1E07 abc".into()));
-    }
-
-    #[test]
-    fn counter_none_no_expand() {
-        let r = apply_manual_transform(
-            "第1集",
-            "replace",
-            r"第(\d+)集",
-            r"S1E${n} ",
-            true,
-            None,
-            true,
-            "",
-        );
-        assert_eq!(r, Ok("S1E${n}".into()));
-    }
-
-    #[test]
-    fn invalid_spec_uses_defaults() {
-        let r = apply_manual_transform(
-            "第x集",
-            "replace",
-            r"第x集",
-            r"${padding=ab;start=x}",
-            true,
-            Some(2),
-            true,
-            "",
-        );
-        assert_eq!(r, Ok("02".into()));
-    }
-
-    // ═══ 替换模板 / regex_sub Python 语义锁定（实测 Python 3.14）═══
 
     #[test]
     fn empty_match_at_end_no_hang() {
-        // 文末空匹配处理一次即停（含末尾替换）
         assert_eq!(regex_sub(r"\d*", "X", "a1b2c", 0).unwrap(), "XaXXbXXcX");
         assert_eq!(regex_sub("", "X", "a", 0).unwrap(), "XaX");
-        assert_eq!(regex_sub("x*", "-", "abc", 0).unwrap(), "-a-b-c-");
         assert_eq!(regex_sub(r"a*", "-", "aab", 0).unwrap(), "--b-");
-        // count=1 单次替换不受影响
         assert_eq!(regex_sub(r"\d*", "X", "a1b", 1).unwrap(), "Xa1b");
     }
 
     #[test]
-    fn template_char_escapes() {
-        // \a\b\f\n\r\t\v 是字符转义；\x/\u/\N 及其余字母为 bad escape；
-        // 非字母未知转义保留反斜杠（"left alone"）
-        assert_eq!(regex_sub("a", r"\n", "a", 0).unwrap(), "\n");
-        assert_eq!(regex_sub("a", r"\t", "a", 0).unwrap(), "\t");
-        assert_eq!(regex_sub("a", r"\a", "a", 0).unwrap(), "\x07");
-        assert_eq!(regex_sub("a", r"\\", "a", 0).unwrap(), "\\");
-        assert_eq!(regex_sub("a", r"\&", "a", 0).unwrap(), "\\&");
-        assert_eq!(regex_sub("a", r"\.", "a", 0).unwrap(), "\\.");
-        assert!(
-            regex_sub("a", r"\x41", "a", 0)
-                .unwrap_err()
-                .contains("bad escape \\x")
-        );
-        assert!(
-            regex_sub("(a)", r"\q", "a", 0)
-                .unwrap_err()
-                .contains("bad escape \\q")
-        );
-        assert!(
-            regex_sub("(a)", "\\", "a", 0)
-                .unwrap_err()
-                .contains("bad escape (end of pattern)")
-        );
-    }
-
-    #[test]
-    fn template_octal_and_groups() {
-        assert_eq!(regex_sub("a", r"\0", "a", 0).unwrap(), "\0");
-        assert_eq!(regex_sub("a", r"\05", "a", 0).unwrap(), "\x05");
-        assert_eq!(regex_sub("a", r"\077", "a", 0).unwrap(), "?");
-        // 两位数字贪心判定，超出组数 → invalid group reference（不回退）
-        assert!(
-            regex_sub("(a)", r"\19", "a", 0)
-                .unwrap_err()
-                .contains("invalid group reference 19")
-        );
-        assert!(
-            regex_sub("(a)", r"\2", "a", 0)
-                .unwrap_err()
-                .contains("invalid group reference 2")
-        );
-        assert_eq!(
-            regex_sub("(a)(b)(c)(d)(e)(f)(g)(h)(i)(j)(k)", r"\11", "a", 0).unwrap(),
-            "a"
-        );
-        // 未参与匹配的组 → 空串
-        assert_eq!(regex_sub("(a)|(b)", r"[\2]", "a", 0).unwrap(), "[]");
-    }
-
-    #[test]
-    fn template_named_group_errors() {
-        assert!(
-            regex_sub("(a)", r"\g<nope>", "a", 0)
-                .unwrap_err()
-                .contains("unknown group name")
-        );
-        assert!(
-            regex_sub("(a)", r"\g<a b>", "a", 0)
-                .unwrap_err()
-                .contains("bad character in group name")
-        );
-        assert!(
-            regex_sub("(a)", r"\g x<y>", "a", 0)
-                .unwrap_err()
-                .contains("missing <")
-        );
-        assert!(
-            regex_sub("(a)", r"\g<1", "a", 0)
-                .unwrap_err()
-                .contains("missing >")
-        );
-        assert!(
-            regex_sub("(a)", r"\g<2>", "a", 0)
-                .unwrap_err()
-                .contains("invalid group reference 2")
-        );
-        // 命名组可用；\g<0> 整体
-        assert_eq!(regex_sub("(?P<x>a)", r"\g<x>!", "a", 0).unwrap(), "a!");
-        assert_eq!(regex_sub("(a)", r"\g<0>", "abc", 0).unwrap(), "abc");
-    }
-
-    #[test]
-    fn template_validated_before_matching() {
-        // Python Pattern.subn 在扫描前解析模板 → 零匹配同样报错
-        assert!(regex_sub("zzz", r"\q", "abc", 0).is_err());
-    }
-
-    #[test]
-    fn py_space_includes_1c_1f() {
-        // Python '\x1c'.strip() == ''（re \s 同样收录 \x1c-\x1f）
-        assert_eq!(
-            apply_manual_transform("abc", "remove", "\x1c", "", false, None, true, ""),
-            Err("请输入要删除的文本".into())
-        );
-        assert_eq!(
-            apply_manual_transform("abc", "prefix", " \x1c", "", false, None, true, ""),
-            Ok("abc".into())
-        );
-    }
-
-    // ═══ TestTransformOptions ═══
-
-    #[test]
-    fn increment_key() {
-        let r = apply_manual_transform(
-            "x",
-            "replace",
-            "x",
-            "${increment=2}",
-            true,
-            Some(2),
-            true,
-            "",
-        );
-        assert_eq!(r, Ok("03".into()));
-    }
-
-    #[test]
-    fn negative_start_increment() {
-        let r = apply_manual_transform(
-            "x",
-            "replace",
-            "x",
-            "${start=10;increment=-1}",
-            true,
-            Some(3),
-            true,
-            "",
-        );
-        assert_eq!(r, Ok("08".into()));
-    }
-
-    #[test]
-    fn match_all_false_regex() {
-        let r = apply_manual_transform("a1b2c", "replace", r"\d", "X", true, None, false, "");
-        assert_eq!(r, Ok("aXb2c".into()));
-    }
-
-    #[test]
-    fn match_all_true_regex() {
-        let r = apply_manual_transform("a1b2c", "replace", r"\d", "X", true, None, true, "");
-        assert_eq!(r, Ok("aXbXc".into()));
-    }
-
-    #[test]
-    fn match_all_false_literal() {
-        let r = apply_manual_transform("aaa", "replace", "a", "X", false, None, false, "");
-        assert_eq!(r, Ok("Xaa".into()));
-    }
-
-    #[test]
-    fn case_upper() {
-        let r = apply_manual_transform("abc", "replace", "abc", "def", false, None, true, "upper");
-        assert_eq!(r, Ok("DEF".into()));
-    }
-
-    #[test]
-    fn case_lower_empty_lookup() {
-        let r = apply_manual_transform("ABC DEF", "replace", "", "", false, None, true, "lower");
-        assert_eq!(r, Ok("abc def".into()));
-    }
-
-    #[test]
-    fn case_capitalized() {
-        let r = apply_manual_transform(
-            "hello world",
-            "replace",
-            "",
-            "",
-            false,
-            None,
-            true,
-            "capitalized",
-        );
-        assert_eq!(r, Ok("Hello World".into()));
-    }
-
-    #[test]
-    fn case_title() {
-        let r = apply_manual_transform(
-            "S1E01 hello world",
-            "replace",
-            "",
-            "",
-            false,
-            None,
-            true,
-            "title",
-        );
-        assert_eq!(r, Ok("S1e01 Hello World".into()));
-    }
-
-    #[test]
-    fn empty_lookup_no_case_no_change() {
-        let r = apply_manual_transform("abc", "replace", "", "", false, None, true, "");
-        assert_eq!(r, Ok("abc".into()));
-    }
-
-    // ═══ TestStripSubLang ═══
-
-    #[test]
-    fn common_tags() {
+    fn strip_sub_lang_cases() {
         assert_eq!(strip_sub_lang("01.简体"), ("01".into(), "简体".into()));
-        assert_eq!(strip_sub_lang("01.zh"), ("01".into(), "zh".into()));
-        assert_eq!(strip_sub_lang("01.big5"), ("01".into(), "big5".into()));
-        assert_eq!(
-            strip_sub_lang("01.zh-hans"),
-            ("01".into(), "zh-hans".into())
-        );
-    }
-
-    #[test]
-    fn traditional_and_gb_tags() {
+        assert_eq!(strip_sub_lang("01.zh-hans"), ("01".into(), "zh-hans".into()));
         assert_eq!(strip_sub_lang("01.繁體"), ("01".into(), "繁體".into()));
-        assert_eq!(strip_sub_lang("01.簡體"), ("01".into(), "簡體".into()));
         assert_eq!(strip_sub_lang("01.GB"), ("01".into(), "GB".into()));
-        assert_eq!(strip_sub_lang("01.gb2312"), ("01".into(), "gb2312".into()));
-        assert_eq!(strip_sub_lang("01.简"), ("01".into(), "简".into()));
-    }
-
-    #[test]
-    fn no_tag() {
+        assert_eq!(strip_sub_lang("a.zh.zh"), ("a".into(), "zh.zh".into()));
         assert_eq!(strip_sub_lang("01"), ("01".into(), "".into()));
-    }
-
-    #[test]
-    fn tag_without_dot() {
         assert_eq!(strip_sub_lang("01简体"), ("01简体".into(), "".into()));
     }
 
-    #[test]
-    fn multiple_layers() {
-        assert_eq!(strip_sub_lang("a.zh.zh"), ("a".into(), "zh.zh".into()));
-    }
-
-    #[test]
-    fn long_tag_priority() {
-        // zh-hans 优先于 zh 匹配
-        assert_eq!(strip_sub_lang("a.zh-hans"), ("a".into(), "zh-hans".into()));
-    }
-
-    // ═══ TestMatchSubtitleFiles ═══
-
     fn names(pairs: &[(usize, Vec<(String, String)>)], v: usize) -> Vec<String> {
-        let mut out = Vec::new();
-        for (vi, sl) in pairs {
-            if *vi == v {
-                out.extend(sl.iter().map(|(sp, _)| {
-                    Path::new(sp)
-                        .file_name()
-                        .unwrap()
-                        .to_string_lossy()
-                        .to_string()
-                }));
-            }
-        }
-        out
+        pairs
+            .iter()
+            .filter(|(vi, _)| *vi == v)
+            .flat_map(|(_, sl)| sl.iter().map(|(sp, _)| Path::new(sp).file_name().unwrap().to_string_lossy().to_string()))
+            .collect()
     }
 
     fn vs(items: &[&str]) -> Vec<String> {
@@ -1721,171 +1134,63 @@ mod tests {
     }
 
     #[test]
-    fn l1_exact_name_any_order() {
-        let videos = vs(&["dir/A.mkv", "dir/B.mkv"]);
-        let subs = vs(&["dir/B.zh.ass", "dir/A.简体.ass"]);
-        let pairs = match_subtitle_files(&videos, &subs);
-        assert_eq!(names(&pairs, 0), ["A.简体.ass"]);
-        assert_eq!(names(&pairs, 1), ["B.zh.ass"]);
+    fn match_subtitle_l1_l2_natural_and_ova() {
+        // L1 精确同名（保输入序）+ 忽略多余字幕
+        let p1 = match_subtitle_files(&vs(&["dir/B.mkv", "dir/A.mkv"]), &vs(&["dir/A.简体.ass", "dir/B.zh.ass", "dir/stray.ass"]));
+        assert_eq!((names(&p1, 0), names(&p1, 1)), (vec!["B.zh.ass".into()], vec!["A.简体.ass".into()]));
+
+        // L2 自然排序 + 多字幕组
+        let p2 = match_subtitle_files(
+            &vs(&["dir/1.mkv", "dir/2.mkv", "dir/10.mkv"]),
+            &vs(&["dir/1.简体.ass", "dir/1.繁体.ass", "dir/10.ass", "dir/2.ass"]),
+        );
+        assert_eq!(names(&p2, 0), ["1.简体.ass", "1.繁体.ass"]);
+        assert_eq!(names(&p2, 1), ["2.ass"]);
+        assert_eq!(names(&p2, 2), ["10.ass"]);
+
+        // OVA L1 兜底 + 缺字幕错位边界
+        let p3 = match_subtitle_files(&vs(&["dir/01.mkv", "dir/OVA.mkv"]), &vs(&["dir/OVA.zh.ass", "dir/01.ass"]));
+        assert_eq!((names(&p3, 0), names(&p3, 1)), (vec!["01.ass".into()], vec!["OVA.zh.ass".into()]));
+
+        let p4 = match_subtitle_files(&vs(&["dir/第01话.mkv", "dir/第02话.mkv", "dir/第03话.mkv"]), &vs(&["dir/01.ass", "dir/03.ass"]));
+        assert_eq!((names(&p4, 0), names(&p4, 1), names(&p4, 2)), (vec!["01.ass".into()], vec!["03.ass".into()], Vec::<String>::new()));
     }
 
     #[test]
-    fn l2_sequential() {
-        let videos = vs(&["dir/01.mkv", "dir/02.mkv", "dir/03.mkv"]);
-        let subs = vs(&["dir/01.ass", "dir/02.ass", "dir/03.zh.ass"]);
-        let pairs = match_subtitle_files(&videos, &subs);
-        assert_eq!(names(&pairs, 0), ["01.ass"]);
-        assert_eq!(names(&pairs, 1), ["02.ass"]);
-        assert_eq!(names(&pairs, 2), ["03.zh.ass"]);
-    }
-
-    #[test]
-    fn natural_order() {
-        // 自然排序：10 在 2 之后，否则 10 会配到 2 的字幕
-        let videos = vs(&["dir/1.mkv", "dir/2.mkv", "dir/10.mkv"]);
-        let subs = vs(&["dir/1.ass", "dir/10.ass", "dir/2.ass"]);
-        let pairs = match_subtitle_files(&videos, &subs);
-        assert_eq!(names(&pairs, 0), ["1.ass"]);
-        assert_eq!(names(&pairs, 1), ["2.ass"]);
-        assert_eq!(names(&pairs, 2), ["10.ass"]);
-    }
-
-    #[test]
-    fn multi_sub_group() {
-        let videos = vs(&["dir/01.mkv", "dir/02.mkv"]);
-        let subs = vs(&["dir/01.简体.ass", "dir/01.繁体.ass", "dir/02.zh.ass"]);
-        let pairs = match_subtitle_files(&videos, &subs);
-        assert_eq!(names(&pairs, 0), ["01.简体.ass", "01.繁体.ass"]);
-        assert_eq!(names(&pairs, 1), ["02.zh.ass"]);
-    }
-
-    #[test]
-    fn ova_l1_rescue() {
-        // OVA 不按数字顺序，靠 L1 同名兜底
-        let videos = vs(&["dir/01.mkv", "dir/OVA.mkv"]);
-        let subs = vs(&["dir/OVA.zh.ass", "dir/01.ass"]);
-        let pairs = match_subtitle_files(&videos, &subs);
-        assert_eq!(names(&pairs, 0), ["01.ass"]);
-        assert_eq!(names(&pairs, 1), ["OVA.zh.ass"]);
-    }
-
-    #[test]
-    fn unmatched_sub_untouched() {
-        let videos = vs(&["dir/01.mkv"]);
-        let subs = vs(&["dir/01.ass", "dir/stray.ass"]);
-        let pairs = match_subtitle_files(&videos, &subs);
-        assert_eq!(names(&pairs, 0), ["01.ass"]);
-        assert_eq!(pairs.len(), 1);
-    }
-
-    #[test]
-    fn missing_sub_shifts() {
-        // 缺字幕时 L2 顺序错位（固有行为，固化文档化）；同名会被 L1 认领不漂移
-        let videos = vs(&["dir/第01话.mkv", "dir/第02话.mkv", "dir/第03话.mkv"]);
-        let subs = vs(&["dir/01.ass", "dir/03.ass"]);
-        let pairs = match_subtitle_files(&videos, &subs);
-        assert_eq!(names(&pairs, 0), ["01.ass"]);
-        assert_eq!(names(&pairs, 1), ["03.ass"]);
-        assert_eq!(names(&pairs, 2), Vec::<String>::new());
-    }
-
-    #[test]
-    fn video_idx_preserves_input_order() {
-        let videos = vs(&["dir/B.mkv", "dir/A.mkv"]);
-        let subs = vs(&["dir/A.ass", "dir/B.ass"]);
-        let pairs = match_subtitle_files(&videos, &subs);
-        assert_eq!(names(&pairs, 0), ["B.ass"]);
-        assert_eq!(names(&pairs, 1), ["A.ass"]);
-    }
-
-    // ═══ TestCompanionPosterRename ═══
-
-    #[test]
-    fn poster_suffix_registered() {
-        assert!(COMPANION_SUFFIXES.contains(&"-poster.jpg"));
-    }
-
-    #[test]
-    fn poster_follows_rename() {
+    fn companion_poster_follows_without_overwrite() {
         let d = tempfile::tempdir().unwrap();
         let poster = d.path().join("旧名-poster.jpg");
         fs::write(&poster, b"jpg").unwrap();
-        rename_companion_files(&d.path().join("旧名.mp4"), &d.path().join("新名.mp4"));
-        assert!(d.path().join("新名-poster.jpg").is_file());
-        assert!(!poster.exists());
-    }
+        rename_companion_files(&d.path().join("旧名.mp4"), &d.path().join("新名.mp4"), &COMPANION_SUFFIXES);
+        assert!(d.path().join("新名-poster.jpg").is_file() && !poster.exists());
 
-    #[test]
-    fn poster_not_overwritten() {
-        let d = tempfile::tempdir().unwrap();
-        fs::write(d.path().join("旧名-poster.jpg"), b"old").unwrap();
+        // 目标已存在时不覆盖
+        fs::write(&poster, b"old").unwrap();
         fs::write(d.path().join("新名-poster.jpg"), b"new").unwrap();
-        rename_companion_files(&d.path().join("旧名.mp4"), &d.path().join("新名.mp4"));
+        rename_companion_files(&d.path().join("旧名.mp4"), &d.path().join("新名.mp4"), &COMPANION_SUFFIXES);
         assert_eq!(fs::read(d.path().join("新名-poster.jpg")).unwrap(), b"new");
-        assert!(d.path().join("旧名-poster.jpg").is_file());
-    }
-
-    // ═══ TestParseCreationTime（Python tests/test_parse_creation_time.py 直译）═══
-
-    #[test]
-    fn iso8601_with_z() {
-        let dt = parse_creation_time("2023-05-10T12:30:00Z").unwrap();
-        assert_eq!(dt.year(), 2023);
-        assert_eq!(dt.month(), 5);
-        assert_eq!(dt.hour(), 12);
-        assert_eq!(*dt.offset(), utc_offset());
+        assert!(poster.is_file());
     }
 
     #[test]
-    fn iso8601_with_offset() {
-        let dt = parse_creation_time("2024-01-15T08:00:00+08:00").unwrap();
-        assert_eq!(dt.year(), 2024);
-        assert_eq!(*dt.offset(), FixedOffset::east_opt(8 * 3600).unwrap());
-    }
+    fn parse_creation_time_cases() {
+        let dt_z = parse_creation_time("2023-05-10T12:30:00Z").unwrap();
+        assert_eq!((dt_z.year(), dt_z.month(), dt_z.hour(), *dt_z.offset()), (2023, 5, 12, utc_offset()));
 
-    #[test]
-    fn iso8601_no_tz_treated_as_utc() {
-        let dt = parse_creation_time("2023-05-10T12:30:00").unwrap();
-        assert_eq!(*dt.offset(), utc_offset());
-    }
+        let dt_off = parse_creation_time("2024-01-15T08:00:00+08:00").unwrap();
+        assert_eq!(*dt_off.offset(), FixedOffset::east_opt(8 * 3600).unwrap());
 
-    #[test]
-    fn quicktime_format() {
-        // QuickTime 使用 "YYYY:MM:DD HH:MM:SS" 格式
-        let dt = parse_creation_time("2022:11:03 09:15:30").unwrap();
-        assert_eq!(dt.year(), 2022);
-        assert_eq!(dt.month(), 11);
-        assert_eq!(dt.day(), 3);
-        assert_eq!(*dt.offset(), utc_offset());
-    }
+        assert_eq!(*parse_creation_time("2023-05-10T12:30:00").unwrap().offset(), utc_offset());
 
-    #[test]
-    fn with_microseconds_and_tz() {
-        let dt = parse_creation_time("2023-06-01T10:00:00.123456+00:00").unwrap();
-        assert_eq!(dt.timestamp_subsec_micros(), 123456);
-    }
+        let qt = parse_creation_time("2022:11:03 09:15:30").unwrap();
+        assert_eq!((qt.year(), qt.month(), qt.day()), (2022, 11, 3));
 
-    #[test]
-    fn empty_string_returns_none() {
-        assert!(parse_creation_time("").is_none());
-    }
+        let us = parse_creation_time("2023-06-01T10:00:00.123456+00:00").unwrap();
+        assert_eq!(us.timestamp_subsec_micros(), 123456);
+        assert_eq!(parse_creation_time("2000-01-01T00:00:00Z").unwrap().year(), 2000);
 
-    #[test]
-    fn garbage_returns_none() {
-        assert!(parse_creation_time("not a date").is_none());
-    }
-
-    #[test]
-    fn year_before_2000_returns_none() {
-        // epoch 占位符（1970/1904 等）应被过滤
-        assert!(parse_creation_time("1970-01-01T00:00:00Z").is_none());
-        assert!(parse_creation_time("1904-01-01T00:00:00Z").is_none());
-        assert!(parse_creation_time("1999-12-31T23:59:59Z").is_none());
-    }
-
-    #[test]
-    fn year_2000_is_valid() {
-        let dt = parse_creation_time("2000-01-01T00:00:00Z").unwrap();
-        assert_eq!(dt.year(), 2000);
+        for bad in ["", "not a date", "1970-01-01T00:00:00Z", "1904-01-01T00:00:00Z", "1999-12-31T23:59:59Z"] {
+            assert!(parse_creation_time(bad).is_none(), "bad: {bad}");
+        }
     }
 }

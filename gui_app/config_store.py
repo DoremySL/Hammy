@@ -75,8 +75,9 @@ def load_config() -> Dict[str, Any]:
     if data:
         merged = _default_config()
         for sec, fields in data.items():
-            if isinstance(fields, dict) and isinstance(merged.get(sec), dict):
-                merged[sec].update(fields)
+            if isinstance(merged.get(sec), dict):
+                if isinstance(fields, dict):
+                    merged[sec].update(fields)
             else:
                 merged[sec] = fields
         return merged
@@ -180,33 +181,32 @@ def update_transcribe_config(
     return _update_module_config(TRANSCRIBE_CONFIG_FILE, _transcribe_defaults(), mutator)
 
 
+def _update_dict_json(path, mutator: Callable[[Dict[str, Any]], Optional[Dict[str, Any]]]) -> Dict[str, Any]:
+    def _wrapped(current):
+        result = mutator(current)
+        return current if result is None else result
+    return update_json(path, _wrapped, default_factory=dict)
+
+
 def load_llama_config() -> Dict[str, Any]:
-    """读取 llama 全局运行参数与偏好（mtime 缓存，只读快照，写走 update_*）。"""
+    """读取 llama 全局配置。"""
     return read_json_cached(LLAMA_CONFIG_FILE)
 
 
 def update_llama_config(
-    mutator: Callable[[Dict[str, Any]], Dict[str, Any]],
+    mutator: Callable[[Dict[str, Any]], Optional[Dict[str, Any]]],
 ) -> Dict[str, Any]:
-    """原子读-改-写 llama 全局配置（与 config.json 同一 RLock 互斥；mutator 可原地修改后返回 None）。"""
-    def _wrapped(current):
-        result = mutator(current)
-        return current if result is None else result
-
-    return update_json(LLAMA_CONFIG_FILE, _wrapped, default_factory=dict)
+    """原子读-改-写 llama 全局配置。"""
+    return _update_dict_json(LLAMA_CONFIG_FILE, mutator)
 
 
 def load_llama_model_configs() -> Dict[str, Any]:
-    """读取每个模型一套运行参数：{模型路径: {ctx, ngl, ...}}（mtime 缓存，只读快照）。"""
+    """读取 per-model 运行参数配置。"""
     return read_json_cached(LLAMA_MODEL_CONFIGS_FILE)
 
 
 def update_llama_model_configs(
-    mutator: Callable[[Dict[str, Any]], Dict[str, Any]],
+    mutator: Callable[[Dict[str, Any]], Optional[Dict[str, Any]]],
 ) -> Dict[str, Any]:
-    """原子读-改-写 per-model 配置（与 config.json 同一 RLock 互斥；mutator 可原地修改后返回 None）。"""
-    def _wrapped(current):
-        result = mutator(current)
-        return current if result is None else result
-
-    return update_json(LLAMA_MODEL_CONFIGS_FILE, _wrapped, default_factory=dict)
+    """原子读-改-写 per-model 配置。"""
+    return _update_dict_json(LLAMA_MODEL_CONFIGS_FILE, mutator)
