@@ -450,11 +450,11 @@
     border-radius:var(--r-md);border:1px solid transparent;background:transparent;color:var(--muted);
     font-size:14px;cursor:pointer;transition:.13s;flex-shrink:0}
   #settings-tabs #btn-closemodal:hover,#rename-tabs #btn-closerename:hover{background:var(--panel);color:var(--accent-text)}
-  #rename-tabs #btn-matchtoggle,#rename-tabs #btn-subtoggle{display:grid;place-items:center;padding:6px 10px;border-radius:var(--r-md);
+  #rename-tabs #btn-matchtoggle,#rename-tabs #btn-subtoggle,#rename-tabs #btn-processedtoggle{display:grid;place-items:center;padding:6px 10px;border-radius:var(--r-md);
     border:1px solid transparent;background:transparent;color:var(--muted);font-size:12.5px;
     cursor:pointer;transition:.13s;flex-shrink:0}
-  #rename-tabs #btn-matchtoggle:hover,#rename-tabs #btn-subtoggle:hover{background:var(--panel);color:var(--text)}
-  #rename-tabs #btn-matchtoggle.on,#rename-tabs #btn-subtoggle.on{background:var(--panel);color:var(--accent-text);font-weight:700;
+  #rename-tabs #btn-matchtoggle:hover,#rename-tabs #btn-subtoggle:hover,#rename-tabs #btn-processedtoggle:hover{background:var(--panel);color:var(--text)}
+  #rename-tabs #btn-matchtoggle.on,#rename-tabs #btn-subtoggle.on,#rename-tabs #btn-processedtoggle.on{background:var(--panel);color:var(--accent-text);font-weight:700;
     box-shadow:0 1px 4px light-dark(rgba(0,0,0,.12),rgba(0,0,0,.4)),0 0 0 1px var(--border-active)}
   #settings-tabs .pill-sep,#rename-tabs .pill-sep{margin-left:auto}
   .modal-body{overflow:auto;padding:20px 6px;flex:1}
@@ -463,7 +463,8 @@
   @keyframes settingsFade{from{opacity:0;transform:translateY(6px)}}
   .modal-foot{display:flex;justify-content:flex-end;gap:10px;padding:14px 14px;
     border-top:1px solid var(--border);background:var(--panel-2);align-items:center}
-  .modal-foot .scrim-note{font-size:11.5px;color:var(--faint);margin-right:auto}
+  .modal-foot .scrim-note{font-size:11.5px;color:var(--faint);margin-right:auto;
+    min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
   .group{margin-bottom:14px;background:var(--panel-2);border:1px solid var(--border);
     border-radius:var(--r-xl);padding:14px 16px}
   .group h3{margin:0 0 12px;font-size:13px;color:var(--accent-text);font-weight:700;
@@ -810,6 +811,24 @@
   .confirm-title{font-size:15px;font-weight:700;color:var(--text)}
   .confirm-msg{font-size:13px;color:var(--muted);line-height:1.7;white-space:pre-wrap;word-break:break-word}
   .confirm-foot{display:flex;justify-content:flex-end;gap:10px;margin-top:6px}
+  /* ── 导出选项弹层 ── */
+  .exp-dialog{width:min(420px,92vw)!important}
+  .exp-sub{font-size:12px;color:var(--muted);margin-top:-6px}
+  .exp-opts{display:flex;flex-direction:column;gap:8px}
+  .exp-opt{display:flex;align-items:flex-start;gap:10px;width:100%;text-align:left;font-family:var(--font);
+    padding:10px 12px;border-radius:var(--r-md);border:1px solid var(--border);background:var(--panel-2);
+    cursor:pointer;transition:.15s}
+  .exp-opt:hover{border-color:var(--accent);background:var(--accent-soft)}
+  .exp-opt.on{border-color:var(--accent);background:var(--accent-soft);box-shadow:0 0 0 1px var(--accent)}
+  .exp-opt.sub{width:calc(100% - 22px);margin-left:22px;padding:8px 11px}
+  .exp-opt.disabled{opacity:.45;cursor:not-allowed;pointer-events:none;border-color:var(--border);background:var(--panel-2);box-shadow:none}
+  .exp-opt .dot{width:8px;height:8px;border-radius:50%;background:var(--border-strong);margin-top:5px;
+    flex-shrink:0;transition:background .15s}
+  .exp-opt.on:not(.disabled) .dot{background:var(--accent)}
+  .exp-opt-text{display:flex;flex-direction:column;gap:2px;min-width:0}
+  .exp-opt-title{font-size:13px;font-weight:600;color:var(--text)}
+  .exp-opt.on:not(.disabled) .exp-opt-title{color:var(--accent-text)}
+  .exp-opt-desc{font-size:11.5px;color:var(--muted);line-height:1.45}
   /* ── 输入弹层 ── */
   .prompt-input{width:100%;padding:8px 10px;border:1px solid var(--border-strong);border-radius:var(--r-md);
     font-size:13px;font-family:inherit;background:var(--panel-2);color:var(--text);
@@ -1157,7 +1176,7 @@
   html.no-anim .conn-pill .conn-dot.yellow{animation-duration:1.2s!important;animation-iteration-count:infinite!important}
 
   /* ── 手动重命名弹窗 ── */
-  #renameModal{width:min(560px,96vw)}
+  #renameModal{width:min(620px,96vw)}
   .rename-row{display:flex;align-items:center;gap:8px}
   .rename-row + .rename-row{margin-top:10px}
   .rename-row .prompt-input{flex:1}

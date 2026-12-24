@@ -1657,6 +1657,67 @@ pub fn tagger_injection(
     )
 }
 
+/// 提取已处理视图展示的辅助标签（IP/角色）：返回 `[(展示名, (英文名, 中文名))]`。
+pub fn processed_tagger_items(
+    entry: &Value,
+    lib: Option<&HashMap<String, TermLibEntry>>,
+) -> Vec<(String, (String, String))> {
+    let mut items = Vec::new();
+    for group in ["ip_tags", "character_tags"] {
+        let Some(arr) = entry.get(group).and_then(Value::as_array) else {
+            continue;
+        };
+        for t in arr {
+            let name = t
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if name.is_empty() {
+                continue;
+            }
+            let zh = match lib {
+                Some(m) => {
+                    let Some(hit) = m.get(&name.to_lowercase()) else {
+                        continue;
+                    };
+                    hit.zh.trim().to_string()
+                }
+                None => String::new(),
+            };
+            let label = if zh.is_empty() {
+                name.to_string()
+            } else {
+                zh.clone()
+            };
+            items.push((label, (name.to_string(), zh)));
+        }
+    }
+    items
+}
+
+/// 批量加载已处理视频的辅助标签条目。
+pub fn load_processed_tagger_map(
+    vids: &[String],
+) -> HashMap<String, Vec<(String, (String, String))>> {
+    let tagger_map = load_tagger_map(Some(vids));
+    if tagger_map.is_empty() {
+        return HashMap::new();
+    }
+    let lib = load_term_library_map();
+    tagger_map
+        .into_iter()
+        .filter_map(|(vid, entry)| {
+            let items = processed_tagger_items(&entry, lib.as_ref());
+            if items.is_empty() {
+                None
+            } else {
+                Some((vid, items))
+            }
+        })
+        .collect()
+}
+
 /// 将辅助分类标签结果合并保存到 tagger.db（失败条目不落盘）。
 pub fn save_tag_results(results: &Map<String, Value>) -> std::io::Result<()> {
     let valid: Vec<(&String, &Value)> = results

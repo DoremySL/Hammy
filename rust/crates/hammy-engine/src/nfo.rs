@@ -1,5 +1,6 @@
 //! NFO 媒体信息文件生成（Python `batch_rename/nfo.py` 对位；XML 与 minidom.toprettyxml 输出逐字节一致）。
 
+use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -194,6 +195,168 @@ fn escape_text(s: &str) -> String {
 /// minidom 属性值转义：额外转义双引号
 fn escape_attr(s: &str) -> String {
     escape_text(s).replace('"', "&quot;")
+}
+
+fn unescape_xml_text(s: &str) -> String {
+    if !s.contains('&') {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(i) = rest.find('&') {
+        out.push_str(&rest[..i]);
+        let after = &rest[i..];
+        if let Some(semi) = after.find(';') {
+            let ent = &after[1..semi];
+            let ch = match ent {
+                "amp" => Some('&'),
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                "quot" => Some('"'),
+                "apos" => Some('\''),
+                _ => None,
+            };
+            if let Some(c) = ch {
+                out.push(c);
+                rest = &after[semi + 1..];
+                continue;
+            }
+        }
+        out.push('&');
+        rest = &rest[i + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn find_tag_spans(xml: &str) -> Vec<(usize, usize, String)> {
+    let mut spans = Vec::new();
+    let mut pos = 0;
+    while let Some(rel) = xml[pos..].find("<tag") {
+        let start = pos + rel;
+        let after_tag = start + 4;
+        let Some(next) = xml.as_bytes().get(after_tag).copied() else {
+            break;
+        };
+        if next != b'>' && !next.is_ascii_whitespace() && next != b'/' {
+            pos = after_tag;
+            continue;
+        }
+        let Some(gt_rel) = xml[after_tag..].find('>') else {
+            break;
+        };
+        let open_end = after_tag + gt_rel + 1;
+        if xml[after_tag..open_end - 1].ends_with('/') {
+            spans.push((start, open_end, String::new()));
+            pos = open_end;
+            continue;
+        }
+        let Some(close_rel) = xml[open_end..].find("</tag>") else {
+            break;
+        };
+        let close_start = open_end + close_rel;
+        let end = close_start + 6;
+        let text = unescape_xml_text(xml[open_end..close_start].trim());
+        spans.push((start, end, text));
+        pos = end;
+    }
+    spans
+}
+
+fn line_indent_start(xml: &str, idx: usize) -> usize {
+    let bytes = xml.as_bytes();
+    let mut i = idx;
+    while i > 0 && matches!(bytes[i - 1], b' ' | b'\t') {
+        i -= 1;
+    }
+    i
+}
+
+/// 从 NFO XML 中移除匹配的 `<tag>` 节点；为空或解析失败原样返回。
+pub fn remove_nfo_tag(xml: &str, tag: &str) -> String {
+    if xml.is_empty() || tag.is_empty() || !xml.contains("</movie>") {
+        return xml.to_string();
+    }
+    let spans = find_tag_spans(xml);
+    let mut remove_ranges: Vec<(usize, usize)> = Vec::new();
+    for (start, end, text) in spans {
+        if text != tag {
+            continue;
+        }
+        let line_start = line_indent_start(xml, start);
+        let at_line_start = line_start == 0 || xml[..line_start].ends_with('\n');
+        let mut cut_start = if at_line_start { line_start } else { start };
+        let mut cut_end = end;
+        if at_line_start {
+            if xml[cut_end..].starts_with("\r\n") {
+                cut_end += 2;
+            } else if xml[cut_end..].starts_with('\n') {
+                cut_end += 1;
+            } else if cut_start > 0 {
+                if xml[..cut_start].ends_with("\r\n") {
+                    cut_start -= 2;
+                } else if xml[..cut_start].ends_with('\n') {
+                    cut_start -= 1;
+                }
+            }
+        }
+        remove_ranges.push((cut_start, cut_end));
+    }
+    if remove_ranges.is_empty() {
+        return xml.to_string();
+    }
+    let mut out = String::with_capacity(xml.len());
+    let mut cursor = 0;
+    for (s, e) in remove_ranges {
+        if s >= cursor {
+            out.push_str(&xml[cursor..s]);
+            cursor = e;
+        }
+    }
+    out.push_str(&xml[cursor..]);
+    out
+}
+
+/// 向 NFO XML 追加去重后的 `<tag>` 节点（置于 `<hammy>` 前）；为空或解析失败原样返回。
+pub fn add_nfo_tags(xml: &str, items: &[(String, (String, String))]) -> String {
+    if xml.is_empty() || items.is_empty() || !xml.contains("</movie>") {
+        return xml.to_string();
+    }
+    let mut existing: HashSet<String> = find_tag_spans(xml)
+        .into_iter()
+        .map(|(_, _, t)| t.to_lowercase())
+        .filter(|t| !t.is_empty())
+        .collect();
+    let nl = if xml.contains("\r\n") { "\r\n" } else { "\n" };
+    let mut ins = String::new();
+    for (label, (k1, k2)) in items {
+        let t = _safe_xml_text(label.trim());
+        let keys: Vec<String> = [k1.trim(), k2.trim()]
+            .into_iter()
+            .filter(|k| !k.is_empty())
+            .map(|k| k.to_lowercase())
+            .collect();
+        if t.is_empty() || keys.is_empty() || keys.iter().any(|k| existing.contains(k)) {
+            continue;
+        }
+        for k in keys {
+            existing.insert(k);
+        }
+        ins.push_str(&format!("    <tag>{}</tag>{nl}", escape_text(&t)));
+    }
+    if ins.is_empty() {
+        return xml.to_string();
+    }
+    let anchor = xml
+        .find("<hammy")
+        .or_else(|| xml.rfind("</movie>"))
+        .unwrap_or(xml.len());
+    let insert_at = line_indent_start(xml, anchor);
+    let mut out = String::with_capacity(xml.len() + ins.len());
+    out.push_str(&xml[..insert_at]);
+    out.push_str(&ins);
+    out.push_str(&xml[insert_at..]);
+    out
 }
 
 fn write_xml(node: &XmlNode, depth: usize, out: &mut String) {
@@ -664,5 +827,32 @@ mod tests {
         let content = fs::read_to_string(&out).unwrap();
         assert!(content.starts_with("<?xml version=\"1.0\" encoding=\"utf-8\"?>"));
         assert!(content.contains("<title>标题</title>"));
+    }
+
+    #[test]
+    fn remove_and_add_nfo_tags_roundtrip() {
+        let xml = build(
+            "T",
+            "P",
+            &["Alpha", "A & B", "Beta"],
+            &json!({"duration": 90.0}),
+            "orig.mp4",
+        );
+        let removed = remove_nfo_tag(&xml, "A & B");
+        assert!(!removed.contains("<tag>A &amp; B</tag>"));
+        assert!(removed.contains("<tag>Alpha</tag>"));
+        assert!(removed.contains("<tag>Beta</tag>"));
+
+        let added = add_nfo_tags(
+            &removed,
+            &[
+                ("重复".to_string(), ("alpha".to_string(), "重复".to_string())),
+                ("C < D".to_string(), ("c_d".to_string(), "C < D".to_string())),
+            ],
+        );
+        assert!(!added.contains("重复"));
+        assert!(added.contains("    <tag>C &lt; D</tag>\n    <hammy"));
+        assert_eq!(remove_nfo_tag("", "A"), "");
+        assert_eq!(add_nfo_tags("<movie><broken>", &[("X".into(), ("x".into(), String::new()))]), "<movie><broken>");
     }
 }

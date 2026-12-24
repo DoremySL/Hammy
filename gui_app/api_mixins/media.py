@@ -17,6 +17,7 @@ from ..workspace_paths import (
 )
 from ..workspace_store import (
     append_history_entry,
+    delete_history_tag,
     get_history_by_id,
     get_history_nfo,
     remove_adhoc,
@@ -77,12 +78,18 @@ class MediaMixin:
 
     # ── NFO 导出 ──
 
-    def export_nfo(self, vid: str) -> Dict[str, Any]:
+    def export_nfo(self, vid: str, with_tagger: bool = False) -> Dict[str, Any]:
         """把缓存 NFO 复制到视频目录。"""
-        return runner.export_nfo(vid)
+        return runner.export_nfo(vid, with_tagger=with_tagger)
 
-    def export_nfo_batch(self, vids: List[str]) -> Dict[str, Any]:
-        return runner.export_nfo_batch(vids)
+    def export_nfo_batch(self, vids: List[str], with_tagger: bool = False) -> Dict[str, Any]:
+        return runner.export_nfo_batch(vids, with_tagger=with_tagger)
+
+    def delete_history_tag(self, vid: str, tag: str) -> Dict[str, Any]:
+        """删除已处理视频的一条 LLM 标签。"""
+        if not delete_history_tag(vid, tag):
+            return {"ok": False, "error": "未找到对应记录或标签"}
+        return {"ok": True}
 
     def generate_posters(self, vids: List[str]) -> Dict[str, Any]:
         """按 history thumb_time 生成 <视频名>-poster.jpg 全分辨率海报（媒体服务器用）。"""
@@ -93,15 +100,10 @@ class MediaMixin:
                 if not p or not Path(p).is_file():
                     errors.append(f"{Path(p).name if p else vid}: 视频不存在")
                     continue
-                data = discovery.generate_poster(p, vid)
-                if not data:
+                target = Path(p).with_name(f"{Path(p).stem}-poster.jpg")
+                if not _write_poster_file(p, vid, target):
                     errors.append(f"{Path(p).name}: 抽帧失败")
                     continue
-                target = Path(p).with_name(f"{Path(p).stem}-poster.jpg")
-                tmp = target.with_suffix(".jpg.tmp")
-                with open(tmp, "wb") as f:
-                    f.write(data)
-                os.replace(tmp, target)
                 ok_count += 1
             except Exception as e:
                 errors.append(f"{vid}: {e}")
@@ -115,6 +117,34 @@ class MediaMixin:
     def restore_batch(self, vids: List[str]) -> Dict[str, Any]:
         """批量还原多个视频的原文件名。"""
         return restore_videos(vids)
+
+    def mark_processed(self, items: List[Dict[str, str]]) -> Dict[str, Any]:
+        """不改名直接将待处理视频移入已处理（生成 history 与初始 NFO）。"""
+        if not isinstance(items, list) or not items:
+            return {"ok": False, "error": "没有选中文件"}
+        from concurrent.futures import ThreadPoolExecutor
+        from ..constants import PROBE_POOL_WORKERS
+        targets: List[Tuple[str, str]] = []
+        errors: List[str] = []
+        for item in items:
+            fp = item.get("path", "")
+            vid = item.get("id", "") or stable_id(fp)
+            if not fp or not Path(fp).is_file():
+                errors.append(f"{Path(fp).name if fp else vid}: 文件不存在")
+                continue
+            if get_history_by_id(vid):
+                continue
+            targets.append((vid, fp))
+        count = 0
+        if targets:
+            infos: Dict[str, Dict[str, Any]] = {}
+            with ThreadPoolExecutor(max_workers=min(PROBE_POOL_WORKERS, len(targets))) as ex:
+                for fp, info in zip((fp for _, fp in targets), ex.map(_probe_nfo_info, (fp for _, fp in targets))):
+                    infos[fp] = info
+            for vid, fp in targets:
+                _record_manual_processed(vid, fp, fp, info=infos.get(fp))
+                count += 1
+        return {"ok": True, "count": count, "errors": errors, "scan": _safe_scan()}
 
     def move_failed_out(self, paths: List[str]) -> Dict[str, Any]:
         """把排除视频移出 _failed/_duplicates 目录回到上级目录（重新作为待处理）。"""
@@ -169,9 +199,12 @@ class MediaMixin:
             return {"ok": False, "error": str(e)}
 
     def export_to_folder(self, items: List[Dict[str, str]], dest: str,
-                         with_nfo: bool = False) -> Dict[str, Any]:
+                         with_nfo: bool = False,
+                         with_tagger: bool = False,
+                         with_poster: bool = False,
+                         with_sub: bool = False) -> Dict[str, Any]:
         """将视频移动到目标文件夹。"""
-        from batch_rename.nfo import write_nfo_xml
+        from batch_rename.nfo import add_nfo_tags, write_nfo_xml
         from batch_rename.utils import os_error_text, rename_file, to_long_path
         from batch_rename.naming import resolve_collision
 
@@ -181,9 +214,11 @@ class MediaMixin:
         except OSError as e:
             return {"ok": False, "error": f"无法创建目标目录: {os_error_text(e)}"}
 
-    # 转写开启时随视频带走同目录字幕
-        from ..config_store import load_transcribe_config
-        transcribe_on = load_transcribe_config().get("enabled", False)
+        tagger_map: Dict[str, List[Any]] = {}
+        if with_nfo and with_tagger:
+            from ..tagger import load_processed_tagger_map
+            vids = [it.get("id", "") for it in items if it.get("id")]
+            tagger_map = load_processed_tagger_map(vids)
 
         moved, nfo_count, sub_count, poster_count, errors = 0, 0, 0, 0, []
         exported_paths: List[str] = []
@@ -212,19 +247,29 @@ class MediaMixin:
 
                 if with_nfo:
                     nfo_done = False
+                    t_items = tagger_map.get(str(vid)) if with_tagger and vid else None
                     sibling = p.with_suffix(".nfo")
+                    nfo_target = target.with_suffix(".nfo")
                     if sibling.is_file():
-                        nfo_target = target.with_suffix(".nfo")
                         try:
-                            os.replace(to_long_path(str(sibling)),
-                                       to_long_path(str(nfo_target)))
+                            if t_items:
+                                orig_xml = Path(to_long_path(str(sibling))).read_text(encoding="utf-8")
+                                merged = add_nfo_tags(orig_xml, t_items)
+                                if merged != orig_xml:
+                                    write_nfo_xml(str(nfo_target), merged)
+                                    os.remove(to_long_path(str(sibling)))
+                                else:
+                                    os.replace(to_long_path(str(sibling)), to_long_path(str(nfo_target)))
+                            else:
+                                os.replace(to_long_path(str(sibling)), to_long_path(str(nfo_target)))
                             nfo_done = True
-                        except OSError as e:
-                            errors.append(f"{sibling.name}: {os_error_text(e)}")
+                        except (OSError, UnicodeDecodeError) as e:
+                            errors.append(f"{sibling.name}: {os_error_text(e) if isinstance(e, OSError) else e}")
                     if not nfo_done and vid:
                         xml = get_history_nfo(vid)
                         if xml:
-                            nfo_target = target.with_suffix(".nfo")
+                            if t_items:
+                                xml = add_nfo_tags(xml, t_items)
                             try:
                                 write_nfo_xml(str(nfo_target), xml)
                                 nfo_done = True
@@ -233,7 +278,7 @@ class MediaMixin:
                     if nfo_done:
                         nfo_count += 1
 
-                if with_nfo and transcribe_on:
+                if with_sub:
                     for suf in (".srt", ".zh.srt"):
                         sub = p.with_suffix(suf)
                         if sub.is_file():
@@ -244,15 +289,18 @@ class MediaMixin:
                             except OSError as e:
                                 errors.append(f"{sub.name}: {os_error_text(e)}")
 
-                if with_nfo:
+                if with_poster:
                     poster = p.with_name(f"{p.stem}-poster.jpg")
+                    poster_target = target.with_name(f"{target.stem}-poster.jpg")
                     if poster.is_file():
                         try:
                             os.replace(to_long_path(str(poster)),
-                                       to_long_path(str(target.with_name(f"{target.stem}-poster.jpg"))))
+                                       to_long_path(str(poster_target)))
                             poster_count += 1
                         except OSError as e:
                             errors.append(f"{poster.name}: {os_error_text(e)}")
+                    elif vid and _write_poster_file(str(target), vid, poster_target):
+                        poster_count += 1
 
             except Exception as e:
                 errors.append(f"{Path(fp).name}: {e}")
@@ -272,7 +320,8 @@ class MediaMixin:
     def manual_rename(self, items: List[Dict[str, str]], mode: str, text: str,
                       text2: str = "", dry_run: bool = True,
                       use_regex: bool = False, match_all: bool = True,
-                      case_mode: str = "", match_subtitles: bool = False) -> Dict[str, Any]:
+                      case_mode: str = "", match_subtitles: bool = False,
+                      mark_processed: bool = False) -> Dict[str, Any]:
         """手动批量重命名视频（添加前缀/后缀、删除、替换文件名主干）。"""
         from batch_rename.naming import (apply_manual_transform, resolve_collision,
                                          rename_video, match_subtitle_files)
@@ -400,7 +449,7 @@ class MediaMixin:
                 errors.append(f"{p.name}: {errs[-1] if errs else '重命名失败'}")
                 continue
             renamed += 1
-            _sync_after_manual_rename(vid, fp, new_path)
+            _sync_after_manual_rename(vid, fp, new_path, mark_processed=mark_processed)
             # 配对字幕跟随改名，失败不回滚视频
             for sp, lang in sub_map.get(idx, []):
                 sub_path = Path(sp)
@@ -428,6 +477,17 @@ class MediaMixin:
                 "errors": errors, "scan": _safe_scan()}
 
 
+def _write_poster_file(video_path: str, vid: str, target: Path) -> bool:
+    data = discovery.generate_poster(video_path, vid)
+    if not data:
+        return False
+    tmp = target.with_suffix(".jpg.tmp")
+    with open(tmp, "wb") as f:
+        f.write(data)
+    os.replace(tmp, target)
+    return True
+
+
 def _safe_scan() -> Dict[str, Any]:
     try:
         return discovery.scan_all()
@@ -435,7 +495,60 @@ def _safe_scan() -> Dict[str, Any]:
         return {"error": str(e)}
 
 
-def _sync_after_manual_rename(vid: str, old_path: str, new_path: str) -> None:
+def _probe_nfo_info(video_path: str) -> Dict[str, Any]:
+    import threading
+    from batch_rename.dependencies import DependencyError, ffmpeg_tools
+    from batch_rename.video import _probe_meta
+    if not ffmpeg_tools.ffprobe:
+        try:
+            ffmpeg_tools.locate()
+        except DependencyError:
+            return {}
+    return _probe_meta(video_path, threading.Event())
+
+
+def _record_manual_processed(vid: str, old_path: str, new_path: str,
+                             info: Optional[Dict[str, Any]] = None) -> None:
+    """写入 history 与初始 NFO（跳过 LLM，保留原 id 供缓存/还原使用）。"""
+    import time
+    from batch_rename.nfo import build_nfo_xml
+    from batch_rename.utils import path_stat
+
+    if info is None:
+        info = _probe_nfo_info(new_path)
+    video_info = info.get("video") or {}
+    w, h = video_info.get("width"), video_info.get("height")
+    size = int(info.get("size") or 0)
+    if not size:
+        try:
+            size = path_stat(new_path).st_size
+        except OSError:
+            size = 0
+    title = Path(new_path).stem
+    orig_name = Path(old_path).name
+    append_history_entry({
+        "id": vid or stable_id(old_path),
+        "original_path": old_path,
+        "new_path": new_path,
+        "original_name": orig_name,
+        "new_name": Path(new_path).name,
+        "status": "ok",
+        "title": title,
+        "plot": "",
+        "tags": [],
+        "info": {
+            "duration": info.get("duration", 0),
+            "size": size,
+            "resolution": f"{w}x{h}" if w and h else "",
+            "codec": video_info.get("codec", ""),
+        },
+        "processed_at": time.time(),
+        "nfo_xml": build_nfo_xml(title, "", [], info, orig_name, "ok"),
+    })
+
+
+def _sync_after_manual_rename(vid: str, old_path: str, new_path: str,
+                              mark_processed: bool = False) -> None:
     """手动重命名后的数据同步：manifest 路径、history、缓存 id 迁移。"""
     update_adhoc_path(old_path, new_path)
     hist = get_history_by_id(vid) if vid else None
@@ -444,6 +557,9 @@ def _sync_after_manual_rename(vid: str, old_path: str, new_path: str) -> None:
         hist["new_path"] = new_path
         hist["new_name"] = Path(new_path).name
         append_history_entry(hist)
+    elif mark_processed:
+        _record_manual_processed(old_vid, old_path, new_path)
+        return
     new_vid = stable_id(new_path)
     if old_vid == new_vid:
         return

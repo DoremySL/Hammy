@@ -203,6 +203,41 @@ def tagger_injection(entry: Dict[str, Any], lib: Optional[Dict[str, Dict[str, st
     return [h[1] for h in hits], [g[1] for g in general_hits[:max(0, gen_n)]]
 
 
+def processed_tagger_items(entry: Optional[Dict[str, Any]],
+                           lib: Optional[Dict[str, Dict[str, str]]]) -> List[Tuple[str, Tuple[str, ...]]]:
+    """提取已处理视图展示的辅助标签（IP/角色）：返回 [(展示名, 去重键元组)]。"""
+    if not entry:
+        return []
+    items: List[Tuple[str, Tuple[str, ...]]] = []
+    for group in ("ip_tags", "character_tags"):
+        for t in entry.get(group) or []:
+            name = str(t.get("name") or "").strip()
+            if not name:
+                continue
+            if lib is not None:
+                hit = lib.get(name.lower())
+                if hit is None:
+                    continue
+                zh = str(hit.get("zh") or "").strip()
+            else:
+                zh = ""
+            items.append((zh or name, (name, zh)))
+    return items
+
+
+def load_processed_tagger_map(vids: List[str]) -> Dict[str, List[Tuple[str, Tuple[str, ...]]]]:
+    """批量加载已处理视频的辅助标签条目：{vid: [(展示名, 去重键元组)]}。"""
+    tagger_map = load_tagger_map(vids)
+    if not tagger_map:
+        return {}
+    lib = load_term_library_map()
+    return {
+        vid: items
+        for vid, entry in tagger_map.items()
+        if (items := processed_tagger_items(entry, lib))
+    }
+
+
 def save_tag_results(results: Dict[str, Any]) -> None:
     """将辅助分类标签结果合并保存到 tagger.db。"""
     from .sqlite_util import TAGGER_SCHEMA, connect_db

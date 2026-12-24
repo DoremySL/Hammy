@@ -9,6 +9,7 @@ import threading
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
+from batch_rename.nfo import remove_nfo_tag
 from batch_rename.utils import norm_path
 from .sqlite_util import WORKSPACE_SCHEMA, connect_db
 from .workspace_paths import (
@@ -392,3 +393,32 @@ def remove_history_by_keys(keys: Iterable[Tuple[str, str]]) -> None:
         conn.executemany(
             "DELETE FROM history WHERE id = ? AND original_path = ?", items
         )
+
+
+def delete_history_tag(vid: str, tag: str) -> bool:
+    """从 history_tags 及缓存 nfo_xml 中删除指定视频的一条标签。"""
+    if not WORKSPACE_DB_FILE.exists():
+        return False
+    target = tag.strip()
+    if not target:
+        return False
+    with connect_db(WORKSPACE_DB_FILE, WORKSPACE_SCHEMA) as conn:
+        row = conn.execute(
+            "SELECT original_path, nfo_xml FROM history WHERE id = ? LIMIT 1",
+            (vid,),
+        ).fetchone()
+        if row is None:
+            return False
+        cur = conn.execute(
+            "DELETE FROM history_tags WHERE id = ? AND original_path = ? AND TRIM(tag) = ?",
+            (vid, row["original_path"], target),
+        )
+        if cur.rowcount == 0:
+            return False
+        new_xml = remove_nfo_tag(row["nfo_xml"], target)
+        if new_xml != row["nfo_xml"]:
+            conn.execute(
+                "UPDATE history SET nfo_xml = ? WHERE id = ? AND original_path = ?",
+                (new_xml, vid, row["original_path"]),
+            )
+        return True

@@ -636,8 +636,8 @@ def _format_resolution(info: Dict[str, Any]) -> str:
 # ── NFO 导出：数据库 → 视频目录 ──
 
 
-def export_nfo(vid: str) -> Dict[str, Any]:
-    """将数据库中的 NFO 导出到视频目录 <新名>.nfo，返回 {ok, message, target_path}。"""
+def _export_nfo_one(vid: str, tagger_items: Optional[List[Any]] = None) -> Dict[str, Any]:
+    from batch_rename.nfo import add_nfo_tags
     from batch_rename.utils import os_error_text, path_exists
     row = get_history_export_info(vid)
     if not row:
@@ -651,6 +651,9 @@ def export_nfo(vid: str) -> Dict[str, Any]:
     if not xml:
         return {"ok": False, "message": "数据库中无 NFO 数据"}
 
+    if tagger_items:
+        xml = add_nfo_tags(xml, tagger_items)
+
     target = Path(target_video).with_suffix(".nfo")
     try:
         write_nfo_xml(str(target), xml)
@@ -659,13 +662,26 @@ def export_nfo(vid: str) -> Dict[str, Any]:
     return {"ok": True, "message": f"已导出到: {target.name}", "target_path": str(target)}
 
 
-def export_nfo_batch(vids: List[str]) -> Dict[str, Any]:
+def export_nfo(vid: str, with_tagger: bool = False) -> Dict[str, Any]:
+    """将数据库中的 NFO 导出到视频目录 <新名>.nfo，返回 {ok, message, target_path}。"""
+    tagger_items = None
+    if with_tagger:
+        from .tagger import load_processed_tagger_map
+        tagger_items = load_processed_tagger_map([vid]).get(str(vid))
+    return _export_nfo_one(vid, tagger_items)
+
+
+def export_nfo_batch(vids: List[str], with_tagger: bool = False) -> Dict[str, Any]:
     """批量导出 NFO。"""
+    items_map: Dict[str, List[Any]] = {}
+    if with_tagger and vids:
+        from .tagger import load_processed_tagger_map
+        items_map = load_processed_tagger_map(vids)
     ok = 0
     failed = 0
     errors = []
     for vid in vids:
-        r = export_nfo(vid)
+        r = _export_nfo_one(vid, items_map.get(str(vid)))
         if r.get("ok"):
             ok += 1
         else:

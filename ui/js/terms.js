@@ -606,7 +606,7 @@ async function exportTerms() {
 }
 
 /* ── 主界面标签 chip 右键菜单与「加入词条检索 / 编辑词条」弹窗 ── */
-function showChipMenu(e, name, { webSearch = false, asRelated = false, edit = false, group = '', taggerDel = null } = {}) {
+function showChipMenu(e, name, { webSearch = false, asRelated = false, edit = false, group = '', onDelete = null } = {}) {
   e.preventDefault();
   e.stopPropagation();
   const items = [];
@@ -614,7 +614,7 @@ function showChipMenu(e, name, { webSearch = false, asRelated = false, edit = fa
   items.push(edit
     ? { label: '编辑词条', fn: () => openTaggerTermEdit(name) }
     : { label: '加入词条检索', fn: () => openTermAddToSearch(name, asRelated, group) });
-  if (taggerDel) items.push({ label: '删除此标签', fn: () => deleteTaggerTag(taggerDel.vid, taggerDel.group, name) });
+  if (onDelete) items.push({ label: '删除此标签', fn: onDelete });
   const m = $('#ctxmenu');
   m.innerHTML = items.map((it, i) => `<button data-i="${i}">${it.label}</button>`).join('');
   m.querySelectorAll('button').forEach((b, i) => { b.onclick = () => { items[i].fn(); hideContextMenu(); }; });

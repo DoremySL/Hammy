@@ -3,7 +3,7 @@ import os
 import re
 import threading
 import time
-from typing import List, Dict, Any
+from typing import List, Dict, Any, Iterable, Tuple
 from xml.etree import ElementTree as ET
 from xml.dom import minidom
 
@@ -112,6 +112,74 @@ def build_nfo_xml(title: str, plot: str, tags: List[str], info: Dict[str, Any],
     rough = ET.tostring(root, encoding="unicode")
     reparsed = minidom.parseString(rough)
     return reparsed.toprettyxml(indent="    ", encoding="utf-8").decode("utf-8")
+
+
+def remove_nfo_tag(xml: str, tag: str) -> str:
+    """从 NFO XML 中移除匹配的 <tag> 节点；为空或解析失败原样返回。"""
+    if not xml:
+        return xml
+    try:
+        dom = minidom.parseString(xml.encode("utf-8"))
+    except Exception:
+        return xml
+    root = dom.documentElement
+    if root is None:
+        return xml
+    removed = False
+    for el in list(root.childNodes):
+        if el.nodeType == el.ELEMENT_NODE and el.tagName == "tag":
+            val = "".join(c.data for c in el.childNodes if c.nodeType == c.TEXT_NODE).strip()
+            if val == tag:
+                prev = el.previousSibling
+                if prev is not None and prev.nodeType == prev.TEXT_NODE and not prev.data.strip():
+                    root.removeChild(prev)
+                root.removeChild(el)
+                removed = True
+    if not removed:
+        return xml
+    return dom.toxml(encoding="utf-8").decode("utf-8").replace("?><", "?>\n<", 1)
+
+
+def add_nfo_tags(xml: str, items: Iterable[Tuple[str, Tuple[str, ...]]]) -> str:
+    """向 NFO XML 追加去重后的 <tag> 节点（置于 <hammy> 前）；为空或解析失败原样返回。"""
+    if not xml:
+        return xml
+    try:
+        dom = minidom.parseString(xml.encode("utf-8"))
+    except Exception:
+        return xml
+    root = dom.documentElement
+    if root is None:
+        return xml
+    existing = set()
+    hammy = None
+    for el in list(root.childNodes):
+        if el.nodeType != el.ELEMENT_NODE:
+            continue
+        if el.tagName == "tag":
+            existing.add("".join(c.data for c in el.childNodes if c.nodeType == c.TEXT_NODE).strip().lower())
+        elif el.tagName == "hammy" and hammy is None:
+            hammy = el
+    added = False
+    for label, keys in items:
+        t = _safe_xml_text(str(label).strip())
+        norm_keys = [k.strip().lower() for k in keys if k and k.strip()]
+        if not t or not norm_keys or any(k in existing for k in norm_keys):
+            continue
+        existing.update(norm_keys)
+        el = dom.createElement("tag")
+        el.appendChild(dom.createTextNode(t))
+        if hammy is not None:
+            root.insertBefore(el, hammy)
+            root.insertBefore(dom.createTextNode("\n    "), hammy)
+        else:
+            root.appendChild(dom.createTextNode("    "))
+            root.appendChild(el)
+            root.appendChild(dom.createTextNode("\n"))
+        added = True
+    if not added:
+        return xml
+    return dom.toxml(encoding="utf-8").decode("utf-8").replace("?><", "?>\n<", 1)
 
 
 def write_nfo_xml(target: str, content: str) -> None:

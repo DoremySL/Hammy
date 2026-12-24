@@ -113,6 +113,20 @@ async function processSelected() {
   const paths = pendingSel.map(v => v.path);
   await startProcessing(paths, `开始自动重命名 ${pendingSel.length} 个视频…`);
 }
+async function markProcessed(ids) {
+  const videos = findVideosById(ids).filter(v => v && v.status === 'pending');
+  if (!videos.length) { toast('未选中待处理视频', 'err'); return; }
+  toastBusy(`正在移入已处理 ${videos.length} 个…`);
+  const r = await callApi('mark_processed', videos.map(v => ({ id: v.id, path: v.path })));
+  if (!r) return;
+  if (r.ok) {
+    if (r.scan && !r.scan.error) loadFromResult(r.scan, true);
+    const errN = (r.errors || []).length;
+    toast(errN ? `移入完成，${errN} 个失败` : `已将 ${r.count} 个视频移入已处理`, errN ? 'err' : 'ok', true);
+  } else {
+    toast(r.error || '移入已处理失败', 'err', true);
+  }
+}
 
 async function moveOut() {
   const sel = findVideosById([...state.selected])
@@ -150,16 +164,96 @@ async function recycleVideos(ids) {
 /* ════════════════════════════════════════════════════════════
    导出 NFO / 还原 / 资源管理器
    ════════════════════════════════════════════════════════════ */
-async function exportNfo(vid) {
+function _loadExportPrefs(key, defaults) {
+  try {
+    const raw = localStorage.getItem(key);
+    return raw ? { ...defaults, ...JSON.parse(raw) } : { ...defaults };
+  } catch (e) {
+    return { ...defaults };
+  }
+}
+function _saveExportPrefs(key, val) {
+  try { localStorage.setItem(key, JSON.stringify(val)); } catch (e) {}
+}
+
+function showExportDialog({ title, sub = '', items, okText = '确定', onConfirm }) {
+  const box = $('#modelDialog');
+  if (!box || box.open) return;
+  box.classList.add('exp-dialog');
+  const rows = items.map(it => `
+    <button type="button" class="exp-opt${it.checked ? ' on' : ''}${it.parentId ? ' sub' : ''}" data-opt="${it.id}">
+      <span class="dot" aria-hidden="true"></span>
+      <span class="exp-opt-text">
+        <span class="exp-opt-title">${esc(it.label)}</span>
+        ${it.desc ? `<span class="exp-opt-desc">${esc(it.desc)}</span>` : ''}
+      </span>
+    </button>`).join('');
+  box.innerHTML = `
+    <div class="confirm-title">${esc(title)}</div>
+    ${sub ? `<div class="exp-sub">${esc(sub)}</div>` : ''}
+    <div class="exp-opts">${rows}</div>
+    <div class="confirm-foot">
+      <button class="btn" id="exp-cancel">取消</button>
+      <button class="btn primary" id="exp-ok">${esc(okText)}</button>
+    </div>`;
+  const okBtn = $('#exp-ok');
+  const cancelBtn = $('#exp-cancel');
+  const rowOf = id => box.querySelector(`.exp-opt[data-opt="${id}"]`);
+  const syncDeps = () => {
+    for (const it of items) {
+      if (!it.parentId) continue;
+      const row = rowOf(it.id);
+      const p = rowOf(it.parentId);
+      const off = !p || !p.classList.contains('on');
+      row.disabled = off;
+      row.classList.toggle('disabled', off);
+    }
+  };
+  syncDeps();
+  box.querySelectorAll('.exp-opt').forEach(btn => {
+    btn.onclick = () => {
+      if (btn.disabled) return;
+      btn.classList.toggle('on');
+      syncDeps();
+    };
+  });
+  box.onkeydown = e => {
+    if (e.key === 'Enter' && e.target !== cancelBtn
+        && !e.target.classList.contains('exp-opt') && !okBtn.disabled) {
+      e.preventDefault();
+      okBtn.click();
+    }
+  };
+  box.addEventListener('close', () => {
+    box.classList.remove('exp-dialog');
+    box.onkeydown = null;
+  }, { once: true });
+  cancelBtn.onclick = () => box.close();
+  okBtn.onclick = () => {
+    const opts = {};
+    for (const it of items) {
+      const row = rowOf(it.id);
+      opts[it.id] = !!(row && !row.disabled && row.classList.contains('on'));
+    }
+    onConfirm(opts, {
+      close: () => box.close(),
+      setBusy: b => { okBtn.disabled = b; cancelBtn.disabled = b; },
+    });
+  };
+  box.showModal();
+  okBtn.focus();
+}
+
+async function exportNfo(vid, withTagger = false) {
   toastBusy('正在导出…');
-  const r = await callApi('export_nfo', vid);
+  const r = await callApi('export_nfo', vid, !!withTagger);
   if (!r) return;
   toast(r.ok ? r.message : '导出失败: ' + (r.message || ''), r.ok ? 'ok' : 'err', true);
 }
-async function exportNfoBatch(vids) {
+async function exportNfoBatch(vids, withTagger = false) {
   if (!vids.length) return;
   toastBusy(`正在导出 ${vids.length} 个…`);
-  const r = await callApi('export_nfo_batch', vids);
+  const r = await callApi('export_nfo_batch', vids, !!withTagger);
   if (!r) return;
   toast(`导出成功 ${r.ok_count} 个${r.failed_count ? '，失败 ' + r.failed_count + ' 个' : ''}`, r.failed_count ? 'err' : 'ok', true);
 }
@@ -201,31 +295,72 @@ async function openInExplorer(path) {
 }
 
 /* ════════════════════════════════════════════════════════════
-   导出到文件夹
+   移动到文件夹
    ════════════════════════════════════════════════════════════ */
-async function exportToFolder(withNfo) {
-  const sel = findVideosById([...state.selected]).filter(Boolean);
-  if (!sel.length) { toast('未选中视频', 'err'); return; }
-  const folders = await callApi('pick_folders');
-  if (!folders || !folders.length) return;
-  const dest = folders[0];
+async function moveVideosToFolder(sel, dest, opts = {}) {
   const items = sel.map(v => ({ id: v.id, path: v.path }));
-  toastBusy(`正在导出 ${items.length} 个视频…`);
-  const r = await callApi('export_to_folder', items, dest, withNfo);
+  toastBusy(`正在移动 ${items.length} 个视频…`);
+  const r = await callApi(
+    'export_to_folder', items, dest,
+    !!opts.nfo, !!opts.tagger, !!opts.poster, !!opts.sub,
+  );
   if (!r) return;
   if (r.ok) {
     if (r.scan && !r.scan.error) loadFromResult(r.scan, true);
     const errN = (r.errors || []).length;
-    let msg = `已导出 ${r.moved} 个视频`;
-    if (withNfo && r.nfo_count) {
-      const total = r.nfo_count + (r.sub_count || 0) + (r.poster_count || 0);
-      msg += ` + ${total} 个附属文件`;
-    }
+    let msg = `已移动 ${r.moved} 个视频`;
+    const extras = (r.nfo_count || 0) + (r.sub_count || 0) + (r.poster_count || 0);
+    if (extras > 0) msg += ` + ${extras} 个附属文件`;
     if (errN) msg += `，${errN} 个失败`;
     toast(msg, errN ? 'err' : 'ok', true);
   } else {
-    toast(r && r.error ? r.error : '导出失败', 'err', true);
+    toast(r && r.error ? r.error : '移动失败', 'err', true);
   }
+}
+
+async function moveVideosDirect() {
+  const sel = findVideosById([...state.selected]).filter(Boolean);
+  if (!sel.length) { toast('未选中视频', 'err'); return; }
+  const folders = await callApi('pick_folders');
+  if (!folders || !folders.length) return;
+  await moveVideosToFolder(sel, folders[0]);
+}
+
+function openMoveToFolderDialog() {
+  const sel = findVideosById([...state.selected]).filter(Boolean);
+  if (!sel.length) { toast('未选中视频', 'err'); return; }
+  const key = 'hammy_export_move_opts';
+  const prefs = _loadExportPrefs(key, { nfo: true, tagger: false, poster: false, sub: true });
+  const items = [
+    { id: 'nfo', label: '同时导出 NFO（.nfo）', desc: '已有 .nfo 随视频移动，否则从数据库生成', checked: prefs.nfo },
+  ];
+  if (state.taggerEnabled) {
+    items.push({ id: 'tagger', label: '拼入辅助标签（IP / 角色）', desc: '移动或生成 .nfo 时合并已去重的辅助标签', checked: prefs.tagger, parentId: 'nfo' });
+  }
+  if (state.thumbOptimize) {
+    items.push({ id: 'poster', label: '包含封面缩略图（-poster.jpg）', desc: '已有海报图随视频移动，否则自动生成', checked: prefs.poster });
+  }
+  if (state.transcribeEnabled) {
+    items.push({ id: 'sub', label: '带走同目录字幕（.srt / .zh.srt）', desc: '若视频旁已有字幕文件则一并移动', checked: prefs.sub });
+  }
+  showExportDialog({
+    title: '移动到文件夹',
+    sub: `将移动 ${sel.length} 个视频（不勾选则仅移动视频本体）`,
+    items,
+    okText: '选择文件夹并移动',
+    onConfirm: async (opts, { close, setBusy }) => {
+      setBusy(true);
+      try {
+        const folders = await callApi('pick_folders');
+        if (!folders || !folders.length) return;
+        _saveExportPrefs(key, { ...prefs, ...opts });
+        close();
+        await moveVideosToFolder(sel, folders[0], opts);
+      } finally {
+        setBusy(false);
+      }
+    },
+  });
 }
 
 async function withGpuBusy(apiFn) {
@@ -389,14 +524,17 @@ function showContextMenu(e, v) {
   }
   if (!state.processing && !state.gpuBusy) {
     gTop.push({ label: `手动重命名（${selIds.length} 个）`, fn: () => openRenameDialog() });
+    if (pendingIds.length) {
+      gTop.push({ label: `移入已处理（${pendingIds.length} 个）`, fn: () => markProcessed(pendingIds) });
+    }
   }
   if (gTop.length) groups.push(gTop);
   const gExport = [
-    { label: `导出到…（${selIds.length} 个）`, fn: () => exportToFolder(false) },
+    {
+      label: `移动到文件夹…（${selIds.length} 个）`,
+      fn: () => (state.view === 'processed' ? openMoveToFolderDialog() : moveVideosDirect()),
+    },
   ];
-  if (state.view === 'processed') {
-    gExport.push({ label: `导出到…（含附属文件，${selIds.length} 个）`, fn: () => exportToFolder(true) });
-  }
   groups.push(gBasic, gExport);
 
   const gView = [];
@@ -449,14 +587,20 @@ function showContextMenu(e, v) {
       return vv && vv.status === 'processed';
     });
     if (processedIds.length) {
-      gNfo.push({ label: `导出 NFO 到视频目录（${processedIds.length} 个）`, fn: () => exportNfoBatch(processedIds) });
+      gNfo.push({ label: `导出 NFO 到视频目录（${processedIds.length} 个）`, fn: () => exportNfoBatch(processedIds, false) });
+      if (state.taggerEnabled) {
+        gNfo.push({ label: `导出 NFO 到视频目录（含辅助标签，${processedIds.length} 个）`, fn: () => exportNfoBatch(processedIds, true) });
+      }
       if (state.thumbOptimize) {
         gNfo.push({ label: `导出缩略图到视频目录（${processedIds.length} 个）`, fn: () => generatePosters(processedIds) });
       }
       gRestore.push({ label: `还原初始文件名（${processedIds.length} 个）`, fn: () => restoreBatch(processedIds) });
     }
   } else if (v.status === 'processed') {
-    gNfo.push({ label: '导出 NFO 到视频目录', fn: () => exportNfo(v.id) });
+    gNfo.push({ label: '导出 NFO 到视频目录', fn: () => exportNfo(v.id, false) });
+    if (state.taggerEnabled) {
+      gNfo.push({ label: '导出 NFO 到视频目录（含辅助标签）', fn: () => exportNfo(v.id, true) });
+    }
     if (state.thumbOptimize) {
       gNfo.push({ label: '导出缩略图到视频目录', fn: () => generatePosters([v.id]) });
     }

@@ -745,6 +745,46 @@ pub fn remove_history_by_keys(keys: &[(String, String)]) -> io::Result<()> {
     })
 }
 
+/// 从 history_tags 及缓存 nfo_xml 中删除指定视频的一条标签。
+pub fn delete_history_tag(vid: &str, tag: &str) -> bool {
+    let db = workspace_db_file();
+    if !db.exists() {
+        return false;
+    }
+    let target = tag.trim();
+    if target.is_empty() {
+        return false;
+    }
+    with_db_tx(&db, WORKSPACE_SCHEMA, false, |tx| {
+        let row: Option<(String, String)> = tx
+            .query_row(
+                "SELECT original_path, nfo_xml FROM history WHERE id = ?1 LIMIT 1",
+                [vid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .ok();
+        let Some((orig, nfo_xml)) = row else {
+            return Ok(false);
+        };
+        let affected = tx.execute(
+            "DELETE FROM history_tags WHERE id = ?1 AND original_path = ?2 AND TRIM(tag) = ?3",
+            rusqlite::params![vid, orig, target],
+        )?;
+        if affected == 0 {
+            return Ok(false);
+        }
+        let new_xml = hammy_engine::nfo::remove_nfo_tag(&nfo_xml, target);
+        if new_xml != nfo_xml {
+            tx.execute(
+                "UPDATE history SET nfo_xml = ?1 WHERE id = ?2 AND original_path = ?3",
+                rusqlite::params![new_xml, vid, orig],
+            )?;
+        }
+        Ok(true)
+    })
+    .unwrap_or(false)
+}
+
 // ═══ 测试辅助 ══════════════════════════════════════════════════
 
 /// 【测试辅助】重置进程内缓存。

@@ -1213,9 +1213,8 @@ fn format_resolution(info: &VideoMeta) -> String {
 
 // ═══ NFO 导出（Python `export_nfo`/`export_nfo_batch` 对位） ══════════
 
-/// 将数据库中的 NFO 导出到视频目录 <新名>.nfo。
-pub fn export_nfo(vid: &str) -> Value {
-    let Some((orig_path, new_path, xml)) = get_history_export_info(vid) else {
+fn export_nfo_one(vid: &str, tagger_items: Option<&[(String, (String, String))]>) -> Value {
+    let Some((orig_path, new_path, mut xml)) = get_history_export_info(vid) else {
         return json!({"ok": false, "message": "未找到已处理记录"});
     };
     let target_video = if !new_path.is_empty() {
@@ -1229,6 +1228,9 @@ pub fn export_nfo(vid: &str) -> Value {
     if xml.is_empty() {
         return json!({"ok": false, "message": "数据库中无 NFO 数据"});
     }
+    if let Some(items) = tagger_items {
+        xml = hammy_engine::nfo::add_nfo_tags(&xml, items);
+    }
 
     let target = with_suffix(&target_video, ".nfo");
     match hammy_engine::nfo::write_nfo_xml(&target.to_string_lossy(), &xml) {
@@ -1239,6 +1241,16 @@ pub fn export_nfo(vid: &str) -> Value {
         }),
         Err(e) => json!({"ok": false, "message": format!("写入失败: {e}")}),
     }
+}
+
+/// 将数据库中的 NFO 导出到视频目录 <新名>.nfo。
+pub fn export_nfo(vid: &str, with_tagger: bool) -> Value {
+    let items = if with_tagger {
+        crate::services::tagger::load_processed_tagger_map(&[vid.to_string()]).remove(vid)
+    } else {
+        None
+    };
+    export_nfo_one(vid, items.as_deref())
 }
 
 /// Python `Path(p).with_suffix(".nfo")` 对位（扩展名替换，无扩展名则追加）。
@@ -1254,12 +1266,17 @@ fn with_suffix(p: &str, suffix: &str) -> PathBuf {
 }
 
 /// 批量导出 NFO（Python `export_nfo_batch` 对位）。
-pub fn export_nfo_batch(vids: &[String]) -> Value {
+pub fn export_nfo_batch(vids: &[String], with_tagger: bool) -> Value {
+    let items_map = if with_tagger && !vids.is_empty() {
+        crate::services::tagger::load_processed_tagger_map(vids)
+    } else {
+        std::collections::HashMap::new()
+    };
     let mut ok = 0;
     let mut failed = 0;
     let mut errors: Vec<String> = Vec::new();
     for vid in vids {
-        let r = export_nfo(vid);
+        let r = export_nfo_one(vid, items_map.get(vid).map(Vec::as_slice));
         if truthy(r.get("ok")) {
             ok += 1;
         } else {

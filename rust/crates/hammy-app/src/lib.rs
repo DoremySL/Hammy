@@ -116,11 +116,18 @@ fn dispatch(
         "check_connection" => Ok(runner::check_ai_connection()),
         "export_nfo" => {
             let vid = arg_str(args, 0, "vid")?;
-            Ok(runner::export_nfo(&vid))
+            let with_tagger = args.get(1).and_then(Value::as_bool).unwrap_or(false);
+            Ok(runner::export_nfo(&vid, with_tagger))
         }
         "export_nfo_batch" => {
             let vids = arg_str_list(args, 0, "vids")?;
-            Ok(runner::export_nfo_batch(&vids))
+            let with_tagger = args.get(1).and_then(Value::as_bool).unwrap_or(false);
+            Ok(runner::export_nfo_batch(&vids, with_tagger))
+        }
+        "delete_history_tag" => {
+            let vid = arg_str(args, 0, "vid")?;
+            let tag = arg_str(args, 1, "tag")?;
+            Ok(services::media_ops::delete_history_tag(&vid, &tag))
         }
         // ── 提示词预设 / 词条检索（ConfigPresetMixin 对位） ──
         "list_presets" => Ok(services::prompts::list_presets(None)),
@@ -615,9 +622,19 @@ fn dispatch(
                 .ok_or("参数 items 必须是列表")?;
             let dest = arg_str(args, 1, "dest")?;
             let with_nfo = args.get(2).and_then(Value::as_bool).unwrap_or(false);
+            let with_tagger = args.get(3).and_then(Value::as_bool).unwrap_or(false);
+            let with_poster = args.get(4).and_then(Value::as_bool).unwrap_or(false);
+            let with_sub = args.get(5).and_then(Value::as_bool).unwrap_or(false);
             Ok(services::media_ops::export_to_folder(
-                items, &dest, with_nfo,
+                items, &dest, with_nfo, with_tagger, with_poster, with_sub,
             ))
+        }
+        "mark_processed" => {
+            let items = args
+                .first()
+                .and_then(Value::as_array)
+                .ok_or("参数 items 必须是列表")?;
+            Ok(services::media_ops::mark_processed(items))
         }
         "manual_rename" => {
             let items = args.first().cloned().unwrap_or(json!([]));
@@ -638,8 +655,18 @@ fn dispatch(
                 .unwrap_or("")
                 .to_string();
             let match_subs = args.get(8).and_then(Value::as_bool).unwrap_or(false);
+            let mark_processed = args.get(9).and_then(Value::as_bool).unwrap_or(false);
             Ok(services::media_ops::manual_rename(
-                &items, &mode, &text, &text2, dry_run, use_regex, match_all, &case_mode, match_subs,
+                &items,
+                &mode,
+                &text,
+                &text2,
+                dry_run,
+                use_regex,
+                match_all,
+                &case_mode,
+                match_subs,
+                mark_processed,
             ))
         }
         // ── GPU/安装停止 + UV 管理（experimental.py 对位；gates 共享门） ──
@@ -718,56 +745,7 @@ fn dispatch(
         }
         "generate_posters" => {
             let vids = arg_str_list(args, 0, "vids")?;
-            let mut ok_count = 0usize;
-            let mut errors: Vec<String> = Vec::new();
-            for vid in &vids {
-                let entry = services::workspace_store::get_history_by_id(vid);
-                let p = entry
-                    .as_ref()
-                    .and_then(|e| e.get("new_path"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                if p.is_empty() || !std::path::Path::new(&p).is_file() {
-                    errors.push(format!(
-                        "{}: 视频不存在",
-                        if p.is_empty() {
-                            vid.clone()
-                        } else {
-                            file_name_of(&p)
-                        }
-                    ));
-                    continue;
-                }
-                match services::discovery::generate_poster(&p, vid) {
-                    None => errors.push(format!("{}: 抽帧失败", file_name_of(&p))),
-                    Some(data) => {
-                        let source = std::path::Path::new(&p);
-                        let target = source.with_file_name(format!(
-                            "{}-poster.jpg",
-                            source
-                                .file_stem()
-                                .map(|s| s.to_string_lossy())
-                                .unwrap_or_default()
-                        ));
-                        // Python: tmp = target.with_suffix(".jpg.tmp")
-                        let tmp = target.with_extension("jpg.tmp");
-                        match std::fs::write(&tmp, &data)
-                            .and_then(|_| std::fs::rename(&tmp, &target))
-                        {
-                            Ok(()) => ok_count += 1,
-                            // Python 对位 errors.append(f"{vid}: {e}")
-                            Err(e) => errors.push(format!("{vid}: {e}")),
-                        }
-                    }
-                }
-            }
-            Ok(json!({
-                "ok": true,
-                "ok_count": ok_count,
-                "failed_count": errors.len(),
-                "errors": errors,
-            }))
+            Ok(services::media_ops::generate_posters(&vids))
         }
         "move_failed_out" => {
             let paths = arg_str_list(args, 0, "paths")?;

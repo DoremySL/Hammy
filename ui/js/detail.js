@@ -18,13 +18,15 @@ $('#detail').addEventListener('contextmenu', e => {
   const ch = e.target.closest('.chip');
   if (!ch) return;
   if (ch.hasAttribute('data-tag')) {
-    showChipMenu(e, ch.dataset.tag);
+    const tag = ch.dataset.tag;
+    showChipMenu(e, tag, { onDelete: () => deleteProcessedTag(_detailCtx.vid, tag) });
   } else if (ch.hasAttribute('data-tagger-tag')) {
     const mapped = !!ch.dataset.zh;
-    showChipMenu(e, ch.dataset.taggerTag,
+    const vid = _detailCtx.vid, group = ch.dataset.group, name = ch.dataset.taggerTag;
+    showChipMenu(e, name,
       { webSearch: true, edit: mapped, asRelated: !mapped,
         group: mapped ? '' : 'Hammy-tagger-G',
-        taggerDel: { vid: _detailCtx.vid, group: ch.dataset.group } });
+        onDelete: () => deleteTaggerTag(vid, group, name) });
   }
 });
 
@@ -170,6 +172,21 @@ async function showPendingDetail(v, quiet) {
   }
   _detailCtx = { vid: v.id, processed: false };
   d.innerHTML = html;
+}
+
+async function deleteProcessedTag(vid, tag) {
+  const r = await callApi('delete_history_tag', vid, tag);
+  if (!r || !r.ok) { toast('删除失败: ' + ((r && r.error) || '未知错误'), 'err'); return; }
+  const v = findVideoById(vid);
+  if (v) v.tags = (v.tags || []).filter(t => String(t).trim() !== tag);
+  if (state.search && state.view === 'processed'
+      && (state.searchMode === 'tags' || state.searchMode === 'all')) {
+    refreshGridData();
+  }
+  if (v && state.primaryId === vid && state.selected.size === 1) {
+    renderDetailForSelection(v);
+  }
+  toast(`已删除: ${tag}`, 'ok');
 }
 
 async function webSearchTag(name) {

@@ -31,6 +31,14 @@ function openRenameDialog() {
   const dirs = new Set(_renameItems.map(v => _renameDir(v.path)));
   subBtn.hidden = dirs.size !== 1;
   subBtn.classList.remove('on');
+  const markBtn = $('#btn-processedtoggle');
+  const showMark = state.view === 'pending';
+  markBtn.hidden = !showMark;
+  let markOn = false;
+  if (showMark) {
+    try { markOn = localStorage.getItem('hammy_rename_mark_processed') === '1'; } catch (e) {}
+  }
+  markBtn.classList.toggle('on', markOn);
   $('#renameModal').showModal();
   $('#rename-find').focus();
   refreshRenamePreview();
@@ -143,15 +151,17 @@ function renderRenamePreview(items, hasText) {
 async function confirmRename() {
   const { mode, text, text2, useRegex, matchAll, matchSubtitles, caseMode } = _currentRenameParams();
   if (!text && !caseMode) { toast('请输入查找文本', 'err'); return; }
+  const markBtn = $('#btn-processedtoggle');
+  const markProcessed = !markBtn.hidden && markBtn.classList.contains('on');
   const btn = $('#btn-confirmrename');
   btn.disabled = true;
-  const r = await callApi('manual_rename', _renameItems, mode, text, text2, false, useRegex, matchAll, caseMode, matchSubtitles);
+  const r = await callApi('manual_rename', _renameItems, mode, text, text2, false, useRegex, matchAll, caseMode, matchSubtitles, markProcessed);
   if (!r) { btn.disabled = false; return; }
   closeRenameDialog();
   if (r.scan && !r.scan.error) loadFromResult(r.scan, true);
   else updateStats();
   const parts = [];
-  if (r.renamed > 0) parts.push(`成功 ${r.renamed}`);
+  if (r.renamed > 0) parts.push(`成功 ${r.renamed}` + (markProcessed ? '（已移入已处理）' : ''));
   if (r.sub_renamed > 0) parts.push(`字幕 ${r.sub_renamed}`);
   if (r.skipped > 0) parts.push(`${r.skipped} 个无变化`);
   if (r.errors && r.errors.length) parts.push(`失败 ${r.errors.length}：${r.errors[0]}`);
@@ -196,8 +206,12 @@ $('#btn-subtoggle').addEventListener('click', async () => {
     if (r) toast(`匹配到 ${r.sub_total || 0} 个字幕`, 'ok');
   }
 });
+$('#btn-processedtoggle').addEventListener('click', () => {
+  const on = $('#btn-processedtoggle').classList.toggle('on');
+  try { localStorage.setItem('hammy_rename_mark_processed', on ? '1' : '0'); } catch (e) {}
+});
 $('#renameModal').addEventListener('input', scheduleRenamePreview);
-$('#renameModal').addEventListener('change', e => {
+$('#renameModal').addEventListener('change', () => {
   scheduleRenamePreview();
 });
 $('#renameModal').addEventListener('close', () => {
