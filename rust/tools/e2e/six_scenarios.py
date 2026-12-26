@@ -105,14 +105,6 @@ def find_ffmpeg(client=None):
         r"%LOCALAPPDATA%\Microsoft\WinGet\Packages\Gyan.FFmpeg_*\bin\ffmpeg.exe"))
     if m:
         return sorted(m)[-1]
-    if client is not None:
-        try:
-            su = api_eval(client, "check_startup", timeout=60)
-            p = (su or {}).get("ffmpeg_path")
-            if p and os.path.isfile(p):
-                return p
-        except Exception:
-            pass
     return "ffmpeg"
 
 

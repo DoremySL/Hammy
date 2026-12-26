@@ -64,7 +64,7 @@ CREATE TABLE IF NOT EXISTS probe_cache (
     path_key    TEXT PRIMARY KEY,
     mtime       INTEGER NOT NULL,
     size        INTEGER NOT NULL,
-    duration    INTEGER NOT NULL,
+    duration    REAL NOT NULL,
     resolution  TEXT NOT NULL DEFAULT '',
     codec       TEXT NOT NULL DEFAULT '',
     audio_codec TEXT NOT NULL DEFAULT '',
@@ -77,11 +77,12 @@ CREATE TABLE IF NOT EXISTS probe_kf_cache (
     key_ts_json TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS similar_cache (
-    path_key     TEXT PRIMARY KEY,
+    path_key     TEXT NOT NULL,
     mode         TEXT NOT NULL,
     mtime        INTEGER NOT NULL,
     size         INTEGER NOT NULL,
-    windows_json TEXT NOT NULL
+    windows_json TEXT NOT NULL,
+    PRIMARY KEY (path_key, mode)
 );
 ";
 

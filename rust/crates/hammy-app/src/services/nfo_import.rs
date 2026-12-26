@@ -516,19 +516,74 @@ struct MarkerInfo {
     thumb_time: String,
 }
 
+fn decode_utf16(bytes: &[u8], le: bool) -> Option<String> {
+    if !bytes.len().is_multiple_of(2) {
+        return None;
+    }
+    let units: Vec<u16> = bytes
+        .chunks_exact(2)
+        .map(|c| {
+            if le {
+                u16::from_le_bytes([c[0], c[1]])
+            } else {
+                u16::from_be_bytes([c[0], c[1]])
+            }
+        })
+        .collect();
+    String::from_utf16(&units).ok()
+}
+
+fn xml_decl_encoding(head: &str) -> Option<String> {
+    let s = head.trim_start();
+    let rest = s.strip_prefix("<?xml")?;
+    let end = rest.find("?>")?;
+    let decl = &rest[..end];
+    let pos = decl.find("encoding")?;
+    let after = decl[pos + "encoding".len()..].trim_start();
+    let after = after.strip_prefix('=')?.trim_start();
+    let quote = after.chars().next().filter(|&c| c == '"' || c == '\'')?;
+    let rest = &after[1..];
+    let qend = rest.find(quote)?;
+    Some(rest[..qend].trim().to_ascii_lowercase())
+}
+
+fn decode_xml_bytes(data: &[u8]) -> Option<String> {
+    if let Some(rest) = data.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+        return std::str::from_utf8(rest).ok().map(str::to_string);
+    }
+    if let Some(rest) = data.strip_prefix(&[0xFF, 0xFE]) {
+        return decode_utf16(rest, true);
+    }
+    if let Some(rest) = data.strip_prefix(&[0xFE, 0xFF]) {
+        return decode_utf16(rest, false);
+    }
+    if data.starts_with(&[0x3C, 0x00, 0x3F, 0x00]) {
+        return decode_utf16(data, true);
+    }
+    if data.starts_with(&[0x00, 0x3C, 0x00, 0x3F]) {
+        return decode_utf16(data, false);
+    }
+    let head = String::from_utf8_lossy(&data[..data.len().min(256)]);
+    match xml_decl_encoding(&head).as_deref() {
+        None | Some("utf-8" | "utf8" | "ascii" | "us-ascii") => {
+            std::str::from_utf8(data).ok().map(str::to_string)
+        }
+        Some("iso-8859-1" | "latin-1" | "latin1") => {
+            Some(data.iter().map(|&b| b as char).collect())
+        }
+        Some("utf-16" | "utf-16le") => decode_utf16(data, true),
+        Some("utf-16be") => decode_utf16(data, false),
+        Some(_) => None,
+    }
+}
+
 /// 解析 hammy 标记块，返回 (标记字段, NFO root, UTF-8 XML)；无标记/解析失败/版本不符返回 None。
 fn _parse_marker(nfo_path: &str) -> Option<(MarkerInfo, XmlElem, String)> {
     let data = fs::read(to_long_path(nfo_path)).ok()?;
-    if !data
-        .windows(MARKER_TAG.len())
-        .any(|w| w == MARKER_TAG.as_bytes())
-    {
+    let text = decode_xml_bytes(&data)?;
+    if !text.contains(MARKER_TAG) {
         return None;
     }
-    let raw = data
-        .strip_prefix([0xEF, 0xBB, 0xBF].as_slice())
-        .unwrap_or(&data);
-    let text = String::from_utf8_lossy(raw).into_owned();
     let root = parse_xml_root(&text)?;
     let marker = root.find(MARKER_TAG)?;
     if marker.get("version") != MARKER_VERSION {

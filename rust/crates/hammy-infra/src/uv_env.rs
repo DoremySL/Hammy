@@ -14,6 +14,7 @@ use log::debug;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
+use crate::downloader::{Http, HttpRequest, RealHttp};
 use hammy_engine::env::CREATE_NO_WINDOW;
 use hammy_engine::similarity::CancelFlag;
 use hammy_engine::subprocess::{register_subprocess, unregister_subprocess};
@@ -223,27 +224,38 @@ fn pick_win_wheel_from_page(html: &str, page_url: &str) -> Option<(String, Strin
     best.map(|(_, url, sha)| (url, sha))
 }
 
+struct AtomicFlagCancel<'a>(&'a AtomicBool);
+
+impl CancelFlag for AtomicFlagCancel<'_> {
+    fn is_cancelled(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+
+    fn cancel(&self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
 /// 单源取最新 win_amd64 wheel 直链；源不可用或已被放弃返回 None。
 fn fetch_wheel_url(
     src: &WheelSource,
     package: &str,
     closed: &AtomicBool,
-    client: &reqwest::blocking::Client,
+    http: &RealHttp,
 ) -> Option<(String, String)> {
     let page = format!("{}/{}/", src.url, package);
-    let resp = client
-        .get(&page)
-        .timeout(Duration::from_secs(INDEX_TIMEOUT_SEC))
-        .send()
-        .ok()?;
-    if !resp.status().is_success() {
-        return None;
-    }
-    let mut resp = resp;
+    let req = HttpRequest {
+        url: page.clone(),
+        method: "GET".to_string(),
+        headers: vec![("User-Agent".to_string(), HTTP_UA.to_string())],
+        body: None,
+    };
+    let mut resp = http.urlopen(&req, INDEX_TIMEOUT_SEC).ok()?;
+    let cancel = AtomicFlagCancel(closed);
     let mut body: Vec<u8> = Vec::new();
     let mut chunk = [0u8; 64 * 1024];
     while !closed.load(Ordering::SeqCst) {
-        let got = resp.read(&mut chunk).ok()?;
+        let got = resp.read_into_cancellable(&mut chunk, Some(&cancel)).ok()?;
         if got == 0 {
             break;
         }
@@ -259,7 +271,7 @@ fn fetch_wheel_url(
 fn fetch_wheel_urls(
     sources: &[WheelSource],
     package: &str,
-    client: &reqwest::blocking::Client,
+    http: &Arc<RealHttp>,
     stop: Option<&dyn CancelFlag>,
     log_fn: Option<&dyn Fn(&str)>,
 ) -> Vec<Candidate> {
@@ -267,13 +279,13 @@ fn fetch_wheel_urls(
     let closed = Arc::new(AtomicBool::new(false));
     let alive = Arc::new(AtomicUsize::new(sources.len()));
     for &src in sources {
-        let client = client.clone();
+        let http = Arc::clone(http);
         let results = Arc::clone(&results);
         let closed = Arc::clone(&closed);
         let alive = Arc::clone(&alive);
         let package = package.to_string();
         std::thread::spawn(move || {
-            if let Some((url, sha256)) = fetch_wheel_url(&src, &package, &closed, &client)
+            if let Some((url, sha256)) = fetch_wheel_url(&src, &package, &closed, &http)
                 && !closed.load(Ordering::SeqCst)
             {
                 let mut r = results.lock().unwrap_or_else(|e| e.into_inner());
@@ -669,17 +681,13 @@ impl UvEnv {
             .connect_timeout(Duration::from_secs(HTTP_TIMEOUT_SEC))
             .build()
             .ok()?;
-        // 索引页等待节奏由 fetch_wheel_urls 控制（慢网不判死）
-        let index_client = reqwest::blocking::Client::builder()
-            .user_agent(HTTP_UA)
-            .connect_timeout(Duration::from_secs(INDEX_TIMEOUT_SEC))
-            .build()
-            .ok()?;
+        // 索引页用 socket 不活动超时，等待节奏由 fetch_wheel_urls 控制
+        let index_http = Arc::new(RealHttp::with_connect_timeout(INDEX_TIMEOUT_SEC));
         for attempt in 0..2 {
             if stop.is_some_and(|s| s.is_cancelled()) {
                 return None;
             }
-            let cands = fetch_wheel_urls(sources, package, &index_client, stop, log_fn);
+            let cands = fetch_wheel_urls(sources, package, &index_http, stop, log_fn);
             if cands.is_empty() {
                 if !stop.is_some_and(|s| s.is_cancelled()) {
                     log_via(log_fn, &format!("所有源均未提供 {package} wheel 直链"));

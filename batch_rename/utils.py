@@ -61,8 +61,9 @@ def force_rmtree(path: Union[str, Path]) -> None:
 
 
 def partial_file_md5(path: str, chunk_size: int,
-                     size: Optional[int] = None) -> Optional[str]:
-    """计算文件头尾各 chunk_size 字节的 MD5（小文件读全量）；失败返回 None。"""
+                     size: Optional[int] = None,
+                     mid_tail: bool = False) -> Optional[str]:
+    """计算文件两段各 chunk_size 字节的 MD5（小文件读全量）；mid_tail 采中段+尾段，否则头+尾。"""
     if size is None:
         try:
             size = path_stat(path).st_size
@@ -74,6 +75,8 @@ def partial_file_md5(path: str, chunk_size: int,
             if size <= chunk_size * 2:
                 h.update(f.read())
             else:
+                if mid_tail:
+                    f.seek((size - chunk_size) // 2)
                 h.update(f.read(chunk_size))
                 f.seek(size - chunk_size)
                 h.update(f.read(chunk_size))

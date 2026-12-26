@@ -187,45 +187,64 @@ pub fn restore_videos(vids: &[String]) -> io::Result<Value> {
     }))
 }
 
-/// 按现路径（new_path）删除匹配的 history 条目，同时清理缩略图。
-pub fn remove_history_for_path(path: &str) -> io::Result<bool> {
+/// 按现路径（含 skipped 的原路径）批量删除匹配的 history 条目并清理缩略图。
+pub fn remove_history_for_paths(paths: &[String]) -> io::Result<usize> {
+    let targets: std::collections::HashSet<String> = paths
+        .iter()
+        .filter(|p| !p.is_empty())
+        .map(|p| normcase_normpath(p))
+        .collect();
+    if targets.is_empty() {
+        return Ok(0);
+    }
     let _g = crate::services::workspace_store::store_lock();
     let db = workspace_db_file();
     if !db.exists() {
-        return Ok(false);
+        return Ok(0);
     }
-    let target = normcase_normpath(path);
     let rows = with_db(&db, WORKSPACE_SCHEMA, false, |conn| {
         let mut stmt =
-            conn.prepare("SELECT id, original_path, new_path FROM history WHERE new_path != ''")?;
+            conn.prepare("SELECT id, status, original_path, new_path FROM history")?;
         let res = stmt
             .query_map([], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,
                     r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
                 ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(res)
     })?;
 
-    let matched: Vec<(String, String)> = rows
-        .into_iter()
-        .filter(|(_, _, np)| normcase_normpath(np) == target)
-        .map(|(vid, orig, _)| (vid, orig))
-        .collect();
-    if matched.is_empty() {
-        return Ok(false);
-    }
-    let vids: Vec<String> = matched.iter().map(|(vid, _)| vid.clone()).collect();
-    remove_history_by_keys(&matched)?;
-    for vid in &vids {
-        if !vid.is_empty() {
-            invalidate_thumbnail(vid);
+    let mut matched: Vec<(String, String)> = Vec::new();
+    let mut vids: Vec<String> = Vec::new();
+    for (vid, status, orig_p, new_p) in rows {
+        let hit = (!new_p.is_empty() && targets.contains(&normcase_normpath(&new_p)))
+            || (status == "skipped"
+                && !orig_p.is_empty()
+                && targets.contains(&normcase_normpath(&orig_p)));
+        if hit {
+            if !vid.is_empty() {
+                vids.push(vid.clone());
+            }
+            matched.push((vid, orig_p));
         }
     }
-    Ok(true)
+    if matched.is_empty() {
+        return Ok(0);
+    }
+    remove_history_by_keys(&matched)?;
+    for vid in &vids {
+        invalidate_thumbnail(vid);
+    }
+    Ok(matched.len())
+}
+
+/// 按现路径（含 skipped 的原路径）删除匹配的 history 条目，同时清理缩略图。
+pub fn remove_history_for_path(path: &str) -> io::Result<bool> {
+    Ok(remove_history_for_paths(std::slice::from_ref(&path.to_string()))? > 0)
 }
 
 // ═══ Reconcile：history 与磁盘对账 ═════════════════════════════

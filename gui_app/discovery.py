@@ -140,6 +140,14 @@ def collect_all() -> List[str]:
     return [vp for vp, _, _, _ in _collect_videos()[0]]
 
 
+def collect_with_sizes() -> Tuple[List[str], Dict[str, int]]:
+    """合并扫描所有根 + 零散文件，返回 (路径列表, 路径->文件大小映射)。"""
+    items = _collect_videos()[0]
+    paths = [vp for vp, _, _, _ in items]
+    sizes = {vp: size for vp, _, size, _ in items if size > 0}
+    return paths, sizes
+
+
 def prune_excluded_dirs(dirs: List[str]) -> None:
     """排除目录（_failed/_duplicates）中已无任何视频时整目录删除。"""
     for d in dirs:
@@ -214,8 +222,10 @@ _thumb_inflight: Set[str] = set()
 _thumb_inflight_lock = threading.Lock()
 
 
-def probe_video(path: str) -> Dict[str, Any]:
+def probe_video(path: str, stop_event: Optional[threading.Event] = None) -> Dict[str, Any]:
     """探针元数据子集：先读缓存（mtime+size 校验），未命中真探针并写回。"""
+    if stop_event is not None and stop_event.is_set():
+        return {}
     key = norm_path(path)
     try:
         st = path_stat(path)
@@ -238,7 +248,7 @@ def probe_video(path: str) -> Dict[str, Any]:
                     "audio_codec": row["audio_codec"],
                     "has_audio": bool(row["has_audio"]),
                 }
-    info = _ffprobe_video(path)
+    info = _ffprobe_video(path, stop_event=stop_event)
     if info:
         with connect_db(CACHE_DB_FILE, CACHE_SCHEMA, cache=True) as conn:
             conn.execute(
@@ -247,7 +257,7 @@ def probe_video(path: str) -> Dict[str, Any]:
                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     key, mtime, size,
-                    int(info.get("duration") or 0),
+                    float(info.get("duration") or 0.0),
                     str(info.get("resolution") or ""),
                     str(info.get("codec") or ""),
                     str(info.get("audio_codec") or ""),
@@ -275,29 +285,39 @@ def clear_probe_cache() -> None:
         conn.execute("DELETE FROM probe_cache")
 
 
-def _ffprobe_video(path: str) -> Dict[str, Any]:
+def _ffprobe_video(path: str, stop_event: Optional[threading.Event] = None) -> Dict[str, Any]:
     """ffprobe 获取视频元数据子集。"""
     with _ffmpeg_semaphore:
+        if stop_event is not None and stop_event.is_set():
+            return {}
         try:
             cmd = [
                 FFPROBE_EXE, "-v", "quiet", "-print_format", "json",
                 "-show_format", "-show_streams", to_long_path(path),
             ]
-            result = subprocess.run(
-                cmd, capture_output=True, text=True, timeout=PROBE_TIMEOUT,
-                encoding="utf-8", errors="replace", **SUBPROCESS_KWARGS,
-            )
-            if result.returncode != 0:
-                return {}
-            data = json.loads(result.stdout)
+            if stop_event is not None:
+                from batch_rename.video import run_subprocess_with_cancel
+                rc, stdout, _ = run_subprocess_with_cancel(
+                    cmd, PROBE_TIMEOUT, stop_event, text=True)
+                if rc != 0 or not stdout:
+                    return {}
+            else:
+                result = subprocess.run(
+                    cmd, capture_output=True, text=True, timeout=PROBE_TIMEOUT,
+                    encoding="utf-8", errors="replace", **SUBPROCESS_KWARGS,
+                )
+                if result.returncode != 0:
+                    return {}
+                stdout = result.stdout
+            data = json.loads(stdout)
             fmt = data.get("format", {})
             streams = data.get("streams", [])
             vs = next((s for s in streams if s.get("codec_type") == "video"), None)
             astream = next((s for s in streams if s.get("codec_type") == "audio"), None)
             try:
-                duration = int(float(fmt.get("duration", 0)))
+                duration = float(fmt.get("duration") or 0)
             except (TypeError, ValueError):
-                duration = 0
+                duration = 0.0
             try:
                 size = int(fmt.get("size", 0))
             except (TypeError, ValueError):

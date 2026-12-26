@@ -198,14 +198,45 @@ struct CallCtx {
     model: String,
 }
 
-/// 调用 OpenAI 兼容 API（同步），参数用本模块专用常量；Python 对位 `_call_ai`。
-fn call_ai(ctx: &CallCtx, prompt: &str, prompt_language: &str) -> Result<String, AiError> {
+const SDK_MAX_RETRIES: usize = 2;
+
+fn is_sdk_retryable(e: &AiError) -> bool {
+    matches!(
+        e,
+        AiError::Timeout(_)
+            | AiError::Connection(_)
+            | AiError::RateLimit { .. }
+            | AiError::Server { .. }
+            | AiError::ApiStatus { status: 408 | 409, .. }
+    )
+}
+
+fn sleep_cancellable(secs: f64, stop_event: Option<&dyn CancelFlag>) -> bool {
+    let total = std::time::Duration::from_secs_f64(secs.max(0.0));
+    let mut waited = std::time::Duration::ZERO;
+    while waited < total {
+        if stop_event.is_some_and(|s| s.is_cancelled()) {
+            return true;
+        }
+        let step = std::time::Duration::from_millis(50).min(total - waited);
+        std::thread::sleep(step);
+        waited += step;
+    }
+    stop_event.is_some_and(|s| s.is_cancelled())
+}
+
+/// 调用 OpenAI 兼容 API（同步），内置与 OpenAI SDK 一致的瞬时错误重试（max_retries=2）。
+fn call_ai(
+    ctx: &CallCtx,
+    prompt: &str,
+    prompt_language: &str,
+    stop_event: Option<&dyn CancelFlag>,
+) -> Result<String, AiError> {
     let system_prompt = if norm_language(prompt_language) == "en" {
         SYSTEM_PROMPT_EN
     } else {
         SYSTEM_PROMPT_ZH
     };
-    // 请求体按 Python kwargs 构造序插入（timeout 不进请求体）
     let mut body = Map::new();
     body.insert("model".into(), json!(ctx.model));
     body.insert(
@@ -216,26 +247,41 @@ fn call_ai(ctx: &CallCtx, prompt: &str, prompt_language: &str) -> Result<String,
         ]),
     );
     body.insert("temperature".into(), json!(TEMPERATURE));
-    let resp = ctx
-        .client
-        .chat_completions(Value::Object(body), REQUEST_TIMEOUT)?;
-    // Python 对位 `if not (resp.choices and resp.choices[0].message)` → ValueError("AI 返回空内容")
-    let message = resp
-        .get("choices")
-        .and_then(Value::as_array)
-        .and_then(|c| c.first())
-        .and_then(|c| c.get("message"));
-    let message = match message {
-        Some(m @ Value::Object(_)) => m,
-        _ => return Err(AiError::Empty),
-    };
-    // Python 对位 `(content or "").strip()`（非 str 类型 Python 抛 AttributeError，Rust 归 Empty）
-    let raw = match message.get("content") {
-        None | Some(Value::Null) => String::new(),
-        Some(Value::String(s)) => py_trim(s).to_string(),
-        Some(_) => return Err(AiError::Empty),
-    };
-    Ok(raw)
+    let body = Value::Object(body);
+
+    for retry in 0..=SDK_MAX_RETRIES {
+        match ctx.client.chat_completions(body.clone(), REQUEST_TIMEOUT) {
+            Ok(resp) => {
+                let message = resp
+                    .get("choices")
+                    .and_then(Value::as_array)
+                    .and_then(|c| c.first())
+                    .and_then(|c| c.get("message"));
+                let message = match message {
+                    Some(m @ Value::Object(_)) => m,
+                    _ => return Err(AiError::Empty),
+                };
+                let raw = match message.get("content") {
+                    None | Some(Value::Null) => String::new(),
+                    Some(Value::String(s)) => py_trim(s).to_string(),
+                    Some(_) => return Err(AiError::Empty),
+                };
+                return Ok(raw);
+            }
+            Err(e) if retry < SDK_MAX_RETRIES && is_sdk_retryable(&e) => {
+                let delay = e
+                    .retry_after_secs()
+                    .filter(|&s| s > 0.0)
+                    .unwrap_or(0.5 * (1u32 << retry) as f64)
+                    .min(30.0);
+                if sleep_cancellable(delay, stop_event) {
+                    return Err(e);
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    unreachable!()
 }
 
 /// 将调用异常转为 (人类可读描述, fatal)；Python 对位 `_describe_error`（文案逐字一致，认证/端点类 fatal）。
@@ -529,7 +575,9 @@ fn translate_batch_with_retry(
     for attempt in 0..max_attempts {
         check_stop(stop_event)?;
         let prompt = build_prompt(batch, prev_ctx.as_deref(), prompt_language);
-        let outcome = call_ai(ctx, &prompt, prompt_language).map(|raw| extract_translation(&raw));
+        let outcome =
+            call_ai(ctx, &prompt, prompt_language, stop_event).map(|raw| extract_translation(&raw));
+        check_stop(stop_event)?;
         match outcome {
             Ok(trans_map) => {
                 if trans_map.len() == size
@@ -754,7 +802,10 @@ mod tests {
             client: mock.clone(),
             model: "m1".into(),
         };
-        assert_eq!(call_ai(&ctx, "p", "zh").unwrap(), "<textarea>1. 甲</textarea>");
+        assert_eq!(
+            call_ai(&ctx, "p", "zh", None).unwrap(),
+            "<textarea>1. 甲</textarea>"
+        );
         let (body, timeout) = mock.calls.lock().unwrap()[0].clone();
         assert_eq!(timeout, REQUEST_TIMEOUT);
         assert_eq!(body["model"], "m1");
@@ -773,13 +824,13 @@ mod tests {
                 client: Arc::new(Static(resp)),
                 model: "m".into(),
             };
-            assert!(matches!(call_ai(&ctx, "p", "zh"), Err(AiError::Empty)));
+            assert!(matches!(call_ai(&ctx, "p", "zh", None), Err(AiError::Empty)));
         }
         let ctx = CallCtx {
             client: Arc::new(Static(json!({"choices": [{"message": {"content": null}}]}))),
             model: "m".into(),
         };
-        assert_eq!(call_ai(&ctx, "p", "zh").unwrap(), "");
+        assert_eq!(call_ai(&ctx, "p", "zh", None).unwrap(), "");
     }
 
     // ── 端到端：批次循环 / 拆分 / 重试规则 / 取消 / 写回顺序 ──

@@ -327,18 +327,19 @@ pub fn path_stem(p: &Path) -> String {
         .unwrap_or_default()
 }
 
-/// 同步重命名同目录下的伴随文件。
+/// 同步重命名或移动伴随文件。
 pub fn rename_companion_files(old_video: &Path, new_video: &Path, suffixes: &[&str]) {
     let old_stem = path_stem(old_video);
     let new_stem = path_stem(new_video);
-    let parent = new_video.parent().unwrap_or(Path::new(""));
+    let old_parent = old_video.parent().unwrap_or(Path::new(""));
+    let new_parent = new_video.parent().unwrap_or(Path::new(""));
 
     for suffix in suffixes {
-        let old_file = parent.join(format!("{old_stem}{suffix}"));
+        let old_file = old_parent.join(format!("{old_stem}{suffix}"));
         if !path_exists(&old_file) {
             continue;
         }
-        let new_file = parent.join(format!("{new_stem}{suffix}"));
+        let new_file = new_parent.join(format!("{new_stem}{suffix}"));
         if path_exists(&new_file) {
             debug!("[伴随] 目标已存在，跳过: {}", py_name(&new_file));
             continue;

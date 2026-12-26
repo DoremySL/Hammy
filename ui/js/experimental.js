@@ -264,7 +264,7 @@ function _bindManageButtons(uvStatus, llamaStatus, pStatus, wStatus, rvStatus) {
       state.taggerEnabled = false; state.taggerTaggedIds.clear(); state.taggerCategories = {};
       state.taggerTagNames = {};
       state.settingsOpen.delete('tagger-cfg');
-      refreshGridData(); toast(r.message || '已删除', 'ok'); renderSettings();
+      refreshGridData(); syncSearchModes(); toast(r.message || '已删除', 'ok'); renderSettings();
     } else { toast('删除失败: ' + ((r && r.error) || ''), 'err'); pRemoveBtn.disabled = false; pRemoveBtn.textContent = '卸载'; }
   });
 
@@ -304,7 +304,7 @@ function _bindManageButtons(uvStatus, llamaStatus, pStatus, wStatus, rvStatus) {
       state.transcribeEnabled = false; state.transcribeTranscribedIds.clear();
       state.transcribeSilentIds.clear();
       state.settingsOpen.delete('transcribe-cfg');
-      refreshGridData(); toast(r.message || '已删除', 'ok'); renderSettings();
+      refreshGridData(); syncSearchModes(); toast(r.message || '已删除', 'ok'); renderSettings();
     } else { toast('删除失败: ' + ((r && r.error) || ''), 'err'); wRemoveBtn.disabled = false; wRemoveBtn.textContent = '卸载'; }
   });
 
@@ -515,10 +515,13 @@ function _renderLlamaSection(llamaStatus) {
   const enabled = !!llamaStatus.enabled;
   const cfg = (llamaStatus.config && typeof llamaStatus.config === 'object') ? llamaStatus.config : {};
   const curDir = llamaStatus.models_dir || '';
-  const badge = llamaStatus.running
+  const verBadge = llamaStatus.ready && llamaStatus.version
+    ? `<span class="exp-badge dim">${esc(llamaStatus.version)}</span>`
+    : '';
+  const badge = (llamaStatus.running
     ? `<span class="exp-badge ok">${icon('check')} 运行中 · 端口 ${esc(String(llamaStatus.port || ''))}</span>`
     : (llamaStatus.ready ? `<span class="exp-badge ok">${icon('check')} 已安装就绪</span>`
-                         : '<span class="exp-badge dim">未安装</span>');
+                         : '<span class="exp-badge dim">未安装</span>')) + verBadge;
   return `
     <div class="exp-card ${!enabled ? 'is-disabled' : ''}">
       <div class="exp-card-head">
@@ -746,6 +749,8 @@ async function startTaggerInstall(backend) {
       await apiCall('set_tagger_enabled', true);
       state.taggerEnabled = true;
       updateSortDropdown();
+      syncSearchModes();
+      refreshTaggerBadges();
       toast('Hammy-tagger 安装完成，已自动启用', 'ok');
     });
 }
@@ -869,6 +874,7 @@ function _bindTranscribeEvents() {
     const clearBtn = $('#btn-transcribe-clear');
     if (clearBtn) clearBtn.style.display = toggle.checked ? '' : 'none';
     scheduleExperimentalSave(true);
+    if (toggle.checked) refreshTranscribeBadges();
   });
 
   _bindCardToggle('transcribe');
@@ -923,6 +929,7 @@ async function startTranscribeInstall(model, injectModel) {
       await apiCall('set_transcribe_enabled', true);
       state.transcribeEnabled = true;
       state.transcribeModel = model;
+      refreshTranscribeBadges();
       toast('语音转写安装完成，已自动启用', 'ok');
     });
 }
@@ -958,7 +965,7 @@ function _hfBox() {
 }
 
 function _makeModelDownloader(cfg) {
-  const dl = { active: false, done: false, last: null, title: '' };
+  const dl = { active: false, done: false, last: null, title: '', preset: null };
   const shown = () => {
     const c = _hfBox();
     return c && c.bg.open && c.box.classList.contains(cfg.dialogCls) ? c : null;
@@ -1054,6 +1061,8 @@ function _makeModelDownloader(cfg) {
   }
   function onDone(ev) {
     if (!dl.active) return;
+    const presetInfo = dl.preset;
+    dl.preset = null;
     finish();
     const err = !ev || ev.error;
     const cancelled = !!(ev && ev.cancelled);
@@ -1064,15 +1073,16 @@ function _makeModelDownloader(cfg) {
     else toast(`模型下载完成，已下载 ${ev.downloaded} 个模型文件`, 'ok', true);
     const c = shown();
     if (c) showResult(c.box, ev);
-    if (!err && !cancelled) cfg.afterDone();
+    if (!err && !cancelled) cfg.afterDone(presetInfo);
   }
-  function start(box, title, apiPromise) {
+  function start(box, title, apiPromise, presetInfo) {
     if (state.hfDownloading) { toast('已有模型下载进行中，请等待完成', 'err'); return; }
     if (state.installing) { toast('已有模块正在安装，请等待完成', 'err'); return; }
     dl.active = true;
     dl.done = false;
     dl.last = null;
     dl.title = title;
+    dl.preset = presetInfo || null;
     state.hfDownloading = true;
     state.hfDlPct = 0;
     state.hfDlSpeed = 0;
@@ -1085,6 +1095,7 @@ function _makeModelDownloader(cfg) {
     apiPromise
       .then(r => {
         if (r && r.error && dl.active && !dl.done) {
+          dl.preset = null;
           finish();
           const c = shown();
           if (c) showResult(c.box, r);
@@ -1092,6 +1103,7 @@ function _makeModelDownloader(cfg) {
       })
       .catch(e => {
         if (!dl.active || dl.done) return;
+        dl.preset = null;
         finish();
         const c = shown();
         if (c) showResult(c.box, { error: (e && e.message) || String(e) });
@@ -1229,6 +1241,10 @@ const HF_RECS = [
   { title: 'Gemma4 12B', desc: '12GB 显存可用',
     repo: 'unsloth/gemma-4-12B-it-qat-GGUF',
     files: ['gemma-4-12B-it-qat-UD-Q4_K_XL.gguf', 'mmproj-F16.gguf'] },
+  { title: 'Glimmer-1.5', desc: '20GB 显存可用',
+    repo: 'DoremySL/Muse-Glimmer-1.5-30B-NVFP4-GGUF',
+    files: ['Muse-Glimmer-1.5-30B-NVFP4.gguf', 'mmproj-Muse-Glimmer-1.5-30B-INT4.gguf'],
+    preset: { ctx: 81920, reasoning_mode: 'medium', image_max_tokens: '256' } },
 ];
 
 let _hfData = null;
@@ -1240,13 +1256,17 @@ const _hfDlApi = _makeModelDownloader({
     (r.dir ? `<div class="hf-files-hint" style="margin-top:4px">${esc(r.dir)}</div>` : ''),
   startExtra: () => {
     const dlBtn = $('#btn-llama-download');
-    if (dlBtn) { dlBtn.innerHTML = `${icon('download')} 下载中…`; dlBtn.classList.add('primary'); }
+    if (dlBtn) { dlBtn.innerHTML = `${icon('download')} 下载中…`; dlBtn.classList.remove('is-guide'); dlBtn.classList.add('primary'); }
   },
   finishExtra: () => {
     const dlBtn = $('#btn-llama-download');
-    if (dlBtn) { dlBtn.innerHTML = `${icon('download')} 下载模型`; dlBtn.classList.remove('primary'); }
+    if (dlBtn) {
+      dlBtn.innerHTML = `${icon('download')} 下载模型`;
+      dlBtn.classList.remove('primary');
+      dlBtn.classList.toggle('is-guide', !!$('#llama-model-dd.is-empty'));
+    }
   },
-  afterDone: () => rescanLlamaModels(),
+  afterDone: (presetInfo) => rescanLlamaModels('', presetInfo),
   onClose: () => { _hfData = null; },
 });
 
@@ -1436,7 +1456,10 @@ function _hfRenderSearch(box) {
   });
   box.querySelectorAll('.hf-rec-btn').forEach(btn => btn.addEventListener('click', () => {
     const rec = HF_RECS[Number(btn.dataset.idx)];
-    if (rec) _hfDlApi.start(box, rec.title, apiCall('model_download', 'ms', rec.repo, rec.files));
+    if (rec) {
+      const presetInfo = rec.preset ? { repo: rec.repo, files: rec.files, preset: rec.preset } : null;
+      _hfDlApi.start(box, rec.title, apiCall('model_download', 'ms', rec.repo, rec.files), presetInfo);
+    }
   }));
   $('#hfResults').addEventListener('scroll', () => {
     const el = $('#hfResults');
@@ -1588,7 +1611,7 @@ async function showLlamaCudaDialog() {
           <div class="mirror-opts">
             <label class="mirror-opt selected">
               <input type="radio" name="llama-method" value="auto" checked/>
-              <span class="mirror-opt-name">优先 GitHub 直连<small class="mirror-opt-url">下载失败后自动切换加速源</small></span>
+              <span class="mirror-opt-name">自动选择下载源<small class="mirror-opt-url">测速对比 GitHub 直连与内置加速源，择优下载</small></span>
             </label>
             <label class="mirror-opt">
               <input type="radio" name="llama-method" value="proxy"/>
@@ -1646,14 +1669,14 @@ async function showLlamaCudaDialog() {
     renderBuildList();
   }
 
-  async function fetchPre() {
+  async function fetchPre(force = false) {
     if (preLoading) return;
     preLoading = true;
     preErr = '';
     if (stable) renderBuildList();
     let r = null;
     let err = '';
-    try { r = await apiCall('get_llama_releases', true); }
+    try { r = await apiCall('get_llama_releases', !!force); }
     catch (e) { err = '网络请求异常'; }
     if (cleaned) return;
     preLoading = false;
@@ -1734,7 +1757,7 @@ async function showLlamaCudaDialog() {
       }
     });
     const retryPre = box.querySelector('#llama-retry-pre');
-    if (retryPre) retryPre.onclick = () => fetchPre();
+    if (retryPre) retryPre.onclick = () => fetchPre(true);
   }
 
   function onOk() {
@@ -1760,6 +1783,7 @@ async function startLlamaInstall(cudaVer, proxy, channel) {
   await runInstallTask(
     () => apiCall('install_llama', cudaVer, proxy || '', channel || 'stable'),
     async r => {
+      try { const st = await apiCall('get_llama_status'); if (st) syncLlamaState(st); } catch (e) {}
       if (r.manual) toast('（手动模式）: 已创建 llama.cpp 文件夹，请自行将对应的编译版本放入其中', 'ok');
       else toast('llama.cpp 安装完成', 'ok');
     });
@@ -1771,6 +1795,8 @@ async function removeLlama() {
   if (r && r.ok) {
     toast(r.message || '已卸载', 'ok');
     state.llamaEnabled = false;
+    state.llamaRunning = false;
+    state.llamaStarting = false;
     if (state.llamaIntegration) {
       state.llamaIntegration = false;
       state.pillMode = 'conn';
@@ -1780,6 +1806,7 @@ async function removeLlama() {
     }
     state.settingsOpen.delete('llama-cfg');
     updateLlamaTabVisibility();
+    if (typeof updateLlamaLogTab === 'function') updateLlamaLogTab(false);
   } else {
     toast('卸载失败: ' + ((r && r.error) || ''), 'err');
   }
@@ -1943,9 +1970,9 @@ async function renderLlamaTabWrapper() {
   );
 }
 
-function renderLlamaTab(llamaStatus) {
+function renderLlamaTab(llamaStatus, skipEdits) {
   const body = $('#modal-body');
-  const edits = body.querySelector('.llama-wrap') ? _collectLlamaParams() : null;
+  const edits = (!skipEdits && body.querySelector('.llama-wrap')) ? _collectLlamaParams() : null;
   const cfg = llamaStatus.config || {};
   const d = llamaStatus.defaults || {};
   const models = llamaStatus.models || [];
@@ -1994,6 +2021,7 @@ function renderLlamaTab(llamaStatus) {
   const moeMax = moeShow ? Math.max(1, parseInt(curModelData.layers, 10) || 128) : 128;
   const moeInit = moeShow ? _clampInt(pv('n_cpu_moe', 0), 0, moeMax, 0) : 0;
   const moeCacheInit = _clampInt(pv('moe_cache_mib', 0), 0, 999999, 0);
+  const hasModels = models.length > 0;
   const starting = !!llamaStatus.starting || !!state.llamaPendingLaunch;
   const portConflict = !running && !starting && ready && !!llamaStatus.port_conflict;
   const heroCls = running ? 'is-running'
@@ -2005,7 +2033,7 @@ function renderLlamaTab(llamaStatus) {
     ? `PID <code>${esc(String(llamaStatus.pid))}</code> · 端口 <code>${esc(String(llamaStatus.port || ''))}</code>`
     : starting ? '正在加载模型权重，请稍候…'
     : portConflict ? `端口 <code>${esc(String(llamaStatus.port_conflict))}</code> 已被占用，请更换端口后重试`
-    : ready ? '服务已就绪，点击右侧启动本地推理'
+    : ready ? (hasModels ? '服务已就绪，点击右侧启动本地推理' : '请先点击下方按钮「下载模型」')
     : '请先到「扩展功能」页安装该模块';
   const conflictBadge = portConflict
     ? `<span class="exp-badge err" data-tip="端口 ${esc(String(llamaStatus.port_conflict))} 已被其他程序占用">端口冲突</span>`
@@ -2041,7 +2069,7 @@ function renderLlamaTab(llamaStatus) {
         <div class="ws-actions" style="justify-content:flex-start;gap:8px;margin-top:0">
           ${modelSel}
           <button class="ws-btn" id="btn-llama-rescan" data-tip="重新扫描模型文件夹">${icon('refresh')}</button>
-          <button class="ws-btn${state.hfDownloading ? ' primary' : ''}" id="btn-llama-download" data-tip="${state.hfDownloading ? '正在后台下载模型，点击查看进度' : '从 HF 镜像 / 魔搭搜索并下载模型到模型文件夹'}">${icon('download')} ${state.hfDownloading ? '下载中…' : '下载模型'}</button>
+          <button class="ws-btn${state.hfDownloading ? ' primary' : (ready && !hasModels ? ' is-guide' : '')}" id="btn-llama-download" data-tip="${state.hfDownloading ? '正在后台下载模型，点击查看进度' : '从 HF 镜像 / 魔搭搜索并下载模型到模型文件夹'}">${icon('download')} ${state.hfDownloading ? '下载中…' : '下载模型'}</button>
         </div>
       </div>
       <div class="llama-sliders" id="llama-sliders-wrap" style="margin-top:14px">
@@ -2185,7 +2213,7 @@ function renderLlamaTab(llamaStatus) {
 }
 
 function _restoreLlamaEdits(e, llamaStatus) {
-  if (!e) return;
+  if (!e || !e.model) return;
   const cur = ((llamaStatus && llamaStatus.models) || []).find(m => _samePath(m.path, e.model)) || null;
   const modelDD = $('#llama-model-dd');
   if (e.model && modelDD) {
@@ -2633,15 +2661,25 @@ function _collectLlamaParams(extra) {
   return Object.assign(base, extra || {});
 }
 
-async function rescanLlamaModels(toastMsg) {
+async function rescanLlamaModels(toastMsg, presetInfo) {
   try {
     const r = await apiCall('scan_llama_models');
     if (r && r.ok) {
+      let appliedPreset = false;
+      if (presetInfo && presetInfo.preset && Array.isArray(r.models)) {
+        const suffix = `${presetInfo.repo}/${presetInfo.files[0]}`.toLowerCase();
+        const matched = r.models.find(m =>
+          String(m.path || '').replace(/\\/g, '/').toLowerCase().endsWith('/' + suffix));
+        if (matched) {
+          await apiCall('set_llama_config', { model: matched.path, ...presetInfo.preset });
+          appliedPreset = true;
+        }
+      }
       if (toastMsg) toast(toastMsg, 'ok');
       if (state.settings_tab !== 'llama') return;
       const st = await apiCall('get_llama_status');
       if (st && st.ok !== false) {
-        renderLlamaTab(st);
+        renderLlamaTab(st, appliedPreset);
         return;
       }
     } else if (r && !r.ok) {

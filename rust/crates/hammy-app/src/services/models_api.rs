@@ -283,6 +283,7 @@ mod tests {
         HttpResponse {
             status: 200,
             headers: Vec::new(),
+            final_url: None,
             reader: Box::new(std::io::Cursor::new(serde_json::to_vec(&data).unwrap())),
         }
     }
@@ -393,6 +394,7 @@ mod tests {
                     "Link".to_string(),
                     r#"<https://hf-mirror.com/api/models?cursor=nx>; rel="next""#.to_string(),
                 )],
+                final_url: None,
                 reader: Box::new(std::io::Cursor::new(
                     serde_json::to_vec(&json!([{"id": "a/m"}])).unwrap(),
                 )),
@@ -428,6 +430,7 @@ mod tests {
                 Ok(HttpResponse {
                     status: 200,
                     headers: vec![("Content-Length".to_string(), size.to_string())],
+                    final_url: None,
                     reader: Box::new(std::io::Cursor::new(vec![b'x'; size as usize])),
                 })
             } else {

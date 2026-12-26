@@ -1305,7 +1305,7 @@ dependencies = [
 
 [[package]]
 name = "hammy"
-version = "0.3.5"
+version = "0.4.0"
 dependencies = [
  "hammy-app",
  "hammy-infra",
@@ -1319,7 +1319,7 @@ dependencies = [
 
 [[package]]
 name = "hammy-app"
-version = "0.3.5"
+version = "0.4.0"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -1342,7 +1342,7 @@ dependencies = [
 
 [[package]]
 name = "hammy-engine"
-version = "0.3.5"
+version = "0.4.0"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -1367,7 +1367,7 @@ dependencies = [
 
 [[package]]
 name = "hammy-infra"
-version = "0.3.5"
+version = "0.4.0"
 dependencies = [
  "base64 0.22.1",
  "chrono",

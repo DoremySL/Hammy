@@ -1,11 +1,11 @@
 //! 模型搜索与下载（Python gui_app/models_downloader.py 对位；HTTP seam 注入、
 //! 取消走 CancelFlag、单任务互斥；进度事件字段序 = Python dict 构造序）。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use hammy_engine::similarity::{AtomicCancel, CancelFlag};
 use hammy_engine::utils as eng_utils;
 use regex::Regex;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 // ═══ 全局配置（Python 模块级常量逐项对照，数值不得漂移） ═════════════
@@ -45,14 +45,22 @@ pub const USER_AGENT: &str = "video-rename-gui";
 /// Python 对位 `CHUNK_MIN_SIZE`（200MB）。
 pub const CHUNK_MIN_SIZE: u64 = 200 * 1024 * 1024;
 /// Python 对位 `CHUNK_WORKERS`。
-pub const CHUNK_WORKERS: usize = 4;
+pub const CHUNK_WORKERS: usize = 6;
 /// Python 对位 `CHUNK_SEG_SIZE`。
-pub const CHUNK_SEG_SIZE: u64 = 64 * 1024 * 1024;
+pub const CHUNK_SEG_SIZE: u64 = 16 * 1024 * 1024;
 /// Python 对位 `CHUNK_MAX_SEGS`。
-pub const CHUNK_MAX_SEGS: usize = 256;
+pub const CHUNK_MAX_SEGS: usize = 512;
+/// Python 对位 `CHUNK_MIN_SPLIT`。
+pub const CHUNK_MIN_SPLIT: u64 = 4 * 1024 * 1024;
 /// Python 对位 `MIN_SPEED`/`SPEED_WINDOW`（卡速阈值与观测窗口）。
 pub const MIN_SPEED: f64 = 64.0 * 1024.0;
 pub const SPEED_WINDOW: f64 = 10.0;
+/// 进度节流与均速/相对看门狗参数。
+pub const PROGRESS_INTERVAL: f64 = 0.2;
+pub const SPEED_AVG_WINDOW: f64 = 2.5;
+pub const REL_SPEED_RATIO: f64 = 0.15;
+pub const REL_SPEED_CAP: f64 = 512.0 * 1024.0;
+const META_FLUSH_INTERVAL: f64 = 2.0;
 /// Python 对位 `CHUNK_TIMEOUT`。
 pub const CHUNK_TIMEOUT: u64 = 30;
 
@@ -64,6 +72,9 @@ pub enum DownloadError {
     /// Python 对位 `HttpError`：HTTP 请求/解析失败（重试后仍失败）。
     #[error("{0}")]
     Http(String),
+    /// 不可重试 HTTP/校验错误，直接失败不降级单流。
+    #[error("{0}")]
+    NonRetriable(String),
     /// Python 对位裸 OSError/URLError（未包成 HttpError 的普通失败）。
     #[error("{0}")]
     Net(String),
@@ -125,6 +136,8 @@ pub struct HttpResponse {
     pub status: u16,
     /// 保留原始大小写与重复头（Link 翻页解析需要）。
     pub headers: Vec<(String, String)>,
+    /// 重定向后的最终 URL。
+    pub final_url: Option<String>,
     /// 响应体流（测试注入 `Cursor`/分块 reader；生产为 reqwest 响应体）。
     pub reader: Box<dyn BodyReader>,
 }
@@ -218,8 +231,13 @@ pub struct RealHttp {
 
 impl RealHttp {
     pub fn new() -> Self {
+        Self::with_connect_timeout(DEFAULT_TIMEOUT)
+    }
+
+    pub(crate) fn with_connect_timeout(connect_secs: u64) -> Self {
         let client = reqwest::blocking::Client::builder()
-            .connect_timeout(Duration::from_secs(DEFAULT_TIMEOUT))
+            .connect_timeout(Duration::from_secs(connect_secs.max(1)))
+            .pool_max_idle_per_host(CHUNK_WORKERS + 2)
             .user_agent(USER_AGENT)
             .build()
             .expect("reqwest blocking client 初始化失败（TLS 后端不可用）");
@@ -340,6 +358,7 @@ impl RealHttp {
         }
         let resp = rb.send().map_err(|e| HttpSeamError::Net(format!("{e}")))?;
         let status = resp.status().as_u16();
+        let final_url = Some(resp.url().as_str().to_string());
         let headers: Vec<(String, String)> = resp
             .headers()
             .iter()
@@ -380,6 +399,7 @@ impl RealHttp {
         Ok(HttpResponse {
             status,
             headers,
+            final_url,
             reader: Box::new(PumpReader {
                 rx,
                 leftover: Vec::new(),
@@ -725,6 +745,7 @@ pub struct ClassifiedFile {
 pub struct ChunkLimits {
     pub min_size: u64,
     pub seg_size: u64,
+    pub min_split: u64,
     pub workers: usize,
     pub max_segs: usize,
 }
@@ -734,6 +755,7 @@ impl Default for ChunkLimits {
         Self {
             min_size: CHUNK_MIN_SIZE,
             seg_size: CHUNK_SEG_SIZE,
+            min_split: CHUNK_MIN_SPLIT,
             workers: CHUNK_WORKERS,
             max_segs: CHUNK_MAX_SEGS,
         }
@@ -904,23 +926,38 @@ fn ms_ts_to_iso(ts: Option<&Value>) -> Option<String> {
     chrono::DateTime::from_timestamp(t, 0).map(|dt| dt.format("%Y-%m-%dT%H:%M:%S.000Z").to_string())
 }
 
-/// Python 对位 `_delete_sibling_parts`：删除 dest 同目录下 `dest.part*` 残留。
-fn delete_sibling_parts(dest_path: &Path) {
-    let Some(parent) = dest_path.parent() else {
-        return;
-    };
-    let prefix = format!(
-        "{}.part",
-        dest_path.file_name().unwrap_or_default().to_string_lossy()
-    );
-    if let Ok(rd) = std::fs::read_dir(parent) {
-        for e in rd.flatten() {
-            let name = e.file_name();
-            if name.to_string_lossy().starts_with(&prefix) {
-                delete_quiet(&e.path());
-            }
-        }
+/// 解析 `Content-Range: bytes start-end/total|*`。
+fn parse_content_range(header: &str) -> Option<(u64, u64, Option<u64>)> {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| Regex::new(r"(?i)^\s*bytes\s+(\d+)-(\d+)/(\d+|\*)\s*$").unwrap());
+    let caps = re.captures(header)?;
+    let start: u64 = caps.get(1)?.as_str().parse().ok()?;
+    let end: u64 = caps.get(2)?.as_str().parse().ok()?;
+    if start > end {
+        return None;
     }
+    let total = match caps.get(3)?.as_str() {
+        "*" => None,
+        s => Some(s.parse().ok()?),
+    };
+    Some((start, end, total))
+}
+
+fn chunk_temp_paths(dest_path: &Path) -> (PathBuf, PathBuf) {
+    let s = dest_path.to_string_lossy();
+    (
+        PathBuf::from(format!("{s}.downloading")),
+        PathBuf::from(format!("{s}.downloading.meta")),
+    )
+}
+
+/// 删除分片临时文件（`.downloading` 与 `.downloading.meta`）。
+pub fn delete_chunk_temp(dest_path: &Path) {
+    let (tmp, meta) = chunk_temp_paths(dest_path);
+    let meta_tmp = PathBuf::from(format!("{}.tmp", meta.to_string_lossy()));
+    delete_quiet(&tmp);
+    delete_quiet(&meta);
+    delete_quiet(&meta_tmp);
 }
 
 fn delete_quiet(path: &Path) {
@@ -1220,8 +1257,7 @@ impl Downloader {
         req: &HttpRequest,
         timeout: u64,
     ) -> Result<HttpResponse, HttpSeamError> {
-        self.http
-            .urlopen_total(req, timeout, Duration::from_secs(timeout.max(1)))
+        self.http.urlopen(req, timeout)
     }
 
     /// GET 请求并解析 JSON。Python 对位 `get_json`。
@@ -1593,7 +1629,7 @@ impl Downloader {
     }
 
     /// 磁盘空间预检（Python 对位 `_disk_error`；不足返回错误文案）。
-    fn disk_error(&self, dest_dir: &Path, need: u64) -> Option<String> {
+    pub fn disk_error(&self, dest_dir: &Path, need: u64) -> Option<String> {
         if need == 0 {
             return None;
         }
@@ -1609,6 +1645,53 @@ impl Downloader {
     }
 
     // ── 下载层 ──
+
+    /// 在后台线程发起请求，保留 HttpSeamError（供 401/403/416 精确判定）。
+    #[allow(clippy::too_many_arguments)]
+    fn open_raw_with_cancel(
+        &self,
+        req: &HttpRequest,
+        timeout: u64,
+        total: Duration,
+        cancel: Option<&dyn CancelFlag>,
+        abort: Option<&AtomicBool>,
+        connect_timeout: u64,
+    ) -> Result<Option<Result<HttpResponse, HttpSeamError>>, DownloadError> {
+        let (rtx, rrx) = mpsc::channel();
+        let http = Arc::clone(&self.http);
+        let req2 = req.clone();
+        std::thread::spawn(move || {
+            let _ = rtx.send(http.urlopen_total(&req2, timeout, total));
+        });
+        let deadline =
+            (connect_timeout > 0).then(|| Instant::now() + Duration::from_secs(connect_timeout));
+        loop {
+            match rrx.recv_timeout(Duration::from_millis(200)) {
+                Ok(r) => return Ok(Some(r)),
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if cancelled_now(cancel) {
+                        return Err(DownloadError::Cancelled);
+                    }
+                    if abort.is_some_and(|a| a.load(AtomicOrdering::Relaxed)) {
+                        return Ok(None);
+                    }
+                    if deadline.is_some_and(|d| Instant::now() >= d) {
+                        match rrx.try_recv() {
+                            Ok(r) => return Ok(Some(r)),
+                            Err(_) => {
+                                return Err(DownloadError::Net(format!(
+                                    "建连超时（{connect_timeout}s）"
+                                )));
+                            }
+                        }
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(DownloadError::Net("请求线程异常退出".to_string()));
+                }
+            }
+        }
+    }
 
     /// 单次下载尝试。Python 对位 `_download_once`（Range 续传/从头/416，完成后校验大小）。
     ///
@@ -1638,39 +1721,10 @@ impl Downloader {
             headers,
             body: None,
         };
-        // 发送放后台线程、主线程 200ms 轮询取消（Python cancel watcher 对位）
-        let (rtx, rrx) = mpsc::channel();
-        let http = Arc::clone(&self.http);
-        let req2 = req.clone();
-        let total = download_total_timeout(expected_size);
-        std::thread::spawn(move || {
-            let _ = rtx.send(http.urlopen_total(&req2, timeout, total));
-        });
-        let deadline =
-            (connect_timeout > 0).then(|| Instant::now() + Duration::from_secs(connect_timeout));
-        let send_result = loop {
-            match rrx.recv_timeout(Duration::from_millis(200)) {
-                Ok(r) => break r,
-                Err(mpsc::RecvTimeoutError::Timeout) => {
-                    if cancelled_now(cancel) {
-                        return Err(DownloadError::Cancelled);
-                    }
-                    if deadline.is_some_and(|d| Instant::now() >= d) {
-                        match rrx.try_recv() {
-                            Ok(r) => break r,
-                            Err(_) => {
-                                return Err(DownloadError::Net(format!(
-                                    "建连超时（{connect_timeout}s）"
-                                )));
-                            }
-                        }
-                    }
-                }
-                Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    return Err(DownloadError::Net("请求线程异常退出".to_string()));
-                }
-            }
-        };
+        let total_dur = download_total_timeout(expected_size);
+        let send_result = self
+            .open_raw_with_cancel(&req, timeout, total_dur, cancel, None, connect_timeout)?
+            .expect("abort=None 不返回 None");
         let mut resp = match send_result {
             Ok(r) => r,
             // Python 对位：except HTTPError，416 = Range 超出（本地已 >= 服务器大小）
@@ -1719,7 +1773,7 @@ impl Downloader {
             }
         ));
         let mut downloaded = resumed;
-        let mut last_pct: f64 = -1.0;
+        let mut last_emit: Option<Instant> = None;
         let mut last_report: u64 = 0;
         let mut fp = if append {
             open_append(dest_path)
@@ -1772,15 +1826,16 @@ impl Downloader {
                 }
                 if let Some(cb) = progress_cb {
                     if total > 0 {
-                        let pct = downloaded as f64 / total as f64;
-                        // ≥1% 单文件口径（或已到 100%）
-                        if pct - last_pct >= 0.01 || downloaded >= total {
-                            last_pct = pct;
+                        let should = last_emit
+                            .is_none_or(|t| now.duration_since(t).as_secs_f64() >= PROGRESS_INTERVAL)
+                            || downloaded >= total;
+                        if should {
+                            last_emit = Some(now);
                             cb(&ProgressEvent::Progress {
                                 file: filename.to_string(),
                                 done: downloaded,
                                 total: Some(total),
-                                pct: Some(pct),
+                                pct: Some(downloaded as f64 / total as f64),
                                 idx: None,
                                 count: None,
                                 batch: None,
@@ -1851,8 +1906,7 @@ impl Downloader {
         fail_fast: bool,
     ) -> Result<(), DownloadError> {
         make_parent_dirs(dest_path)?;
-        // 清掉上次中断残留的 .part*（Python 对位 _delete_sibling_parts）
-        delete_sibling_parts(dest_path);
+        delete_chunk_temp(dest_path);
         if cancelled_now(cancel) {
             return Err(DownloadError::Cancelled);
         }
@@ -1940,25 +1994,116 @@ impl Downloader {
 
     // ── 分片下载 ──
 
-    /// 把文件切成大小均等的段。Python 对位 `_make_chunk_ranges`（size=0 防御性返回空表）。
-    fn make_chunk_ranges(size: u64, seg_size: u64, max_segs: usize) -> Vec<(u64, u64, usize)> {
-        let segs = size.div_ceil(seg_size).min(max_segs as u64);
-        if segs == 0 {
-            return Vec::new();
-        }
-        let seg_len = size.div_ceil(segs);
-        let mut ranges = Vec::new();
-        for i in 0..segs {
-            let s = i * seg_len;
-            let e = (s + seg_len).min(size);
-            if e > s {
-                ranges.push((s, e, i as usize));
+    /// 首段 Range 探测：验证 206、缓存重定向后直链与 ETag。
+    #[allow(clippy::too_many_arguments)]
+    fn probe_chunk_source(
+        &self,
+        url: &str,
+        expected_size: u64,
+        cancel: Option<&dyn CancelFlag>,
+        filename: &str,
+        timeout: u64,
+        connect_timeout: u64,
+        retries: u32,
+    ) -> Result<(String, String), DownloadError> {
+        let mut last_err: Option<DownloadError> = None;
+        for attempt in 1..=retries {
+            if cancelled_now(cancel) {
+                return Err(DownloadError::Cancelled);
+            }
+            let mut headers = base_headers();
+            headers.push(("Range".to_string(), "bytes=0-0".to_string()));
+            let req = HttpRequest {
+                url: url.to_string(),
+                method: "GET".to_string(),
+                headers,
+                body: None,
+            };
+            let res = self.open_raw_with_cancel(
+                &req,
+                timeout,
+                Duration::from_secs(timeout.max(1)),
+                cancel,
+                None,
+                connect_timeout,
+            )?;
+            let send_res = res.expect("abort=None 不返回 None");
+            match send_res {
+                Ok(mut resp) => {
+                    if resp.status == 200 {
+                        return Err(DownloadError::ChunkedFallback);
+                    }
+                    if resp.status == 416 {
+                        return Err(DownloadError::NonRetriable(format!(
+                            "分片探测失败: {filename}（416，文件树大小与服务器不符）"
+                        )));
+                    }
+                    if !retriable_http(resp.status) {
+                        return Err(DownloadError::NonRetriable(format!(
+                            "下载失败: {filename}（HTTP {}）",
+                            resp.status
+                        )));
+                    }
+                    if resp.status != 206 {
+                        if resp.status == 408 || resp.status == 429 || resp.status >= 500 {
+                            last_err = Some(DownloadError::Http(format!("HTTP {}", resp.status)));
+                        } else {
+                            return Err(DownloadError::ChunkedFallback);
+                        }
+                    } else {
+                        let cr = resp
+                            .header("content-range")
+                            .and_then(parse_content_range);
+                        if let Some((_, _, Some(total))) = cr
+                            && total != expected_size
+                        {
+                            return Err(DownloadError::NonRetriable(format!(
+                                "分片探测失败: {filename}（远端大小 {total}，预期 {expected_size}）"
+                            )));
+                        }
+                        if cr.is_none_or(|(s, _, _)| s != 0) {
+                            return Err(DownloadError::ChunkedFallback);
+                        }
+                        let _ = resp.read_body_cancellable(
+                            cancel.unwrap_or(&AtomicCancel::new()),
+                        );
+                        let direct_url = resp.final_url.clone().unwrap_or_else(|| url.to_string());
+                        let etag = resp
+                            .header("etag")
+                            .or_else(|| resp.header("last-modified"))
+                            .unwrap_or("")
+                            .to_string();
+                        return Ok((direct_url, etag));
+                    }
+                }
+                Err(HttpSeamError::Http { code: 416, .. }) => {
+                    return Err(DownloadError::NonRetriable(format!(
+                        "分片探测失败: {filename}（416，文件树大小与服务器不符）"
+                    )));
+                }
+                Err(HttpSeamError::Http { code, .. }) if !retriable_http(code) => {
+                    return Err(DownloadError::NonRetriable(format!(
+                        "下载失败: {filename}（HTTP {code}）"
+                    )));
+                }
+                Err(e) => {
+                    if cancelled_now(cancel) {
+                        return Err(DownloadError::Cancelled);
+                    }
+                    last_err = Some(seam_to_dl(e));
+                }
+            }
+            if attempt < retries {
+                self.sleep(cancel, f64::from(attempt))?;
             }
         }
-        ranges
+        Err(DownloadError::Http(format!(
+            "分片探测失败: {filename}（{}）",
+            last_err.map(|e| e.to_string()).unwrap_or_default()
+        )))
     }
 
-    /// 单文件多连接分片下载：段级断点续传 + 失败降级单流。Python 对位 `_download_file_chunked`。
+    /// 单文件多连接分片下载：首段探测、偏移直写、动态切分与单段重试。
     #[allow(clippy::too_many_arguments)]
     fn download_file_chunked(
         &self,
@@ -1970,6 +2115,7 @@ impl Downloader {
         cancel: Option<&dyn CancelFlag>,
         expected_size: u64,
         timeout: u64,
+        fail_fast: bool,
     ) -> Result<(), DownloadError> {
         let lim = self.chunk_limits;
         make_parent_dirs(dest_path)?;
@@ -1977,428 +2123,392 @@ impl Downloader {
             return Err(DownloadError::Http(format!("分片条件不足: {filename}")));
         }
 
-        let ranges = Self::make_chunk_ranges(expected_size, lim.seg_size, lim.max_segs);
-        let part_paths: Vec<PathBuf> = ranges
-            .iter()
-            .map(|(_, _, i)| PathBuf::from(format!("{}.part{i}", dest_path.to_string_lossy())))
-            .collect();
-        log(&format!(
-            "  分片下载: {filename}（{}，{} 段/{} 连接）",
-            eng_utils::fmt_size(expected_size as f64),
-            ranges.len(),
-            lim.workers
-        ));
+        let (tmp_path, meta_path) = chunk_temp_paths(dest_path);
+        let split_min = lim.min_split.min((lim.seg_size / 2).max(1));
+        let n_workers = lim
+            .workers
+            .min(expected_size.div_ceil(split_min).max(1) as usize);
+        let connect_timeout = if fail_fast { FAIL_FAST_CONNECT_TIMEOUT } else { 0 };
+        let probe_retries = if fail_fast { 1 } else { DEFAULT_RETRIES };
+        let seg_retries = if fail_fast { 2 } else { DEFAULT_RETRIES };
 
-        let outer_tries = 2;
-        let mut last_err: Option<DownloadError> = None;
-        let mut outer = 1;
-        'outer: while outer <= outer_tries {
-            // Python 对位：abort = Event()；progress 初值 = 现有分段大小之和
-            let abort = Arc::new(AtomicBool::new(false));
-            let initial: u64 = part_paths.iter().map(|p| file_size_or(p, 0)).sum();
-            let progress = Arc::new(ChunkProgress::new(expected_size, initial));
+        let mut scheduler: Option<SegmentScheduler> = None;
+        let etag_ref = Mutex::new(String::new());
+        let meta_lock = Mutex::new(None::<Instant>);
 
-            let (tx, rx) = mpsc::channel::<Result<(), DownloadError>>();
+        let flush_meta = |sched: &SegmentScheduler, force: bool| {
+            let now = Instant::now();
+            let mut last = meta_lock.lock().unwrap_or_else(|e| e.into_inner());
+            if !force && last.is_some_and(|t| now.duration_since(t).as_secs_f64() < META_FLUSH_INTERVAL) {
+                return;
+            }
+            *last = Some(now);
+            let etag = etag_ref.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            save_chunk_meta(&meta_path, expected_size, &etag, sched.snapshot());
+        };
+
+        let attempt: Result<(), DownloadError> = (|| {
+            let (direct_url, etag) = self.probe_chunk_source(
+                url,
+                expected_size,
+                cancel,
+                filename,
+                timeout,
+                connect_timeout,
+                probe_retries,
+            )?;
+            *etag_ref.lock().unwrap_or_else(|e| e.into_inner()) = etag.clone();
+            let url_state = Mutex::new((direct_url, false));
+
+            let segs = match load_chunk_meta(&meta_path, &tmp_path, expected_size, &etag) {
+                Some(s) => s,
+                None => {
+                    let f = open_write(&tmp_path)
+                        .map_err(|e| DownloadError::Net(format!("创建临时文件失败: {e}")))?;
+                    f.set_len(expected_size)
+                        .map_err(|e| DownloadError::Net(format!("预分配临时文件失败: {e}")))?;
+                    drop(f);
+                    let init = init_chunk_segments(expected_size, lim.seg_size, lim.max_segs);
+                    let snap: Vec<[u64; 3]> =
+                        init.iter().map(|s| [s.start, s.end, s.committed]).collect();
+                    save_chunk_meta(&meta_path, expected_size, &etag, snap);
+                    init
+                }
+            };
+            let seg_count = segs.len();
+            let sched = SegmentScheduler::new(segs, split_min);
+            let tracker = ProgressTracker::new(expected_size, sched.total_done());
+            scheduler = Some(sched.clone());
+
+            log(&format!(
+                "  分片下载: {filename}（{}，{seg_count} 段/{n_workers} 连接）",
+                eng_utils::fmt_size(expected_size as f64)
+            ));
+
+            let abort = AtomicBool::new(false);
+            let first_err: Mutex<Option<DownloadError>> = Mutex::new(None);
+            let record_fatal = |exc: DownloadError| {
+                let mut g = first_err.lock().unwrap_or_else(|e| e.into_inner());
+                if g.is_none() {
+                    *g = Some(exc);
+                }
+                abort.store(true, AtomicOrdering::Relaxed);
+            };
+
+            let refresh_url = |failed_url: &str| -> Result<String, DownloadError> {
+                let mut st = url_state.lock().unwrap_or_else(|e| e.into_inner());
+                if st.0 != failed_url {
+                    return Ok(st.0.clone());
+                }
+                if st.1 {
+                    return Err(DownloadError::NonRetriable(format!(
+                        "下载失败: {filename}（直链刷新后仍被拒绝）"
+                    )));
+                }
+                st.1 = true;
+                let (new_url, new_etag) = self.probe_chunk_source(
+                    url,
+                    expected_size,
+                    cancel,
+                    filename,
+                    timeout,
+                    connect_timeout,
+                    probe_retries,
+                )?;
+                let mut cur_etag = etag_ref.lock().unwrap_or_else(|e| e.into_inner());
+                if !cur_etag.is_empty() && !new_etag.is_empty() && new_etag != *cur_etag {
+                    return Err(DownloadError::NonRetriable(format!(
+                        "分片校验失败: {filename}（远端文件已变更）"
+                    )));
+                }
+                if cur_etag.is_empty() {
+                    *cur_etag = new_etag;
+                }
+                st.0 = new_url.clone();
+                Ok(new_url)
+            };
+
+            let combined_cancel = CombinedCancel { cancel, abort: &abort };
             std::thread::scope(|s| {
-                let next_idx = Arc::new(AtomicUsize::new(0));
-                let ranges_ref: &[(u64, u64, usize)] = &ranges;
-                let parts_ref: &[PathBuf] = &part_paths;
-                for _ in 0..lim.workers {
-                    let tx = tx.clone();
-                    let next_idx = Arc::clone(&next_idx);
-                    let abort = Arc::clone(&abort);
-                    let progress = Arc::clone(&progress);
-                    s.spawn(move || {
-                        loop {
-                            let i = next_idx.fetch_add(1, AtomicOrdering::Relaxed);
-                            if i >= ranges_ref.len() {
-                                break;
+                for _ in 0..n_workers {
+                    s.spawn(|| {
+                        while !abort.load(AtomicOrdering::Relaxed) {
+                            if cancelled_now(cancel) {
+                                record_fatal(DownloadError::Cancelled);
+                                return;
                             }
-                            let (seg_s, seg_e, idx) = ranges_ref[i];
-                            let r = self.chunk_worker(
-                                url,
-                                filename,
-                                seg_s,
-                                seg_e,
-                                idx,
-                                &parts_ref[idx],
-                                &progress,
-                                progress_cb,
-                                cancel,
-                                &abort,
-                                expected_size,
+                            let Some(seg_id) = sched.acquire() else {
+                                return;
+                            };
+                            let req_url = url_state.lock().unwrap_or_else(|e| e.into_inner()).0.clone();
+                            let (req_start, req_end) = sched.request_offset(seg_id);
+                            if req_start >= req_end {
+                                sched.finish(seg_id);
+                                continue;
+                            }
+                            let mut headers = base_headers();
+                            headers.push((
+                                "Range".to_string(),
+                                format!("bytes={req_start}-{}", req_end - 1),
+                            ));
+                            let req = HttpRequest {
+                                url: req_url.clone(),
+                                method: "GET".to_string(),
+                                headers,
+                                body: None,
+                            };
+                            let open_res = self.open_raw_with_cancel(
+                                &req,
                                 timeout,
+                                download_total_timeout(req_end - req_start),
+                                cancel,
+                                Some(&abort),
+                                connect_timeout,
                             );
-                            if r.is_err() {
-                                abort.store(true, AtomicOrdering::Relaxed);
+                            let seg_res: Result<bool, DownloadError> = (|| {
+                                let Some(raw_res) = open_res? else {
+                                    return Ok(false);
+                                };
+                                let mut resp = match raw_res {
+                                    Ok(r) => r,
+                                    Err(HttpSeamError::Http { code: 401 | 403, .. })
+                                        if req_url != url =>
+                                    {
+                                        refresh_url(&req_url)?;
+                                        sched.reset_pending(seg_id);
+                                        return Ok(true);
+                                    }
+                                    Err(HttpSeamError::Http { code: 416, .. }) => {
+                                        return Err(DownloadError::NonRetriable(format!(
+                                            "分片下载失败: {filename}（416，文件树大小与服务器不符）"
+                                        )));
+                                    }
+                                    Err(HttpSeamError::Http { code, .. })
+                                        if !retriable_http(code) =>
+                                    {
+                                        return Err(DownloadError::NonRetriable(format!(
+                                            "下载失败: {filename}（HTTP {code}）"
+                                        )));
+                                    }
+                                    Err(e) => return Err(seam_to_dl(e)),
+                                };
+                                if resp.status == 200 {
+                                    return Err(DownloadError::ChunkedFallback);
+                                }
+                                if resp.status != 206 {
+                                    return Err(DownloadError::Http(format!("HTTP {}", resp.status)));
+                                }
+                                let cr = resp
+                                    .header("content-range")
+                                    .and_then(parse_content_range);
+                                if let Some((_, _, Some(total))) = cr
+                                    && total != expected_size
+                                {
+                                    return Err(DownloadError::NonRetriable(format!(
+                                        "分片校验失败: {filename}（远端大小 {total}，预期 {expected_size}）"
+                                    )));
+                                }
+                                if cr.is_none_or(|(st, _, _)| st != req_start) {
+                                    return Err(DownloadError::ChunkedFallback);
+                                }
+                                let mut fp = open_part_rw(&tmp_path).map_err(io_to_net)?;
+                                let mut buf = vec![0u8; DOWNLOAD_CHUNK];
+                                let mut speed_t0: Option<Instant> = None;
+                                let mut speed_n0: u64 = 0;
+                                let mut seg_read: u64 = 0;
+                                let mut seg_speed: f64 = 0.0;
+                                loop {
+                                    if abort.load(AtomicOrdering::Relaxed) {
+                                        return Ok(false);
+                                    }
+                                    if cancelled_now(cancel) {
+                                        return Err(DownloadError::Cancelled);
+                                    }
+                                    let n = resp
+                                        .read_into_cancellable(&mut buf, Some(&combined_cancel))
+                                        .map_err(|e| {
+                                            if cancelled_now(cancel) {
+                                                DownloadError::Cancelled
+                                            } else {
+                                                io_to_net(e)
+                                            }
+                                        })?;
+                                    if n == 0 {
+                                        break;
+                                    }
+                                    let (pos, take) = sched.claim_write(seg_id, n as u64, seg_speed);
+                                    if take == 0 {
+                                        break;
+                                    }
+                                    let write_res = fp
+                                        .seek(SeekFrom::Start(pos))
+                                        .and_then(|_| fp.write_all(&buf[..take as usize]));
+                                    if let Err(e) = write_res {
+                                        sched.rollback_claim(seg_id, take);
+                                        return Err(io_to_net(e));
+                                    }
+                                    sched.commit_write(seg_id, take);
+                                    seg_read += take;
+                                    if let Some((done_val, spd_val)) = tracker.add(take)
+                                        && let Some(cb) = progress_cb
+                                    {
+                                        cb(&ProgressEvent::Progress {
+                                            file: filename.to_string(),
+                                            done: done_val,
+                                            total: Some(expected_size),
+                                            pct: Some(done_val as f64 / expected_size as f64),
+                                            idx: None,
+                                            count: None,
+                                            batch: None,
+                                            speed: spd_val,
+                                        });
+                                    }
+                                    flush_meta(&sched, false);
+                                    if sched.is_seg_done(seg_id) {
+                                        break;
+                                    }
+                                    let now = Instant::now();
+                                    match speed_t0 {
+                                        None => speed_t0 = Some(now),
+                                        Some(t0) => {
+                                            let dt = now.duration_since(t0).as_secs_f64();
+                                            if dt >= SPEED_WINDOW {
+                                                seg_speed = (seg_read - speed_n0) as f64 / dt;
+                                                speed_t0 = Some(now);
+                                                speed_n0 = seg_read;
+                                                if fail_fast || sched.retries_of(seg_id) + 1 < seg_retries {
+                                                    let avg_other = sched.other_avg_speed(seg_id);
+                                                    let rel_limit = (avg_other * REL_SPEED_RATIO).min(REL_SPEED_CAP);
+                                                    if seg_speed < MIN_SPEED || (avg_other > 0.0 && seg_speed < rel_limit) {
+                                                        return Err(DownloadError::SegmentIncomplete(format!(
+                                                            "速度过低 {}/s",
+                                                            eng_utils::fmt_size(seg_speed)
+                                                        )));
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                if !sched.is_seg_done(seg_id) {
+                                    return Err(DownloadError::SegmentIncomplete("连接提前关闭".to_string()));
+                                }
+                                sched.finish(seg_id);
+                                flush_meta(&sched, true);
+                                Ok(true)
+                            })();
+                            match seg_res {
+                                Ok(_) => {}
+                                Err(e @ (DownloadError::Cancelled
+                                | DownloadError::ChunkedFallback
+                                | DownloadError::NonRetriable(_))) => {
+                                    record_fatal(e);
+                                    return;
+                                }
+                                Err(e) => {
+                                    if cancelled_now(cancel) {
+                                        record_fatal(DownloadError::Cancelled);
+                                        return;
+                                    }
+                                    if abort.load(AtomicOrdering::Relaxed) {
+                                        return;
+                                    }
+                                    if !retriable(&e) {
+                                        record_fatal(DownloadError::NonRetriable(format!(
+                                            "下载失败: {filename}\n原因: {e}"
+                                        )));
+                                        return;
+                                    }
+                                    let (ok_retry, retries) = sched.requeue(seg_id, seg_retries);
+                                    flush_meta(&sched, true);
+                                    if !ok_retry {
+                                        let (st, en) = sched.bounds(seg_id);
+                                        record_fatal(DownloadError::Http(format!(
+                                            "分片下载失败: {filename}（段 {st}-{en}: {e}）"
+                                        )));
+                                        return;
+                                    }
+                                    if let Err(ce) = self.sleep(cancel, f64::from(retries)) {
+                                        record_fatal(ce);
+                                        return;
+                                    }
+                                }
                             }
-                            let _ = tx.send(r);
                         }
                     });
                 }
             });
-            drop(tx);
-            // 通道保序 = 完成序：首个 Err 对位 as_completed 首个异常
-            let mut first_err: Option<DownloadError> = None;
-            for r in rx {
-                if first_err.is_none()
-                    && let Err(e) = r
-                {
-                    first_err = Some(e);
-                }
-            }
 
-            match first_err {
-                // Python 对位：except (ChunkedFallback, DownloadCancelled): _delete_parts; raise
-                Some(e @ (DownloadError::ChunkedFallback | DownloadError::Cancelled)) => {
-                    delete_parts(&part_paths);
-                    return Err(e);
-                }
-                Some(e) => {
-                    last_err = Some(e.clone());
-                    // Python 对位：非可重试错误 break 外层，立即降级单流
-                    if !retriable(&e) {
-                        break 'outer;
-                    }
-                }
-                None => {
-                    // 段校验 + 合并（失败计入 last_err 走外层重试）
-                    match Self::verify_and_merge_parts(
-                        dest_path,
-                        filename,
-                        &ranges,
-                        &part_paths,
-                        expected_size,
-                        cancel,
-                    ) {
-                        Ok(()) => {
-                            if let Some(cb) = progress_cb {
-                                cb(&ProgressEvent::FileDone {
-                                    file: filename.to_string(),
-                                    size: expected_size,
-                                    idx: None,
-                                    count: None,
-                                    batch: None,
-                                });
-                            }
-                            log(&format!(
-                                "  分片下载完成: {filename}（{}）",
-                                eng_utils::fmt_size(expected_size as f64)
-                            ));
-                            return Ok(());
-                        }
-                        Err(e) => {
-                            // Python 对位：非可重试错误跳过保留进度重试，直接降级单流
-                            if !retriable(&e) {
-                                break 'outer;
-                            }
-                            last_err = Some(e);
-                        }
-                    }
-                }
+            if let Some(e) = first_err.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                return Err(e);
             }
-            if outer < outer_tries {
-                let tries_left = outer_tries - 1;
-                let err = last_err.as_ref().expect("进入重试必有错误");
-                log(&format!(
-                    "  分片失败，保留进度重试（{outer}/{tries_left}）: {err}"
-                ));
-                self.sleep(cancel, f64::from(outer))?;
+            if !sched.all_done() || file_size_or(&tmp_path, 0) != expected_size {
+                return Err(DownloadError::Http(format!("分片校验失败: {filename}")));
             }
-            outer += 1;
-        }
-
-        log(&format!(
-            "  分片多次失败（{}），降级单流: {filename}",
-            last_err
-                .as_ref()
-                .map(ToString::to_string)
-                .unwrap_or_default()
-        ));
-        // Python 对位：try: merge + _download_file finally: _delete_parts
-        let result = match merge_prefix_into_dest(dest_path, &ranges, &part_paths) {
-            Err(e) => Err(DownloadError::Net(format!("合并前缀段失败: {e}"))),
-            Ok(()) => self.download_file(
-                url,
-                dest_path,
-                filename,
-                log,
-                progress_cb,
-                cancel,
-                expected_size,
-                timeout,
-                false,
-            ),
-        };
-        delete_parts(&part_paths);
-        result
-    }
-
-    /// 段校验 → 合并到 `.merging` → 校验 → 原子替换到 dest → 清理 `.part*`。
-    fn verify_and_merge_parts(
-        dest_path: &Path,
-        filename: &str,
-        ranges: &[(u64, u64, usize)],
-        part_paths: &[PathBuf],
-        expected_size: u64,
-        cancel: Option<&dyn CancelFlag>,
-    ) -> Result<(), DownloadError> {
-        for (s, e, i) in ranges {
-            if cancelled_now(cancel) {
-                return Err(DownloadError::Cancelled);
+            fs::rename(eng_utils::to_long_path(&tmp_path), eng_utils::to_long_path(dest_path))
+                .map_err(io_to_net)?;
+            delete_quiet(&meta_path);
+            delete_quiet(&PathBuf::from(format!("{}.tmp", meta_path.to_string_lossy())));
+            if let Some(cb) = progress_cb {
+                cb(&ProgressEvent::FileDone {
+                    file: filename.to_string(),
+                    size: expected_size,
+                    idx: None,
+                    count: None,
+                    batch: None,
+                });
             }
-            let actual = if eng_utils::path_exists(&part_paths[*i]) {
-                file_size_or(&part_paths[*i], 0) as i64
-            } else {
-                -1
-            };
-            let expected = (*e - *s) as i64;
-            if actual != expected {
-                return Err(DownloadError::Http(format!(
-                    "分片校验失败: {filename}（段 {i} 本地 {actual}，预期 {expected}）"
-                )));
-            }
-        }
-        let tmp_merge = PathBuf::from(format!("{}.merging", dest_path.to_string_lossy()));
-        let merge_res: Result<(), DownloadError> = (|| {
-            let mut out = open_write(&tmp_merge).map_err(io_to_net)?;
-            for (_, _, i) in ranges {
-                if cancelled_now(cancel) {
-                    return Err(DownloadError::Cancelled);
-                }
-                let mut pin =
-                    fs::File::open(eng_utils::to_long_path(&part_paths[*i])).map_err(io_to_net)?;
-                std::io::copy(&mut pin, &mut out).map_err(io_to_net)?;
-            }
-            drop(out);
-            let final_size = file_size_or(&tmp_merge, 0);
-            if final_size != expected_size {
-                return Err(DownloadError::Http(format!(
-                    "分片校验失败: {filename}（本地 {final_size}，预期 {expected_size}）"
-                )));
-            }
-            fs::rename(
-                eng_utils::to_long_path(&tmp_merge),
-                eng_utils::to_long_path(dest_path),
-            )
-            .map_err(io_to_net)?;
+            log(&format!(
+                "  分片下载完成: {filename}（{}）",
+                eng_utils::fmt_size(expected_size as f64)
+            ));
             Ok(())
         })();
-        if let Err(e) = merge_res {
-            delete_quiet(&tmp_merge);
-            return Err(e);
-        }
-        delete_parts(part_paths);
-        Ok(())
-    }
 
-    /// 单段下载 worker（含段内重试）。Python 对位 `_download_file_chunked.worker`
-    ///（Cancelled/ChunkedFallback/416-Http 立即上抛；其余段内重试）。
-    #[allow(clippy::too_many_arguments)]
-    fn chunk_worker(
-        &self,
-        url: &str,
-        filename: &str,
-        start: u64,
-        end: u64,
-        idx: usize,
-        part_path: &Path,
-        progress: &ChunkProgress,
-        progress_cb: Option<&ProgressFn>,
-        cancel: Option<&dyn CancelFlag>,
-        abort: &AtomicBool,
-        expected_size: u64,
-        timeout: u64,
-    ) -> Result<(), DownloadError> {
-        let seg_bytes = end - start;
-        let mut last_err: Option<String> = None;
-        for attempt in 1..=DEFAULT_RETRIES {
-            if cancelled_now(cancel) {
-                return Err(DownloadError::Cancelled);
+        let err = match attempt {
+            Ok(()) => return Ok(()),
+            Err(e @ (DownloadError::Cancelled
+            | DownloadError::ChunkedFallback
+            | DownloadError::NonRetriable(_))) => {
+                delete_chunk_temp(dest_path);
+                return Err(e);
             }
-            if abort.load(AtomicOrdering::Relaxed) {
-                return Ok(());
-            }
-            let mut existing = file_size_or(part_path, 0);
-            if existing > seg_bytes {
-                delete_quiet(part_path);
-                existing = 0;
-            }
-            if existing >= seg_bytes {
-                return Ok(()); // 段已完整，跳过
-            }
-            let attempt_result: Result<(), DownloadError> = (|| {
-                let mut wfd = open_part_rw(part_path).map_err(io_to_net)?;
-                let inner: Result<(), DownloadError> = (|| {
-                    if existing > 0 {
-                        wfd.seek(SeekFrom::Start(existing)).map_err(io_to_net)?;
-                    }
-                    let mut written = existing;
-                    let mut headers = base_headers();
-                    headers.push((
-                        "Range".to_string(),
-                        format!("bytes={}-{}", start + existing, end - 1),
-                    ));
-                    let req = HttpRequest {
-                        url: url.to_string(),
-                        method: "GET".to_string(),
-                        headers,
-                        body: None,
-                    };
-                    // Python 对位：urlopen 放后台线程，主 worker 每 0.2s 轮询取消/中止
-                    let (rtx, rrx) = mpsc::channel();
-                    let http = Arc::clone(&self.http);
-                    let req2 = req.clone();
-                    let total = download_total_timeout(seg_bytes);
-                    std::thread::spawn(move || {
-                        let r = http.urlopen_total(&req2, timeout, total);
-                        let _ = rtx.send(r);
-                    });
-                    let open_result: Result<HttpResponse, DownloadError> = loop {
-                        match rrx.recv_timeout(Duration::from_millis(200)) {
-                            Ok(Ok(r)) => break Ok(r),
-                            Ok(Err(HttpSeamError::Http { code: 416, .. })) => {
-                                // Python 对位：段 416 → 转 HttpError 上抛（不走段内重试）
-                                break Err(DownloadError::Http(format!(
-                                    "分片下载失败: {filename}（段 {idx} 返回 416，文件树大小与服务器不符）"
-                                )));
-                            }
-                            // Python 对位：非 416 4xx（除 408/429）_retriable=false → 立即上抛
-                            Ok(Err(HttpSeamError::Http { code, .. }))
-                                if (400..500).contains(&code) && code != 408 && code != 429 =>
-                            {
-                                break Err(DownloadError::Http(format!(
-                                    "分片下载失败: {filename}（段 {idx}: HTTP {code}）"
-                                )));
-                            }
-                            // 其余（5xx/网络）：可重试，段内重试
-                            Ok(Err(e)) => break Err(DownloadError::Net(e.to_string())),
-                            Err(mpsc::RecvTimeoutError::Timeout) => {
-                                if cancelled_now(cancel) {
-                                    return Err(DownloadError::Cancelled);
-                                }
-                                if abort.load(AtomicOrdering::Relaxed) {
-                                    return Ok(());
-                                }
-                            }
-                            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                                break Err(DownloadError::Net("urlopen 线程异常退出".to_string()));
-                            }
-                        }
-                    };
-                    let mut resp = open_result?;
-                    // Python 对位：if getattr(resp, "status", 200) == 200: raise ChunkedFallback()
-                    if resp.status == 200 {
-                        return Err(DownloadError::ChunkedFallback);
-                    }
-                    // 速度窗口：首块数据到达后才起算（Python 对位）
-                    let mut speed_t0: Option<Instant> = None;
-                    let mut speed_n0 = written;
-                    let mut buf = vec![0u8; DOWNLOAD_CHUNK];
-                    struct CombinedCancel<'a> {
-                        cancel: Option<&'a dyn CancelFlag>,
-                        abort: &'a AtomicBool,
-                    }
-                    impl CancelFlag for CombinedCancel<'_> {
-                        fn is_cancelled(&self) -> bool {
-                            self.abort.load(AtomicOrdering::Relaxed)
-                                || self.cancel.is_some_and(|c| c.is_cancelled())
-                        }
-                        fn cancel(&self) {
-                            self.abort.store(true, AtomicOrdering::Relaxed);
-                        }
-                    }
-                    let combined = CombinedCancel { cancel, abort };
-                    while written < seg_bytes {
-                        if abort.load(AtomicOrdering::Relaxed) {
-                            return Ok(());
-                        }
-                        if cancelled_now(cancel) {
-                            return Err(DownloadError::Cancelled);
-                        }
-                        let want = (DOWNLOAD_CHUNK as u64).min(seg_bytes - written) as usize;
-                        let n = resp
-                            .read_into_cancellable(&mut buf[..want], Some(&combined))
-                            .map_err(|e| {
-                                if cancelled_now(cancel) {
-                                    DownloadError::Cancelled
-                                } else {
-                                    io_to_net(e)
-                                }
-                            })?;
-                        if n == 0 {
-                            return Err(DownloadError::SegmentIncomplete(
-                                "连接提前关闭".to_string(),
-                            ));
-                        }
-                        wfd.write_all(&buf[..n]).map_err(io_to_net)?;
-                        written += n as u64;
-                        let now = Instant::now();
-                        match speed_t0 {
-                            None => speed_t0 = Some(now),
-                            Some(t0) => {
-                                let dt = now.duration_since(t0).as_secs_f64();
-                                if dt >= SPEED_WINDOW {
-                                    let speed = (written - speed_n0) as f64 / dt;
-                                    if speed < MIN_SPEED
-                                        && attempt < DEFAULT_RETRIES
-                                        && written < seg_bytes
-                                    {
-                                        return Err(DownloadError::SegmentIncomplete(format!(
-                                            "速度过低 {}/s",
-                                            eng_utils::fmt_size(speed)
-                                        )));
-                                    }
-                                    speed_t0 = Some(now);
-                                    speed_n0 = written;
-                                }
-                            }
-                        }
-                        let (report, done) = progress.add(n as u64);
-                        if report && let Some(cb) = progress_cb {
-                            cb(&ProgressEvent::Progress {
-                                file: filename.to_string(),
-                                done,
-                                total: Some(expected_size),
-                                pct: Some(done as f64 / expected_size as f64),
-                                idx: None,
-                                count: None,
-                                batch: None,
-                                speed: None,
-                            });
-                        }
-                    }
-                    Ok(())
-                })();
-                drop(wfd); // Python 对位：finally: os.close(wfd)
-                inner
-            })();
-            match attempt_result {
-                Ok(()) => return Ok(()),
-                Err(
-                    e @ (DownloadError::Cancelled
-                    | DownloadError::ChunkedFallback
-                    | DownloadError::Http(_)),
-                ) => return Err(e),
-                Err(e) => {
-                    if cancelled_now(cancel) {
-                        return Err(DownloadError::Cancelled);
-                    }
-                    // Python 对位：非可重试错误直接上抛
-                    if !retriable(&e) {
-                        return Err(e);
-                    }
-                    last_err = Some(e.to_string());
+            Err(e) => {
+                if let Some(ref sched) = scheduler {
+                    flush_meta(sched, true);
                 }
+                if fail_fast {
+                    return Err(e);
+                }
+                e
             }
-            if attempt < DEFAULT_RETRIES {
-                self.sleep(cancel, f64::from(attempt))?;
+        };
+
+        log(&format!("  分片多次失败（{err}），降级单流: {filename}"));
+        if let Some(ref sched) = scheduler
+            && eng_utils::path_exists(&tmp_path)
+        {
+            let prefix = sched.prefix_done_end();
+            if prefix > 0
+                && let Ok(fh) = open_part_rw(&tmp_path)
+            {
+                let _ = fh.set_len(prefix);
+                drop(fh);
+                let _ = fs::rename(eng_utils::to_long_path(&tmp_path), eng_utils::to_long_path(dest_path));
             }
         }
-        Err(DownloadError::Http(format!(
-            "分片下载失败: {filename}（段 {idx}: {}）",
-            last_err.unwrap_or_default()
-        )))
+        delete_chunk_temp(dest_path);
+        self.download_file(
+            url,
+            dest_path,
+            filename,
+            log,
+            progress_cb,
+            cancel,
+            expected_size,
+            timeout,
+            false,
+        )
     }
 
     // ── 条目编排 ──
@@ -2429,10 +2539,7 @@ impl Downloader {
         });
     }
 
-    /// 逐条目下载。Python 对位 `_download_entries`：非并发逐个（大文件分片多连接）；
-    /// 并发错峰 1s 单流 + 总字节进度聚合。
-    ///
-    /// fail_fast：每个文件只试一次、失败即计入 failed，由调用方换源重试。
+    /// 逐条目下载。Python 对位 `_download_entries`。
     #[allow(clippy::too_many_arguments)]
     fn download_entries(
         &self,
@@ -2442,7 +2549,6 @@ impl Downloader {
         progress_cb: Option<&ProgressFn>,
         cancel: Option<&dyn CancelFlag>,
         cleanup_on_cancel: bool,
-        concurrent: bool,
         fail_fast: bool,
     ) -> DownloadResult {
         let lim = self.chunk_limits;
@@ -2451,284 +2557,157 @@ impl Downloader {
         let mut failed: Vec<FailedEntry> = Vec::new();
         let mut cancelled = false;
 
-        if !concurrent {
-            let count = entries.len();
-            let batch_total: u64 = entries.iter().map(|e| e.size).sum();
-            let mut batch_done: u64 = 0;
-            for (i, ent) in entries.iter().enumerate() {
-                let idx = i + 1; // Python enumerate(entries, 1)
-                if cancelled_now(cancel) {
-                    cancelled = true;
-                    Self::on_cancel(&partial_files, cleanup_dir, cleanup_on_cancel, log);
-                    break;
-                }
-                // Python 对位：file_cb（display/idx 缺省参数绑定 + {**ev, file, idx, count}）
-                let file_cb: ProgressFn = {
-                    let display = ent.display.clone();
-                    let outer = progress_cb.map(|p| Arc::clone(p));
-                    let exp = ent.size;
-                    let base = batch_done;
-                    let speed_state = Arc::new(Mutex::new((None::<Instant>, 0u64)));
-                    Arc::new(move |ev: &ProgressEvent| {
-                        let Some(cb) = &outer else { return };
-                        let done = base
-                            + match ev {
-                                ProgressEvent::Progress { done, .. } => *done,
-                                ProgressEvent::FileDone { size, .. }
-                                | ProgressEvent::FileSkip { size, .. } => {
-                                    if *size > 0 {
-                                        *size
-                                    } else {
-                                        exp
-                                    }
-                                }
-                                ProgressEvent::FileStart { .. } => 0,
-                            };
-                        let speed = match ev {
+        let count = entries.len();
+        let batch_total: u64 = entries.iter().map(|e| e.size).sum();
+        let mut batch_done: u64 = 0;
+        for (i, ent) in entries.iter().enumerate() {
+            let idx = i + 1;
+            if cancelled_now(cancel) {
+                cancelled = true;
+                Self::on_cancel(&partial_files, cleanup_dir, cleanup_on_cancel, log);
+                break;
+            }
+            let file_cb: ProgressFn = {
+                let display = ent.display.clone();
+                let outer = progress_cb.map(Arc::clone);
+                let exp = ent.size;
+                let base = batch_done;
+                let st = Arc::new(Mutex::new((None::<Instant>, 0u64, 0u64)));
+                Arc::new(move |ev: &ProgressEvent| {
+                    let Some(cb) = &outer else { return };
+                    let (done, speed) = {
+                        let mut g = st.lock().unwrap_or_else(|e| e.into_inner());
+                        let cur = match ev {
                             ProgressEvent::Progress { done, .. } => {
-                                let mut st = speed_state.lock().unwrap_or_else(|e| e.into_inner());
+                                let c = g.2.max(*done);
+                                g.2 = c;
+                                c
+                            }
+                            ProgressEvent::FileDone { size, .. }
+                            | ProgressEvent::FileSkip { size, .. } => {
+                                if *size > 0 { *size } else { exp }
+                            }
+                            ProgressEvent::FileStart { .. } => 0,
+                        };
+                        let existing_speed = match ev {
+                            ProgressEvent::Progress { speed, .. } => *speed,
+                            _ => None,
+                        };
+                        let spd = match ev {
+                            ProgressEvent::Progress { .. } => existing_speed.or_else(|| {
                                 let now = Instant::now();
-                                let v = st.0.and_then(|t0| {
+                                let v = g.0.and_then(|t0| {
                                     let dt = now.duration_since(t0).as_secs_f64();
                                     if dt > 0.0 {
-                                        Some((*done as f64 - st.1 as f64) / dt)
+                                        Some((cur as f64 - g.1 as f64).max(0.0) / dt)
                                     } else {
                                         None
                                     }
                                 });
-                                st.0 = Some(now);
-                                st.1 = *done;
+                                g.0 = Some(now);
+                                g.1 = cur;
                                 v
-                            }
+                            }),
                             _ => None,
                         };
-                        cb(&ev.clone().wrapped(&display, idx, count).with_batch(
-                            done,
-                            batch_total,
-                            speed,
-                        ));
-                    })
-                };
-                if let Some(cb) = progress_cb {
-                    cb(&ProgressEvent::FileStart {
-                        file: ent.display.clone(),
-                        idx,
-                        count,
-                        batch: None,
-                    }
-                    .with_batch(batch_done, batch_total, None));
-                }
-                partial_files.push(ent.dest.clone());
-                let result = if ent.size >= lim.min_size && !eng_utils::path_exists(&ent.dest) {
-                    match self.download_file_chunked(
-                        &ent.url,
-                        &ent.dest,
-                        &ent.display,
-                        log,
-                        Some(&file_cb),
-                        cancel,
-                        ent.size,
-                        CHUNK_TIMEOUT,
-                    ) {
-                        Err(DownloadError::ChunkedFallback) => {
-                            log(&format!("  分片不可用，回退单流: {}", ent.display));
-                            self.download_file(
-                                &ent.url,
-                                &ent.dest,
-                                &ent.display,
-                                log,
-                                Some(&file_cb),
-                                cancel,
-                                ent.size,
-                                DEFAULT_TIMEOUT,
-                                false,
-                            )
-                        }
-                        r => r,
-                    }
-                } else {
-                    self.download_file(
-                        &ent.url,
-                        &ent.dest,
-                        &ent.display,
-                        log,
-                        Some(&file_cb),
-                        cancel,
-                        ent.size,
-                        DEFAULT_TIMEOUT,
-                        fail_fast,
-                    )
-                };
-                match result {
-                    Ok(()) => {
-                        ok += 1;
-                        batch_done += ent.size;
-                        partial_files.retain(|p| p != &ent.dest);
-                    }
-                    Err(DownloadError::Cancelled) => {
-                        cancelled = true;
-                        Self::on_cancel(&partial_files, cleanup_dir, cleanup_on_cancel, log);
-                        break;
-                    }
-                    Err(e) => {
-                        let msg = trunc200(&e.to_string());
-                        failed.push(FailedEntry {
-                            file: ent.display.clone(),
-                            error: msg.clone(),
-                        });
-                        log(&format!("  失败: {} — {msg}", ent.display));
-                        partial_files.retain(|p| p != &ent.dest);
-                    }
-                }
-            }
-        } else {
-            // 并发口径：总字节聚合进度（≥0.5%）
-            let total: u64 = entries.iter().map(|e| e.size).sum();
-            let agg = Arc::new(Mutex::new(AggState {
-                dones: HashMap::new(),
-                last_pct: 0.0,
-            }));
-            // Python 对位：quiet_log（抑制逐文件的开始/继续/完成日志）
-            let quiet_log: LogFn = {
-                let inner = Arc::clone(log);
-                Arc::new(move |msg: &str| {
-                    if !msg.starts_with("  开始下载")
-                        && !msg.starts_with("  继续下载")
-                        && !msg.starts_with("  下载完成")
-                    {
-                        inner(msg);
-                    }
+                        (base + cur, spd)
+                    };
+                    cb(&ev.clone().wrapped(&display, idx, count).with_batch(
+                        done,
+                        batch_total,
+                        speed,
+                    ));
                 })
             };
-            if !entries.is_empty() {
-                for ent in entries {
-                    partial_files.push(ent.dest.clone());
+            if let Some(cb) = progress_cb {
+                cb(&ProgressEvent::FileStart {
+                    file: ent.display.clone(),
+                    idx,
+                    count,
+                    batch: None,
                 }
-                let (tx, rx) = mpsc::channel::<(usize, Result<(), DownloadError>)>();
-                std::thread::scope(|s| {
-                    for (i, ent) in entries.iter().enumerate() {
-                        let tx = tx.clone();
-                        let quiet_log = Arc::clone(&quiet_log);
-                        let agg = Arc::clone(&agg);
-                        s.spawn(move || {
-                            let delay = i; // Python 对位：enumerate 从 0 起的错峰秒数
-                            // Python 对位：cb → file_cb(ev, ent["display"])
-                            let cb: ProgressFn = {
-                                let display = ent.display.clone();
-                                let agg = Arc::clone(&agg);
-                                let outer = progress_cb.map(|p| Arc::clone(p));
-                                Arc::new(move |ev: &ProgressEvent| {
-                                    if !matches!(
-                                        ev.event_type(),
-                                        "progress" | "file_done" | "file_skip"
-                                    ) {
-                                        return;
-                                    }
-                                    let value = ev.payload_value();
-                                    let mut emit = None;
-                                    {
-                                        let mut st = agg.lock().unwrap_or_else(|e| e.into_inner());
-                                        st.dones.insert(display.clone(), value);
-                                        if total > 0 {
-                                            let sum: u64 = st.dones.values().sum();
-                                            let pct = (sum as f64 / total as f64).min(1.0);
-                                            if pct - st.last_pct >= 0.005 || pct >= 1.0 {
-                                                st.last_pct = pct;
-                                                emit = Some(ProgressEvent::Progress {
-                                                    file: display.clone(),
-                                                    done: sum,
-                                                    total: Some(total),
-                                                    pct: Some(pct),
-                                                    idx: None,
-                                                    count: None,
-                                                    batch: None,
-                                                    speed: None,
-                                                });
-                                            }
-                                        }
-                                    }
-                                    if let (Some(e), Some(cb)) = (emit, &outer) {
-                                        cb(&e);
-                                    }
-                                })
-                            };
-                            let r = (|| {
-                                if delay > 0 {
-                                    self.sleep(cancel, delay as f64)?;
-                                }
-                                if cancelled_now(cancel) {
-                                    return Err(DownloadError::Cancelled);
-                                }
-                                self.download_file(
-                                    &ent.url,
-                                    &ent.dest,
-                                    &ent.display,
-                                    &quiet_log,
-                                    Some(&cb),
-                                    cancel,
-                                    ent.size,
-                                    DEFAULT_TIMEOUT,
-                                    fail_fast,
-                                )
-                            })();
-                            let _ = tx.send((i, r));
-                        });
+                .with_batch(batch_done, batch_total, None));
+            }
+            partial_files.push(ent.dest.clone());
+            let result = if ent.size >= lim.min_size && !eng_utils::path_exists(&ent.dest) {
+                match self.download_file_chunked(
+                    &ent.url,
+                    &ent.dest,
+                    &ent.display,
+                    log,
+                    Some(&file_cb),
+                    cancel,
+                    ent.size,
+                    CHUNK_TIMEOUT,
+                    fail_fast,
+                ) {
+                    Err(DownloadError::ChunkedFallback) => {
+                        log(&format!("  分片不可用，回退单流: {}", ent.display));
+                        self.download_file(
+                            &ent.url,
+                            &ent.dest,
+                            &ent.display,
+                            log,
+                            Some(&file_cb),
+                            cancel,
+                            ent.size,
+                            DEFAULT_TIMEOUT,
+                            fail_fast,
+                        )
                     }
-                });
-                drop(tx);
-                // 按提交序处理结果（Python 对位：for ent, fu in futs: fu.result()）
-                let mut results: Vec<Option<Result<(), DownloadError>>> =
-                    (0..entries.len()).map(|_| None).collect();
-                for (i, r) in rx {
-                    results[i] = Some(r);
+                    r => r,
                 }
-                for (i, ent) in entries.iter().enumerate() {
-                    match results[i].take().expect("worker 结果必有") {
-                        Ok(()) => {
-                            ok += 1;
-                            partial_files.retain(|p| p != &ent.dest);
-                        }
-                        Err(DownloadError::Cancelled) => cancelled = true,
-                        Err(e) => {
-                            let msg = trunc200(&e.to_string());
+            } else {
+                self.download_file(
+                    &ent.url,
+                    &ent.dest,
+                    &ent.display,
+                    log,
+                    Some(&file_cb),
+                    cancel,
+                    ent.size,
+                    DEFAULT_TIMEOUT,
+                    fail_fast,
+                )
+            };
+            match result {
+                Ok(()) => {
+                    ok += 1;
+                    batch_done += ent.size;
+                    partial_files.retain(|p| p != &ent.dest);
+                }
+                Err(DownloadError::Cancelled) => {
+                    cancelled = true;
+                    Self::on_cancel(&partial_files, cleanup_dir, cleanup_on_cancel, log);
+                    break;
+                }
+                Err(e) => {
+                    let msg = trunc200(&e.to_string());
+                    failed.push(FailedEntry {
+                        file: ent.display.clone(),
+                        error: msg.clone(),
+                    });
+                    log(&format!("  失败: {} — {msg}", ent.display));
+                    partial_files.retain(|p| p != &ent.dest);
+                    if fail_fast {
+                        for rem in &entries[i + 1..] {
                             failed.push(FailedEntry {
-                                file: ent.display.clone(),
+                                file: rem.display.clone(),
                                 error: msg.clone(),
                             });
-                            log(&format!("  失败: {} — {msg}", ent.display));
                         }
+                        break;
                     }
                 }
-            }
-            if cancelled {
-                Self::on_cancel(&partial_files, cleanup_dir, cleanup_on_cancel, log);
             }
         }
 
-        if concurrent && failed.is_empty() && !cancelled {
-            let parts = entries
-                .iter()
-                .filter(|e| e.size > 0)
-                .map(|e| format!("{} {}", e.display, eng_utils::fmt_size(e.size as f64)))
-                .collect::<Vec<_>>()
-                .join("、");
-            let detail = if parts.is_empty() {
-                String::new()
-            } else {
-                format!("（{parts}）")
-            };
-            log(&format!(
-                "下载完成{detail}  |  保存于 {}",
-                abspath(cleanup_dir).to_string_lossy()
-            ));
-        } else if !concurrent {
-            log(&format!(
-                "完成：成功 {ok} / 失败 {}{}  |  保存于 {}",
-                failed.len(),
-                if cancelled { " / 已取消" } else { "" },
-                abspath(cleanup_dir).to_string_lossy()
-            ));
-        }
+        log(&format!(
+            "完成：成功 {ok} / 失败 {}{}  |  保存于 {}",
+            failed.len(),
+            if cancelled { " / 已取消" } else { "" },
+            abspath(cleanup_dir).to_string_lossy()
+        ));
         DownloadResult {
             ok: failed.is_empty() && !cancelled,
             downloaded: ok,
@@ -2847,7 +2826,6 @@ impl Downloader {
             cancel,
             cleanup_on_cancel,
             false,
-            false,
         );
         if !pre_failed.is_empty() {
             let mut failed = pre_failed;
@@ -2858,11 +2836,8 @@ impl Downloader {
         Ok(r)
     }
 
-    /// 直连 URL 并发下载。Python 对位 `download_urls_parallel`
-    ///（items = [{"url","filename","size","label"?}]）。
-    ///
-    /// fail_fast：每个文件只试一次且低速即失败，由调用方换源重试。
-    pub fn download_urls_parallel(
+    /// 直连 URL 顺序下载（大文件分片），共用一份总进度。
+    pub fn download_urls(
         &self,
         items: &[Value],
         dest_root: &Path,
@@ -2877,7 +2852,6 @@ impl Downloader {
         let mut entries = Vec::new();
         let mut pre_failed = Vec::new();
         for it in items {
-            // Python 对位：fn = str(it.get("filename") or "")；display = str(it.get("label") or fn)
             let fname = it.get("filename").and_then(Value::as_str).unwrap_or("");
             if fname.is_empty() || !safe_relpath(fname) {
                 pre_failed.push(FailedEntry {
@@ -2911,15 +2885,55 @@ impl Downloader {
                 error: Some(err),
             });
         }
+        let wrapped_cb: Option<ProgressFn> = progress_cb.map(|outer| {
+            Arc::new(move |ev: &ProgressEvent| {
+                if !matches!(ev.event_type(), "progress" | "file_done" | "file_skip") {
+                    return;
+                }
+                let (file, batch, speed, fallback_done, fallback_total, fallback_pct) = match ev {
+                    ProgressEvent::Progress {
+                        file,
+                        done,
+                        total,
+                        pct,
+                        batch,
+                        speed,
+                        ..
+                    } => (file.clone(), *batch, *speed, *done, *total, *pct),
+                    ProgressEvent::FileDone {
+                        file, size, batch, ..
+                    }
+                    | ProgressEvent::FileSkip {
+                        file, size, batch, ..
+                    } => (file.clone(), *batch, None, *size, None, None),
+                    ProgressEvent::FileStart { .. } => return,
+                };
+                let (done, total, pct) = match batch {
+                    Some(b) if b.batch_total > 0 => {
+                        (b.batch_done, Some(b.batch_total), Some(b.batch_pct))
+                    }
+                    _ => (fallback_done, fallback_total, fallback_pct),
+                };
+                outer(&ProgressEvent::Progress {
+                    file,
+                    done,
+                    total,
+                    pct,
+                    idx: None,
+                    count: None,
+                    batch: None,
+                    speed,
+                });
+            }) as ProgressFn
+        });
         log(&format!("正在下载 {} 个文件", entries.len()));
         let mut r = self.download_entries(
             &entries,
             dest_root,
             &log,
-            progress_cb.as_ref(),
+            wrapped_cb.as_ref(),
             cancel,
             false,
-            true,
             fail_fast,
         );
         if !pre_failed.is_empty() {
@@ -2944,80 +2958,352 @@ struct MsSearchBody<'a> {
     single_criterion: Vec<Value>,
 }
 
-/// 分片进度累加器（Python 对位 `_ChunkProgress`；≥1% 或 100% 上报）。
-struct ChunkProgress {
-    state: Mutex<ChunkProgressState>,
+struct CombinedCancel<'a> {
+    cancel: Option<&'a dyn CancelFlag>,
+    abort: &'a AtomicBool,
 }
 
-struct ChunkProgressState {
+impl CancelFlag for CombinedCancel<'_> {
+    fn is_cancelled(&self) -> bool {
+        self.abort.load(AtomicOrdering::Relaxed) || self.cancel.is_some_and(|c| c.is_cancelled())
+    }
+    fn cancel(&self) {
+        self.abort.store(true, AtomicOrdering::Relaxed);
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SegState {
+    Pending,
+    Active,
+    Done,
+}
+
+#[derive(Debug, Clone)]
+struct Segment {
+    start: u64,
+    end: u64,
+    done: u64,
+    committed: u64,
+    retries: u32,
+    state: SegState,
+    speed: f64,
+}
+
+impl Segment {
+    fn new(start: u64, end: u64, done: u64) -> Self {
+        let state = if done >= end.saturating_sub(start) {
+            SegState::Done
+        } else {
+            SegState::Pending
+        };
+        Self {
+            start,
+            end,
+            done,
+            committed: done,
+            retries: 0,
+            state,
+            speed: 0.0,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct SegmentScheduler {
+    inner: Arc<Mutex<Vec<Segment>>>,
+    split_min: u64,
+}
+
+impl SegmentScheduler {
+    fn new(segs: Vec<Segment>, split_min: u64) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(segs)),
+            split_min,
+        }
+    }
+
+    fn acquire(&self) -> Option<usize> {
+        let mut segs = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((idx, _)) = segs
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.state == SegState::Pending)
+            .min_by_key(|(_, s)| s.start)
+        {
+            segs[idx].state = SegState::Active;
+            segs[idx].speed = 0.0;
+            return Some(idx);
+        }
+        let mut best: Option<(usize, u64)> = None;
+        for (idx, s) in segs.iter().enumerate() {
+            if s.state == SegState::Active {
+                let rem = s.end.saturating_sub(s.start + s.done);
+                if rem >= 2 * self.split_min && best.is_none_or(|(_, br)| rem > br) {
+                    best = Some((idx, rem));
+                }
+            }
+        }
+        let (bidx, rem) = best?;
+        let mid = segs[bidx].start + segs[bidx].done + rem / 2;
+        let old_end = segs[bidx].end;
+        segs[bidx].end = mid;
+        let mut child = Segment::new(mid, old_end, 0);
+        child.state = SegState::Active;
+        let new_idx = segs.len();
+        segs.push(child);
+        Some(new_idx)
+    }
+
+    fn request_offset(&self, idx: usize) -> (u64, u64) {
+        let segs = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let s = &segs[idx];
+        (s.start + s.done, s.end)
+    }
+
+    fn claim_write(&self, idx: usize, n: u64, speed: f64) -> (u64, u64) {
+        let mut segs = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let s = &mut segs[idx];
+        s.speed = speed;
+        let pos = s.start + s.done;
+        let rem = s.end.saturating_sub(pos);
+        let take = n.min(rem);
+        s.done += take;
+        (pos, take)
+    }
+
+    fn commit_write(&self, idx: usize, n: u64) {
+        let mut segs = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        segs[idx].committed += n;
+    }
+
+    fn rollback_claim(&self, idx: usize, n: u64) {
+        let mut segs = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let s = &mut segs[idx];
+        s.done = s.committed.max(s.done.saturating_sub(n));
+    }
+
+    fn other_avg_speed(&self, idx: usize) -> f64 {
+        let segs = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let (mut sum, mut cnt) = (0.0, 0usize);
+        for (i, s) in segs.iter().enumerate() {
+            if i != idx && s.state == SegState::Active && s.speed > 0.0 {
+                sum += s.speed;
+                cnt += 1;
+            }
+        }
+        if cnt > 0 { sum / cnt as f64 } else { 0.0 }
+    }
+
+    fn is_seg_done(&self, idx: usize) -> bool {
+        let segs = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let s = &segs[idx];
+        s.start + s.done >= s.end
+    }
+
+    fn retries_of(&self, idx: usize) -> u32 {
+        let segs = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        segs[idx].retries
+    }
+
+    fn bounds(&self, idx: usize) -> (u64, u64) {
+        let segs = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        (segs[idx].start, segs[idx].end)
+    }
+
+    fn reset_pending(&self, idx: usize) {
+        let mut segs = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        segs[idx].state = SegState::Pending;
+        segs[idx].speed = 0.0;
+    }
+
+    fn finish(&self, idx: usize) {
+        let mut segs = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        segs[idx].state = SegState::Done;
+        segs[idx].speed = 0.0;
+    }
+
+    fn requeue(&self, idx: usize, max_retries: u32) -> (bool, u32) {
+        let mut segs = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let s = &mut segs[idx];
+        s.speed = 0.0;
+        if s.start + s.done >= s.end {
+            s.state = SegState::Done;
+            return (true, s.retries);
+        }
+        s.retries += 1;
+        if s.retries >= max_retries {
+            return (false, s.retries);
+        }
+        s.state = SegState::Pending;
+        (true, s.retries)
+    }
+
+    fn snapshot(&self) -> Vec<[u64; 3]> {
+        let segs = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out: Vec<[u64; 3]> = segs.iter().map(|s| [s.start, s.end, s.committed]).collect();
+        out.sort_by_key(|a| a[0]);
+        out
+    }
+
+    fn total_done(&self) -> u64 {
+        let segs = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        segs.iter().map(|s| s.committed).sum()
+    }
+
+    fn all_done(&self) -> bool {
+        let segs = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        segs.iter().all(|s| s.committed == s.end.saturating_sub(s.start))
+    }
+
+    fn prefix_done_end(&self) -> u64 {
+        let segs = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut sorted: Vec<(u64, u64, u64)> =
+            segs.iter().map(|s| (s.start, s.end, s.committed)).collect();
+        sorted.sort_by_key(|a| a.0);
+        let mut prefix = 0u64;
+        for (s, e, c) in sorted {
+            if s != prefix {
+                break;
+            }
+            prefix += c;
+            if c < e.saturating_sub(s) {
+                break;
+            }
+        }
+        prefix
+    }
+}
+
+fn init_chunk_segments(size: u64, seg_size: u64, max_segs: usize) -> Vec<Segment> {
+    let segs = size.div_ceil(seg_size).min(max_segs as u64);
+    if segs == 0 {
+        return Vec::new();
+    }
+    let seg_len = size.div_ceil(segs);
+    let mut out = Vec::new();
+    for i in 0..segs {
+        let s = i * seg_len;
+        let e = (s + seg_len).min(size);
+        if e > s {
+            out.push(Segment::new(s, e, 0));
+        }
+    }
+    out
+}
+
+#[derive(Serialize, Deserialize)]
+struct ChunkMeta {
+    size: u64,
+    etag: String,
+    segments: Vec<[u64; 3]>,
+}
+
+fn load_chunk_meta(
+    meta_path: &Path,
+    tmp_path: &Path,
+    expected_size: u64,
+    etag: &str,
+) -> Option<Vec<Segment>> {
+    if !eng_utils::path_exists(meta_path) || !eng_utils::path_exists(tmp_path) {
+        return None;
+    }
+    if file_size_or(tmp_path, 0) != expected_size {
+        return None;
+    }
+    let text = fs::read_to_string(eng_utils::to_long_path(meta_path)).ok()?;
+    let data: ChunkMeta = serde_json::from_str(&text).ok()?;
+    if data.size != expected_size {
+        return None;
+    }
+    if !etag.is_empty() && !data.etag.is_empty() && data.etag != etag {
+        return None;
+    }
+    let mut segs = Vec::with_capacity(data.segments.len());
+    let mut cursor = 0u64;
+    for [s, e, d] in data.segments {
+        if s != cursor || e <= s || d > e - s {
+            return None;
+        }
+        segs.push(Segment::new(s, e, d));
+        cursor = e;
+    }
+    if cursor != expected_size {
+        return None;
+    }
+    Some(segs)
+}
+
+fn save_chunk_meta(meta_path: &Path, expected_size: u64, etag: &str, segments: Vec<[u64; 3]>) {
+    let tmp = PathBuf::from(format!("{}.tmp", meta_path.to_string_lossy()));
+    let data = ChunkMeta {
+        size: expected_size,
+        etag: etag.to_string(),
+        segments,
+    };
+    let Ok(bytes) = serde_json::to_vec(&data) else {
+        return;
+    };
+    if fs::write(eng_utils::to_long_path(&tmp), bytes).is_ok() {
+        let _ = fs::rename(eng_utils::to_long_path(&tmp), eng_utils::to_long_path(meta_path));
+    } else {
+        delete_quiet(&tmp);
+    }
+}
+
+struct ProgressTracker {
+    state: Mutex<ProgressTrackerState>,
+}
+
+struct ProgressTrackerState {
     total: u64,
     done: u64,
-    last_pct: f64,
+    last_emit: Option<Instant>,
+    samples: VecDeque<(Instant, u64)>,
 }
 
-impl ChunkProgress {
+impl ProgressTracker {
     fn new(total: u64, initial: u64) -> Self {
         Self {
-            state: Mutex::new(ChunkProgressState {
+            state: Mutex::new(ProgressTrackerState {
                 total,
                 done: initial,
-                last_pct: -1.0,
+                last_emit: None,
+                samples: VecDeque::new(),
             }),
         }
     }
 
-    fn add(&self, n: u64) -> (bool, u64) {
+    fn add(&self, n: u64) -> Option<(u64, Option<f64>)> {
+        let now = Instant::now();
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.done += n;
-        let pct = st.done as f64 / st.total as f64;
-        let report = pct - st.last_pct >= 0.01 || st.done >= st.total;
-        if report {
-            st.last_pct = pct;
+        st.done = st.total.min(st.done + n);
+        let done = st.done;
+        st.samples.push_back((now, done));
+        while st.samples.len() > 2
+            && now.duration_since(st.samples[0].0).as_secs_f64() > SPEED_AVG_WINDOW
+        {
+            st.samples.pop_front();
         }
-        (report, st.done)
-    }
-}
-
-/// Python 对位 `_delete_parts`。
-fn delete_parts(part_paths: &[PathBuf]) {
-    for p in part_paths {
-        delete_quiet(p);
-    }
-}
-
-/// 把从头连续的前缀段合并进 dest，供单流从断点续传。Python 对位 `_merge_prefix_into_dest`。
-fn merge_prefix_into_dest(
-    dest_path: &Path,
-    ranges: &[(u64, u64, usize)],
-    part_paths: &[PathBuf],
-) -> std::io::Result<()> {
-    let mut n = 0;
-    for (s, e, i) in ranges {
-        let seg = e - s;
-        let actual = file_size_or(&part_paths[*i], 0);
-        if actual == 0 || actual > seg {
-            break;
+        if st.last_emit.is_some_and(|t| now.duration_since(t).as_secs_f64() < PROGRESS_INTERVAL)
+            && st.done < st.total
+        {
+            return None;
         }
-        n += 1;
-        if actual < seg {
-            break;
-        }
+        st.last_emit = Some(now);
+        let speed = if st.samples.len() >= 2 {
+            let (t0, n0) = st.samples[0];
+            let dt = now.duration_since(t0).as_secs_f64();
+            if dt > 0.0 {
+                Some((st.done as f64 - n0 as f64).max(0.0) / dt)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        Some((st.done, speed))
     }
-    if n == 0 {
-        return Ok(());
-    }
-    let mut out = open_write(dest_path)?;
-    for part in part_paths.iter().take(n) {
-        let mut pin = fs::File::open(eng_utils::to_long_path(part))?;
-        std::io::copy(&mut pin, &mut out)?;
-    }
-    Ok(())
-}
-
-/// 并发聚合状态（Python 对位 `agg_lock` + `dones` dict + `last` 列表）。
-struct AggState {
-    dones: HashMap<String, u64>,
-    last_pct: f64,
 }
 
 // ═══ 并发保护：同一时刻只允许一个下载任务 ═══════════════════════
@@ -3171,6 +3457,7 @@ mod tests {
         HttpResponse {
             status,
             headers: vec![("Content-Length".into(), cl.unwrap_or(body.len() as u64).to_string())],
+            final_url: None,
             reader: Box::new(ChunkReader::new(vec![Ok(body.to_vec())])),
         }
     }
@@ -3179,6 +3466,7 @@ mod tests {
         HttpResponse {
             status: 200,
             headers,
+            final_url: None,
             reader: Box::new(ChunkReader::new(vec![Ok(serde_json::to_vec(&data).unwrap())])),
         }
     }
@@ -3461,6 +3749,7 @@ mod tests {
             Box::new(|_| Ok(HttpResponse {
                 status: 200,
                 headers: vec![("Content-Length".into(), "100".into())],
+                final_url: None,
                 reader: Box::new(ChunkReader::new(vec![Ok(vec![b'x'; 50]), Err("reset".into())])),
             })),
             &dest, &logs, &events, None, 100, 0,
@@ -3485,6 +3774,7 @@ mod tests {
             Box::new(move |_| Ok(HttpResponse {
                 status: 200,
                 headers: vec![("Content-Length".into(), "1000000".into())],
+                final_url: None,
                 reader: Box::new(CancelRead(Arc::clone(&c))),
             })),
             &dest, &logs, &events, Some(&*cancel), 1000000, 0,
@@ -3509,7 +3799,7 @@ mod tests {
 
     fn chunk_dl(handler: Handler) -> (Downloader, Arc<MockHttp>) {
         let (mut dl, http) = test_dl(handler);
-        dl.chunk_limits = ChunkLimits { min_size: 1024, seg_size: 512, workers: 3, ..ChunkLimits::default() };
+        dl.chunk_limits = ChunkLimits { min_size: 1024, seg_size: 512, min_split: 128, workers: 3, max_segs: 512 };
         (dl, http)
     }
 
@@ -3520,65 +3810,136 @@ mod tests {
         Some((a.parse().ok()?, b.parse().ok()?))
     }
 
-    fn range_server(data: Vec<u8>, breaker: Option<Arc<dyn Fn(u64) -> bool + Send + Sync>>) -> (Handler, Calls) {
+    fn range_resp(data: &[u8], s: u64, e: u64, total: u64, etag: &str, final_url: Option<String>) -> HttpResponse {
+        HttpResponse {
+            status: 206,
+            headers: vec![
+                ("Content-Range".into(), format!("bytes {s}-{e}/{total}")),
+                ("Content-Length".into(), data.len().to_string()),
+                ("ETag".into(), etag.to_string()),
+            ],
+            final_url,
+            reader: Box::new(ChunkReader::new(vec![Ok(data.to_vec())])),
+        }
+    }
+
+    fn range_server(data: Vec<u8>, etag: &'static str, breaker: Option<Arc<dyn Fn(u64, u64) -> bool + Send + Sync>>) -> (Handler, Calls) {
         let calls: Calls = Arc::new(Mutex::new(Vec::new()));
         let calls2 = Arc::clone(&calls);
+        let total = data.len() as u64;
         let handler: Handler = Box::new(move |req| {
             let range = req.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("Range")).map(|(_, v)| v.clone());
-            let (s, e, status, mut body) = match range.as_deref().and_then(parse_range) {
-                Some((s, e)) => (s, e, 206u16, data[s as usize..=(e as usize)].to_vec()),
-                None => (0, data.len() as u64 - 1, 200u16, data.clone()),
+            let (s, e) = match range.as_deref().and_then(parse_range) {
+                Some(r) => r,
+                None => return Ok(resp(200, &data, Some(total))),
             };
             calls2.lock().unwrap().push((s, e));
-            if let Some(br) = &breaker && br(s) {
+            let mut body = data[s as usize..=(e as usize)].to_vec();
+            if let Some(br) = &breaker && br(s, e) {
                 body.truncate(body.len() / 2);
             }
-            let cl = body.len() as u64;
-            Ok(resp(status, &body, Some(cl)))
+            Ok(range_resp(&body, s, e, total, etag, None))
         });
         (handler, calls)
     }
 
-    fn run_chunked(dl: &Downloader, dest: &Path, logs: &Arc<Mutex<Vec<String>>>, events: &Arc<Mutex<Vec<ProgressEvent>>>, cancel: Option<&dyn CancelFlag>) -> Result<(), DownloadError> {
-        dl.download_file_chunked("http://x/model.gguf", dest, "model.gguf", &log_fn(logs), Some(&event_fn(events)), cancel, CHUNK_SIZE, CHUNK_TIMEOUT)
+    fn run_chunked(dl: &Downloader, dest: &Path, logs: &Arc<Mutex<Vec<String>>>, events: &Arc<Mutex<Vec<ProgressEvent>>>, cancel: Option<&dyn CancelFlag>, fail_fast: bool) -> Result<(), DownloadError> {
+        dl.download_file_chunked("http://x/model.gguf", dest, "model.gguf", &log_fn(logs), Some(&event_fn(events)), cancel, CHUNK_SIZE, CHUNK_TIMEOUT, fail_fast)
     }
 
-    fn parts(dir: &Path, stem: &str) -> Vec<String> {
+    fn temps(dir: &Path) -> Vec<String> {
         let mut v: Vec<String> = std::fs::read_dir(dir).unwrap().flatten()
             .map(|e| e.file_name().to_string_lossy().into_owned())
-            .filter(|n| n.starts_with(&format!("{stem}.part"))).collect();
+            .filter(|n| n.contains(".downloading") || n.contains(".part")).collect();
         v.sort();
         v
     }
 
     #[test]
-    fn chunked_merge_resume_and_oversized_part_reset() {
+    fn chunked_meta_resume_etag_reset_and_empty_etag() {
         let td = tempfile::tempdir().unwrap();
         let dest = td.path().join("model.gguf");
         let data = chunk_data();
         let logs = Arc::new(Mutex::new(Vec::new()));
         let events = Arc::new(Mutex::new(Vec::new()));
 
-        let (h1, c1) = range_server(data.clone(), None);
-        run_chunked(&chunk_dl(h1).0, &dest, &logs, &events, None).unwrap();
-        assert_eq!((std::fs::read(&dest).unwrap(), c1.lock().unwrap().len()), (data.clone(), 4));
-        assert!(parts(td.path(), "model.gguf").is_empty());
+        let (h1, _) = range_server(data.clone(), "\"v1\"", None);
+        run_chunked(&chunk_dl(h1).0, &dest, &logs, &events, None, false).unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), data);
+        assert!(temps(td.path()).is_empty());
         assert_eq!(events.lock().unwrap().last().unwrap().event_type(), "file_done");
 
-        // 续传半段 + 跳过完整段 + 重置超大异常段
+        // 从 .downloading.meta 续传
         let _ = std::fs::remove_file(&dest);
-        std::fs::write(td.path().join("model.gguf.part0"), &data[..256]).unwrap();
-        std::fs::write(td.path().join("model.gguf.part1"), &data[512..1024]).unwrap();
-        std::fs::write(td.path().join("model.gguf.part2"), vec![b'X'; 999]).unwrap();
-        let (h2, c2) = range_server(data.clone(), None);
-        run_chunked(&chunk_dl(h2).0, &dest, &logs, &events, None).unwrap();
+        let (tmp, meta) = chunk_temp_paths(&dest);
+        let mut init_buf = vec![0u8; CHUNK_SIZE as usize];
+        init_buf[..768].copy_from_slice(&data[..768]);
+        std::fs::write(&tmp, &init_buf).unwrap();
+        save_chunk_meta(&meta, CHUNK_SIZE, "\"v1\"", vec![[0, 512, 512], [512, 1024, 256], [1024, 1536, 0], [1536, 2048, 0]]);
+        let (h2, c2) = range_server(data.clone(), "\"v1\"", None);
+        run_chunked(&chunk_dl(h2).0, &dest, &logs, &events, None, false).unwrap();
         assert_eq!(std::fs::read(&dest).unwrap(), data);
         let calls = c2.lock().unwrap();
-        assert!(calls.contains(&(256, 511)) && !calls.contains(&(512, 1023)) && calls.contains(&(1024, 1535)));
+        assert!(calls.contains(&(768, 1023)) && !calls.contains(&(0, 511)));
+
+        // ETag 变更重置
+        let _ = std::fs::remove_file(&dest);
+        std::fs::write(&tmp, vec![0xffu8; CHUNK_SIZE as usize]).unwrap();
+        save_chunk_meta(&meta, CHUNK_SIZE, "\"old\"", vec![[0, 512, 512], [512, 1024, 512], [1024, 1536, 0], [1536, 2048, 0]]);
+        let (h3, c3) = range_server(data.clone(), "\"new\"", None);
+        run_chunked(&chunk_dl(h3).0, &dest, &logs, &events, None, false).unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), data);
+        assert!(c3.lock().unwrap().contains(&(0, 511)));
+
+        // 保存 ETag 为空时仍可跨源续传
+        std::fs::write(&tmp, vec![0u8; CHUNK_SIZE as usize]).unwrap();
+        save_chunk_meta(&meta, CHUNK_SIZE, "", vec![[0, 1024, 512], [1024, CHUNK_SIZE, 0]]);
+        assert!(load_chunk_meta(&meta, &tmp, CHUNK_SIZE, "\"v1\"").is_some());
+        save_chunk_meta(&meta, CHUNK_SIZE, "\"v2\"", vec![[0, 1024, 512], [1024, CHUNK_SIZE, 0]]);
+        assert!(load_chunk_meta(&meta, &tmp, CHUNK_SIZE, "\"v1\"").is_none());
     }
 
     #[test]
-    fn chunked_interrupted_retry_range_fallback_and_degrade() {
+    fn chunked_redirect_cache_403_refresh_and_non_retriable() {
+        let td = tempfile::tempdir().unwrap();
+        let dest = td.path().join("model.gguf");
+        let data = chunk_data();
+        let logs = Arc::new(Mutex::new(Vec::new()));
+        let events = Arc::new(Mutex::new(Vec::new()));
+
+        let cdn_ver = Arc::new(Mutex::new(1u32));
+        let cv = Arc::clone(&cdn_ver);
+        let d = data.clone();
+        let (dl, http) = chunk_dl(Box::new(move |req| {
+            let rng = req.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("Range")).map(|(_, v)| v.as_str()).unwrap_or("");
+            if req.url == "http://x/model.gguf" {
+                let v = *cv.lock().unwrap();
+                return Ok(range_resp(&d[..1], 0, 0, CHUNK_SIZE, "\"v1\"", Some(format!("http://cdn/v{v}/model.gguf"))));
+            }
+            if req.url == "http://cdn/v1/model.gguf" {
+                *cv.lock().unwrap() = 2;
+                return Err(HttpSeamError::Http { code: 403, message: "Forbidden".into() });
+            }
+            let (s, e) = parse_range(rng).unwrap();
+            Ok(range_resp(&d[s as usize..=e as usize], s, e, CHUNK_SIZE, "\"v1\"", None))
+        }));
+        run_chunked(&dl, &dest, &logs, &events, None, false).unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), data);
+        assert!(http.calls.lock().unwrap().iter().any(|c| c.url == "http://cdn/v2/model.gguf"));
+
+        // 404/416 直接 NonRetriable，不降级单流
+        for code in [404u16, 416u16] {
+            let _ = std::fs::remove_file(&dest);
+            let (dl_nr, http_nr) = chunk_dl(Box::new(move |_| Err(HttpSeamError::Http { code, message: "err".into() })));
+            let r = run_chunked(&dl_nr, &dest, &logs, &events, None, false);
+            assert!(matches!(r, Err(DownloadError::NonRetriable(_))));
+            assert_eq!(http_nr.calls.lock().unwrap().len(), 1);
+            assert!(temps(td.path()).is_empty());
+        }
+    }
+
+    #[test]
+    fn chunked_interrupted_retry_range_fallback_degrade_and_fail_fast() {
         let td = tempfile::tempdir().unwrap();
         let dest = td.path().join("model.gguf");
         let data = chunk_data();
@@ -3588,75 +3949,65 @@ mod tests {
         // 段中断后从偏移续传
         let broken = Arc::new(Mutex::new(HashSet::new()));
         let br = Arc::clone(&broken);
-        let (h, calls) = range_server(data.clone(), Some(Arc::new(move |s| s == 1024 && br.lock().unwrap().insert(1024))));
-        run_chunked(&chunk_dl(h).0, &dest, &logs, &events, None).unwrap();
+        let (h, calls) = range_server(data.clone(), "\"v1\"", Some(Arc::new(move |s, _| s == 1024 && br.lock().unwrap().insert(1024))));
+        run_chunked(&chunk_dl(h).0, &dest, &logs, &events, None, false).unwrap();
         assert_eq!(std::fs::read(&dest).unwrap(), data);
         assert!(calls.lock().unwrap().contains(&(1280, 1535)));
 
-        // Range 被忽略 → 回退单流成功；小文件直接单流
+        // Range 被忽略（探测返回 200）→ 回退单流成功
         let d2 = data.clone();
         let (dl_fb, _) = chunk_dl(tree_then_files(
             hf_tree(&[("model.gguf", CHUNK_SIZE as i64)]),
-            (0..8).map(|_| Ok(resp(200, &d2, Some(CHUNK_SIZE)))).collect(),
+            (0..4).map(|_| Ok(resp(200, &d2, Some(CHUNK_SIZE)))).collect(),
             "/tree/",
         ));
         let r_fb = dl_fb.download_files("hf", "u/q", &["model.gguf".into()], td.path(), Some(log_fn(&logs)), None, None, "", false).unwrap();
         assert!(r_fb.ok && std::fs::read(td.path().join("u").join("q").join("model.gguf")).unwrap() == data);
 
-        let (dl_sm, http_sm) = chunk_dl(tree_then_files(
-            hf_tree(&[("small.gguf", 512)]),
-            vec![Ok(resp(200, &data[..512], Some(512)))],
-            "/tree/",
-        ));
-        assert!(dl_sm.download_files("hf", "u/q", &["small.gguf".into()], td.path(), None, None, None, "", false).unwrap().ok);
-        assert!(!http_sm.calls.lock().unwrap().iter().any(|c| c.headers.iter().any(|(k, _)| k == "Range")));
-
-        // 分片失败 → 合并已有前缀段并降级单流续传
+        // fail_fast 失败保留 .downloading 与 .meta，不降级单流
         let _ = std::fs::remove_file(&dest);
-        std::fs::write(td.path().join("model.gguf.part0"), &data[..512]).unwrap();
+        let (tmp, meta) = chunk_temp_paths(&dest);
+        let d_ff = data.clone();
+        let (dl_ff, http_ff) = chunk_dl(Box::new(move |req| {
+            let rng = req.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("Range")).map(|(_, v)| v.as_str()).unwrap_or("");
+            if rng == "bytes=0-0" {
+                return Ok(range_resp(&d_ff[..1], 0, 0, CHUNK_SIZE, "\"v1\"", None));
+            }
+            Err(HttpSeamError::Http { code: 503, message: "busy".into() })
+        }));
+        assert!(matches!(run_chunked(&dl_ff, &dest, &logs, &events, None, true), Err(DownloadError::Http(_))));
+        assert!(tmp.exists() && meta.exists() && !dest.exists());
+        assert!(!http_ff.calls.lock().unwrap().iter().any(|c| !c.headers.iter().any(|(k, _)| k == "Range")));
+
+        // 普通模式失败 → 前缀零拷贝移交并降级单流续传
+        let _ = std::fs::remove_file(&dest);
+        let mut init_buf = vec![0u8; CHUNK_SIZE as usize];
+        init_buf[..512].copy_from_slice(&data[..512]);
+        std::fs::write(&tmp, &init_buf).unwrap();
+        save_chunk_meta(&meta, CHUNK_SIZE, "\"v1\"", vec![[0, 512, 512], [512, 1024, 0], [1024, 1536, 0], [1536, 2048, 0]]);
         let d3 = data.clone();
         let (dl_deg, http_deg) = chunk_dl(Box::new(move |req| {
-            let range = req.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("Range")).map(|(_, v)| v.clone());
-            match range.as_deref().and_then(parse_range) {
-                Some(_) => Err(net_err("reset")),
-                None => Ok(resp(200, &d3, Some(d3.len() as u64))),
+            let rng = req.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("Range")).map(|(_, v)| v.as_str()).unwrap_or("");
+            if rng == "bytes=0-0" {
+                return Ok(range_resp(&d3[..1], 0, 0, CHUNK_SIZE, "\"v1\"", None));
             }
+            if rng.starts_with("bytes=512-") && rng.ends_with('-') {
+                return Ok(range_resp(&d3[512..], 512, CHUNK_SIZE - 1, CHUNK_SIZE, "\"v1\"", None));
+            }
+            Err(net_err("reset"))
         }));
-        run_chunked(&dl_deg, &dest, &logs, &events, None).unwrap();
+        run_chunked(&dl_deg, &dest, &logs, &events, None, false).unwrap();
         assert_eq!(std::fs::read(&dest).unwrap(), data);
-        assert!(parts(td.path(), "model.gguf").is_empty());
+        assert!(temps(td.path()).is_empty());
         assert!(http_deg.calls.lock().unwrap().iter().any(|c| c.headers.iter().any(|(k, v)| k == "Range" && v == "bytes=512-")));
     }
 
     #[test]
-    fn chunked_cancel_cleans_parts_and_exits_fast() {
+    fn chunked_cancel_cleans_temp_and_exits_fast() {
         let td = tempfile::tempdir().unwrap();
         let dest = td.path().join("model.gguf");
         let logs = Arc::new(Mutex::new(Vec::new()));
-        let events = Arc::new(Mutex::new(Vec::new()));
 
-        let cancel = Arc::new(AtomicCancel::new());
-        struct CancelThenErr { cancel: Arc<AtomicCancel>, first: bool }
-        impl Read for CancelThenErr {
-            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-                if self.first { return Err(std::io::Error::other("closed")); }
-                self.first = true;
-                self.cancel.cancel();
-                let n = buf.len().min(256);
-                buf[..n].fill(b'z');
-                Ok(n)
-            }
-        }
-        let c = Arc::clone(&cancel);
-        let (dl, _) = chunk_dl(Box::new(move |_| Ok(HttpResponse {
-            status: 206,
-            headers: vec![("Content-Length".into(), "512".into())],
-            reader: Box::new(CancelThenErr { cancel: Arc::clone(&c), first: false }),
-        })));
-        assert!(matches!(run_chunked(&dl, &dest, &logs, &events, Some(&*cancel)), Err(DownloadError::Cancelled)));
-        assert!(parts(td.path(), "model.gguf").is_empty() && !dest.exists());
-
-        // urlopen 阻塞期间取消 → 立即返回
         let (blocker_tx, blocker_rx) = mpsc::channel::<()>();
         let (started_tx, started_rx) = mpsc::channel::<()>();
         let blocker_rx = Mutex::new(blocker_rx);
@@ -3671,13 +4022,14 @@ mod tests {
         let dest2 = dest.clone();
         let (res_tx, res_rx) = mpsc::channel();
         let t = std::thread::spawn(move || {
-            let _ = res_tx.send(dl2.download_file_chunked("http://x/m", &dest2, "m", &log_fn(&logs), None, Some(&*c2), CHUNK_SIZE, CHUNK_TIMEOUT));
+            let _ = res_tx.send(dl2.download_file_chunked("http://x/m", &dest2, "m", &log_fn(&logs), None, Some(&*c2), CHUNK_SIZE, CHUNK_TIMEOUT, false));
         });
         started_rx.recv_timeout(Duration::from_secs(3)).unwrap();
         let t0 = Instant::now();
         cancel2.cancel();
         let r = res_rx.recv_timeout(Duration::from_secs(3)).unwrap();
         assert!(matches!(r, Err(DownloadError::Cancelled)) && t0.elapsed() < Duration::from_millis(1500));
+        assert!(temps(td.path()).is_empty() && !dest.exists());
         t.join().unwrap();
         drop(blocker_tx);
     }
@@ -3730,7 +4082,7 @@ mod tests {
     }
 
     #[test]
-    fn download_urls_parallel_guards_and_fail_fast() {
+    fn download_urls_chunked_guards_and_fail_fast() {
         let td = tempfile::tempdir().unwrap();
         // 磁盘不足拒绝
         let dl_disk = Downloader::with_http(Arc::new(MockHttp {
@@ -3739,7 +4091,7 @@ mod tests {
         }))
         .with_sleep(mock_sleep())
         .with_disk_free(Arc::new(|_| Some(5)));
-        let r_disk = dl_disk.download_urls_parallel(
+        let r_disk = dl_disk.download_urls(
             &[serde_json::json!({"url": "http://x/a", "filename": "a.bin", "size": 1_000_000_000i64})],
             td.path(), None, None, None, false,
         ).unwrap();
@@ -3747,21 +4099,44 @@ mod tests {
 
         // 非法文件名拒绝
         let (dl_bad, _) = test_dl(seq_handler(vec![]));
-        let r_bad = dl_bad.download_urls_parallel(
+        let r_bad = dl_bad.download_urls(
             &[serde_json::json!({"url": "http://x/a", "filename": "../a", "size": 10})],
             td.path(), None, None, None, false,
         ).unwrap();
         assert!(!r_bad.ok && r_bad.failed[0].error == "文件名不合法");
 
-        // fail_fast 只试 1 次 vs 默认 3 次
-        let item = vec![serde_json::json!({"url": "http://x/pkg.zip", "filename": "pkg.zip", "size": 10, "label": "预编译"})];
+        // fail_fast 首个失败后立即停止并把剩余文件一并记入 failed
+        let items = vec![
+            serde_json::json!({"url": "http://x/pre.zip", "filename": "pre.zip", "size": 10, "label": "预编译"}),
+            serde_json::json!({"url": "http://x/cu.zip", "filename": "cu.zip", "size": 10, "label": "cudart"}),
+        ];
         let (dl_ff, http_ff) = test_dl(Box::new(|_| Err(net_err("reset"))));
-        let r_ff = dl_ff.download_urls_parallel(&item, td.path(), None, None, None, true).unwrap();
+        let r_ff = dl_ff.download_urls(&items, td.path(), None, None, None, true).unwrap();
         assert!(!r_ff.ok && http_ff.calls.lock().unwrap().len() == 1);
+        assert_eq!(r_ff.failed.iter().map(|f| f.file.as_str()).collect::<Vec<_>>(), vec!["预编译", "cudart"]);
 
+        // 默认模式重试 3 次并继续后续文件
         let (dl_def, http_def) = test_dl(Box::new(|_| Err(net_err("reset"))));
-        let r_def = dl_def.download_urls_parallel(&item, td.path(), None, None, None, false).unwrap();
-        assert!(!r_def.ok && http_def.calls.lock().unwrap().len() == 3);
+        let r_def = dl_def.download_urls(&items, td.path(), None, None, None, false).unwrap();
+        assert!(!r_def.ok && http_def.calls.lock().unwrap().len() == 6);
+
+        // 大文件走分片、进度单调递增并汇总到 batch_total
+        let data = chunk_data();
+        let (h, _) = range_server(data.clone(), "\"v1\"", None);
+        let (dl_big, http_big) = chunk_dl(h);
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let r_big = dl_big.download_urls(
+            &[serde_json::json!({"url": "http://x/big.zip", "filename": "big.zip", "size": CHUNK_SIZE, "label": "预编译"})],
+            td.path(), None, Some(event_fn(&events)), None, false,
+        ).unwrap();
+        assert!(r_big.ok && std::fs::read(td.path().join("big.zip")).unwrap() == data);
+        assert!(http_big.calls.lock().unwrap().iter().any(|c| c.headers.iter().any(|(k, v)| k == "Range" && v == "bytes=0-0")));
+        let dones: Vec<u64> = events.lock().unwrap().iter().filter_map(|e| match e {
+            ProgressEvent::Progress { done, .. } => Some(*done),
+            _ => None,
+        }).collect();
+        assert!(!dones.is_empty() && *dones.last().unwrap() == CHUNK_SIZE);
+        assert!(dones.windows(2).all(|w| w[0] <= w[1]));
     }
 
     #[test]

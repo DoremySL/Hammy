@@ -125,19 +125,21 @@ pub fn run_subprocess_with_cancel(
     let mut child = command.spawn().map_err(|e| e.to_string())?;
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
-    let out_handle = thread::spawn(move || {
+    let (out_tx, out_rx) = std::sync::mpsc::channel();
+    let (err_tx, err_rx) = std::sync::mpsc::channel();
+    thread::spawn(move || {
         let mut buf = Vec::new();
         if let Some(mut p) = stdout_pipe {
             let _ = std::io::Read::read_to_end(&mut p, &mut buf);
         }
-        buf
+        let _ = out_tx.send(buf);
     });
-    let err_handle = thread::spawn(move || {
+    thread::spawn(move || {
         let mut buf = Vec::new();
         if let Some(mut p) = stderr_pipe {
             let _ = std::io::Read::read_to_end(&mut p, &mut buf);
         }
-        buf
+        let _ = err_tx.send(buf);
     });
     let child = Arc::new(Mutex::new(child));
     let key = register_subprocess(&child);
@@ -157,8 +159,13 @@ pub fn run_subprocess_with_cancel(
         match waited {
             Ok(Some(status)) => {
                 unregister_subprocess(key);
-                let out = out_handle.join().unwrap_or_default();
-                let err = err_handle.join().unwrap_or_default();
+                let (Some(out), Some(err)) = (
+                    recv_pipe(&out_rx, deadline, cancel),
+                    recv_pipe(&err_rx, deadline, cancel),
+                ) else {
+                    kill_and_reap(&child, 500);
+                    return Ok((None, None, None));
+                };
                 return Ok((status.code(), Some(out), Some(err)));
             }
             Err(_) => {
@@ -169,6 +176,24 @@ pub fn run_subprocess_with_cancel(
         }
         thread::sleep(poll);
         poll = (poll * 2).min(Duration::from_millis(50));
+    }
+}
+
+fn recv_pipe(
+    rx: &std::sync::mpsc::Receiver<Vec<u8>>,
+    deadline: Instant,
+    cancel: &dyn CancelFlag,
+) -> Option<Vec<u8>> {
+    loop {
+        if cancel.is_cancelled() || Instant::now() > deadline {
+            return None;
+        }
+        let rem = deadline.saturating_duration_since(Instant::now());
+        match rx.recv_timeout(rem.min(Duration::from_millis(20))) {
+            Ok(buf) => return Some(buf),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Some(Vec::new()),
+        }
     }
 }
 

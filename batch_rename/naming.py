@@ -145,16 +145,15 @@ _COMPANION_SUFFIXES = (".nfo", ".srt", ".zh.srt", "-poster.jpg")
 
 def rename_companion_files(old_video: Path, new_video: Path,
                             suffixes: Tuple[str, ...] = _COMPANION_SUFFIXES) -> None:
-    """同步重命名同目录下的伴随文件。"""
+    """同步重命名或移动伴随文件。"""
     old_stem = old_video.stem
     new_stem = new_video.stem
-    parent = new_video.parent
 
     for suffix in suffixes:
-        old_file = parent / f"{old_stem}{suffix}"
+        old_file = old_video.parent / f"{old_stem}{suffix}"
         if not path_exists(old_file):
             continue
-        new_file = parent / f"{new_stem}{suffix}"
+        new_file = new_video.parent / f"{new_stem}{suffix}"
         try:
             if path_exists(new_file):
                 logger.debug(f"[伴随] 目标已存在，跳过: {new_file.name}")

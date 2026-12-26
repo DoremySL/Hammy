@@ -1,15 +1,16 @@
-# ===== 便携依赖=====
+# ===== 便携依赖 =====
 python/
 ffmpeg/
 
-# ===== 试验功能自动创建=====
+# ===== 试验功能自动创建 =====
 llama.cpp/
 models/
-pixai-tagger/
-faster-whisper/
+Tagger/
+transcribe/
+ort-embedding/
 UV-Tool/
 
-# ===== 运行时=====
+# ===== 运行时 =====
 _workspace/
 
 # ===== Python 缓存 =====
@@ -21,8 +22,15 @@ __pycache__/
 build/
 dist/
 
-# ===== golden 对拍（本机生成，含视频元数据，不入库）=====
-rust/crates/hammy-engine/tests/fixtures/golden/golden.json
-
-# ===== Rust 构建产物 =====
+# ===== Rust / Tauri 构建与测试产物 =====
 rust/target/
+rust/src-tauri/gen/
+**/*.rs.bk
+rust/crates/hammy-engine/tests/fixtures/golden/golden.json
+rust/crates/hammy-engine/tests/fixtures/golden/work/
+rust/tools/e2e/out/
+rust/tools/e2e/tmp/
+rust/tools/e2e/stub_llama_exe/target/
+
+# ===== 本地临时 =====
+*.log

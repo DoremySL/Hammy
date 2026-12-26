@@ -338,7 +338,7 @@ function showDedupInterlude(msg, withScanBtn = true) {
     const hintMap = {
       fast: '粗略比对时长几乎相同的视频，筛出同一视频的相似版本',
       normal: '比对时长相差 ≤15s的视频，筛出带剪辑软件开头结尾的相似版本',
-      extreme: '比对时长相差 ≤35s，视频文件较多时不推荐使用',
+      extreme: '比对时长相差 ≤35s 且不限宽高比，视频文件较多时不推荐使用',
     };
     const setMode = (m) => {
       _dedupMode = m;
@@ -357,17 +357,48 @@ function showDedupInterlude(msg, withScanBtn = true) {
   $('#dedupSub').textContent = '';
 }
 
-function renderDedupScanning(msg) {
+function renderDedupScanning(msg, withProgress = false) {
   const body = $('#dedupBody');
+  const progHtml = withProgress
+    ? '<div class="dedup-prog" id="dedupScanProg" hidden><div class="dedup-prog-bar" id="dedupScanBar"></div></div>' +
+      '<div class="hint" id="dedupScanDetail"></div>'
+    : '';
   body.innerHTML = '<div class="dedup-interlude"><div class="dedup-spinner"></div>' +
-    `<div>${esc(msg || '正在扫描…')}</div></div>`;
+    `<div id="dedupScanMsg">${esc(msg || '正在扫描…')}</div>${progHtml}</div>`;
   $('#dedupOk').style.display = 'none';
   $('#dedupSub').textContent = '';
 }
 
+const _SIMILAR_STAGE_TEXT = {
+  probe: '读取视频信息',
+  phase1: '粗筛抽帧',
+  phase2: '精细比对',
+  finalize: '整理比对结果…',
+};
+
+window.__onSimilarScanProgress = (ev) => {
+  if (!_dedupScanning || !ev) return;
+  const detail = $('#dedupScanDetail');
+  const prog = $('#dedupScanProg');
+  const bar = $('#dedupScanBar');
+  if (!detail) return;
+  const stageText = _SIMILAR_STAGE_TEXT[ev.stage] || '正在扫描';
+  const total = Number(ev.total) || 0;
+  const cur = Math.min(total, Number(ev.cur) || 0);
+  if (total > 0) {
+    const pct = Math.round(cur / total * 100);
+    if (prog) prog.hidden = false;
+    if (bar) bar.style.width = pct + '%';
+    detail.textContent = `${stageText} · ${cur} / ${total}（${pct}%）`;
+  } else {
+    if (prog && ev.stage === 'finalize') prog.hidden = true;
+    detail.textContent = stageText;
+  }
+};
+
 async function scanSimilar() {
   const gen = ++_dedupGen;
-  renderDedupScanning('正在扫描相似视频…（关闭窗口可中止）');
+  renderDedupScanning('正在扫描相似视频…（关闭窗口可中止）', true);
   _dedupScanning = true;
   const r = await callApi('find_similar_versions', _dedupMode);
   _dedupScanning = false;

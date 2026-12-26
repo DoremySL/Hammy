@@ -291,7 +291,7 @@ pub fn items_hash(items: &[TagItem]) -> String {
     format!("{:x}", h.finalize())
 }
 
-/// [`items_hash`] 的 payload 构造（独立出来供黄金串测试）。
+/// [`items_hash`] 的 payload 构造（只含 keyword/description/related 三键，与 Python TermRecall 规范化一致）。
 fn py_json_dumps(items: &[TagItem]) -> String {
     let mut out = String::from("[");
     for (i, it) in items.iter().enumerate() {
@@ -299,11 +299,10 @@ fn py_json_dumps(items: &[TagItem]) -> String {
             out.push_str(", ");
         }
         out.push_str(&format!(
-            "{{\"keyword\": {}, \"description\": {}, \"related\": {}, \"group\": {}}}",
+            "{{\"keyword\": {}, \"description\": {}, \"related\": {}}}",
             serde_json::to_string(&it.keyword).unwrap_or_default(),
             serde_json::to_string(&it.description).unwrap_or_default(),
             serde_json::to_string(&it.related).unwrap_or_default(),
-            serde_json::to_string(&it.group).unwrap_or_default(),
         ));
     }
     out.push(']');
@@ -1444,7 +1443,7 @@ mod tests {
                 group: String::new(),
             },
         ];
-        assert_eq!(items_hash(&two), "037a152da652af371f4016c9b0048329");
+        assert_eq!(items_hash(&two), "4b891a2fa00e2c839179bacdb222ace7");
 
         let it = |k: &str, d: &str, r: &str| TagItem {
             keyword: k.to_string(),
@@ -1492,6 +1491,7 @@ mod tests {
         hammy_infra::downloader::HttpResponse {
             status: 200,
             headers: vec![("Content-Length".to_string(), body.len().to_string())],
+            final_url: None,
             reader: Box::new(std::io::Cursor::new(body.to_vec())),
         }
     }

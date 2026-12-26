@@ -331,6 +331,14 @@ pub fn python_round(x: f64) -> i64 {
     }
 }
 
+/// Python `round(x, 2)` 对位。
+pub fn py_round2(x: f64) -> f64 {
+    if !x.is_finite() {
+        return x;
+    }
+    format!("{x:.2}").parse().unwrap_or(x)
+}
+
 /// Python `round(x, 3)` 对位：按十进制正确舍入（非 scaled 乘除）。
 pub fn py_round3(x: f64) -> f64 {
     if !x.is_finite() {
@@ -524,11 +532,12 @@ pub fn py_path_str(p: &Path) -> String {
 
 // ═══ 公共哈希 / 语言 / 时间戳工具 ═════════════════════════════
 
-/// 抽样 MD5（与 Python `partial_file_md5` 一致）：<= 2*chunk 读全文件，否则读首尾各 chunk。
+/// 抽样 MD5：<= 2*chunk 读全文件；否则 mid_tail 读中段+尾段各 chunk，否则首+尾。
 pub fn partial_file_md5(
     path: impl AsRef<Path>,
     chunk_size: usize,
     size_hint: Option<u64>,
+    mid_tail: bool,
 ) -> io::Result<String> {
     let lp = to_long_path(path);
     let size = match size_hint {
@@ -547,6 +556,9 @@ pub fn partial_file_md5(
             h.update(&buf[..n]);
         }
     } else {
+        if mid_tail {
+            f.seek(SeekFrom::Start((size - chunk_size as u64) / 2))?;
+        }
         let mut rem = chunk_size;
         while rem > 0 {
             let want = rem.min(buf.len());
@@ -557,7 +569,7 @@ pub fn partial_file_md5(
             h.update(&buf[..n]);
             rem -= n;
         }
-        f.seek(SeekFrom::End(-(chunk_size as i64)))?;
+        f.seek(SeekFrom::Start(size - chunk_size as u64))?;
         let mut rem = chunk_size;
         while rem > 0 {
             let want = rem.min(buf.len());

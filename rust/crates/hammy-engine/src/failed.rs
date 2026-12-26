@@ -6,10 +6,13 @@ use std::path::{Path, PathBuf};
 use log::{info, warn};
 
 use crate::env::FAILED_DIR;
-use crate::naming::{CollisionStatus, MAX_COLLISION_SUFFIX, path_stem, path_suffix, resolve_collision};
+use crate::naming::{
+    COMPANION_SUFFIXES, CollisionStatus, MAX_COLLISION_SUFFIX, path_stem, path_suffix,
+    rename_companion_files, resolve_collision,
+};
 use crate::utils::{path_exists, rename_file, to_long_path};
 
-/// 把文件移入自身目录的 <subdir>/ 子目录，并带上同名 .nfo；返回 (ok, dest, err)。
+/// 把文件移入自身目录的 <subdir>/ 子目录，并带上伴随文件；返回 (ok, dest, err)。
 pub fn move_with_companion(full_path: &str, subdir: &str) -> (bool, Option<PathBuf>, String) {
     match move_with_companion_inner(full_path, subdir) {
         Ok(v) => v,
@@ -53,18 +56,7 @@ fn move_with_companion_inner(
             },
         ));
     }
-    let src_nfo = p.with_extension("nfo");
-    if path_exists(&src_nfo) {
-        let dst_nfo = dest.with_extension("nfo");
-        let (nfo_ok, nfo_err) = rename_file(&src_nfo, &dst_nfo);
-        if !nfo_ok {
-            let name = src_nfo
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_default();
-            warn!("移动伴随 NFO 失败: {name}: {nfo_err}");
-        }
-    }
+    rename_companion_files(&p, &dest, &COMPANION_SUFFIXES);
     Ok((true, Some(dest), String::new()))
 }
 

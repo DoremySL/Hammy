@@ -23,25 +23,25 @@ from batch_rename.utils import force_rmtree
 
 # 稳定版构建信息（升级时同步更新）
 STABLE_VERSION = "v1.2.0"
-STABLE_BUILD_TAG = "b13368"
+STABLE_BUILD_TAG = "b13700"
 _STABLE_BASE = f"https://github.com/ggml-org/llama.cpp/releases/download/{STABLE_BUILD_TAG}/"
 _STABLE_BUILDS = [
     {"type": "cuda", "ver": "13.5",
      "precompiled_url": _STABLE_BASE + f"llama-{STABLE_BUILD_TAG}-bin-win-cuda-13.5-x64.zip",
-     "precompiled_size": 229711961,
+     "precompiled_size": 229815294,
      "cudart_url": _STABLE_BASE + "cudart-llama-bin-win-cuda-13.5-x64.zip",
      "cudart_size": 426314199},
     {"type": "cuda", "ver": "12.4",
      "precompiled_url": _STABLE_BASE + f"llama-{STABLE_BUILD_TAG}-bin-win-cuda-12.4-x64.zip",
-     "precompiled_size": 389543210,
+     "precompiled_size": 392401784,
      "cudart_url": _STABLE_BASE + "cudart-llama-bin-win-cuda-12.4-x64.zip",
      "cudart_size": 391443627},
     {"type": "vulkan", "ver": "",
      "precompiled_url": _STABLE_BASE + f"llama-{STABLE_BUILD_TAG}-bin-win-vulkan-x64.zip",
-     "precompiled_size": 30696248, "cudart_url": "", "cudart_size": 0},
+     "precompiled_size": 31190404, "cudart_url": "", "cudart_size": 0},
     {"type": "cpu", "ver": "",
      "precompiled_url": _STABLE_BASE + f"llama-{STABLE_BUILD_TAG}-bin-win-cpu-x64.zip",
-     "precompiled_size": 27446602, "cudart_url": "", "cudart_size": 0},
+     "precompiled_size": 27790321, "cudart_url": "", "cudart_size": 0},
 ]
 GITHUB_TAG_API = "https://api.github.com/repos/ggml-org/llama.cpp/releases/tags/"
 GITHUB_API = "https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=5"
@@ -52,6 +52,7 @@ _AUTO_PROXIES = (
 )
 _PROXY_PROBE_BYTES = 8 << 20
 _PROXY_PROBE_WINDOW = 3.0
+_PROXY_PROBE_GRACE = 0.5
 _PROXY_PROBE_TIMEOUT = 5.0
 
 _PRE_RES = [
@@ -133,13 +134,17 @@ def _proxy_url(proxy: str, url: str) -> str:
     return f"{p}/{url}"
 
 
-def _rank_proxies(target_url: str, stop_event: Optional[threading.Event] = None,
+def _source_name(src: str) -> str:
+    return src or "GitHub 直连"
+
+
+def _rank_sources(target_url: str, stop_event: Optional[threading.Event] = None,
                   dbg: Optional[Callable[[str], None]] = None) -> List[str]:
-    """并发测速内置加速站，返回可用站（快→慢）。"""
-    proxies = list(_AUTO_PROXIES)
+    """并发测速直连与内置加速源，返回可用源（快→慢）。"""
+    sources = ["", *_AUTO_PROXIES]
     if stop_event is not None and stop_event.is_set():
         raise InstallCancelled()
-    state = {p: {"n": 0, "first_at": None, "done_at": None, "err": ""} for p in proxies}
+    state = {p: {"n": 0, "done_at": None, "err": ""} for p in sources}
     lock = threading.Lock()
     abort = threading.Event()
 
@@ -150,7 +155,6 @@ def _rank_proxies(target_url: str, stop_event: Optional[threading.Event] = None,
     def _worker(proxy: str) -> None:
         head = bytearray()
         n = 0
-        first_at: Optional[float] = None
         try:
             req = urllib.request.Request(
                 _proxy_url(proxy, target_url),
@@ -168,9 +172,6 @@ def _rank_proxies(target_url: str, stop_event: Optional[threading.Event] = None,
                         if len(head) < 4:
                             head.extend(chunk[:4 - len(head)])
                         n += len(chunk)
-                        if first_at is None:
-                            first_at = time.monotonic()
-                            _set(proxy, first_at=first_at)
                         _set(proxy, n=n)
                 finally:
                     stop_watch()
@@ -189,10 +190,11 @@ def _rank_proxies(target_url: str, stop_event: Optional[threading.Event] = None,
 
     start = time.monotonic()
     threads = [threading.Thread(target=_worker, args=(p,), daemon=True,
-                                name="llama-proxy-probe") for p in proxies]
+                                name="llama-source-probe") for p in sources]
     for t in threads:
         t.start()
     deadline = start + _PROXY_PROBE_WINDOW
+    grace_applied = False
     cancelled = False
     while time.monotonic() < deadline:
         if stop_event is not None and stop_event.is_set():
@@ -201,6 +203,9 @@ def _rank_proxies(target_url: str, stop_event: Optional[threading.Event] = None,
         with lock:
             if all(st["done_at"] is not None or st["err"] for st in state.values()):
                 break
+            if not grace_applied and any(st["done_at"] is not None for st in state.values()):
+                deadline = min(deadline, time.monotonic() + _PROXY_PROBE_GRACE)
+                grace_applied = True
         time.sleep(0.05)
     abort.set()
     end = time.monotonic()
@@ -211,19 +216,18 @@ def _rank_proxies(target_url: str, stop_event: Optional[threading.Event] = None,
     ok = [(p, st) for p, st in snap.items() if not st["err"] and st["n"] > 0]
 
     def _speed(st: Dict[str, Any]) -> float:
-        if st["done_at"] is not None:
-            return st["n"] / max(st["done_at"] - (st["first_at"] or start), 1e-6)
-        return st["n"] / max(end - start, 1e-6)
+        elapsed = (st["done_at"] if st["done_at"] is not None else end) - start
+        return st["n"] / max(elapsed, 1e-6)
 
     ok.sort(key=lambda item: -_speed(item[1]))
     ranked = [p for p, _ in ok]
     if dbg is not None:
-        parts = [f"{p} {_speed(st) / (1 << 20):.2f}MB/s" for p, st in ok]
+        parts = [f"{_source_name(p)} {_speed(st) / (1 << 20):.2f}MB/s" for p, st in ok]
         ranked_set = set(ranked)
-        parts += [f"{p} 失败({st['err'] or '超时'})"
+        parts += [f"{_source_name(p)} 失败({st['err'] or '超时'})"
                   for p, st in snap.items() if p not in ranked_set]
         if parts:
-            dbg("加速源测速: " + ", ".join(parts))
+            dbg("下载源测速: " + ", ".join(parts))
     return ranked
 
 
@@ -379,11 +383,25 @@ def get_latest_release_assets(force: bool = False,
             _cache_lock.notify_all()
 
 
-def _log_network_fallback(log_fn, llama_dir: Path) -> None:
+def _log_network_fallback(log_fn, llama_dir: Path, build_tag: str = "") -> None:
+    hint = f"{build_tag} 预编译包" if build_tag else "Windows 预编译包"
     log_fn("网络原因导致失败时，请稍后再试；也可手动下载解压安装：")
-    log_fn("打开 https://github.com/ggml-org/llama.cpp/releases 下载对应 zip"
-           "（cuda 预编译包，内含 llama-server.exe）")
+    log_fn(f"打开 https://github.com/ggml-org/llama.cpp/releases 下载对应 zip"
+           f"（{hint}，内含 llama-server.exe）")
     log_fn(f"解压后放入 {llama_dir} 文件夹，重新打开设置刷新状态即可。")
+
+
+def _clean_invalid_zip(path: Path) -> None:
+    """删除非 zip 魔数的半成品文件。"""
+    if not path.is_file():
+        return
+    try:
+        with open(path, "rb") as fh:
+            head = fh.read(4)
+    except OSError:
+        return
+    if head != b"PK\x03\x04":
+        path.unlink(missing_ok=True)
 
 
 def _normalize_layout(target: Path, exe_name: str) -> bool:
@@ -405,10 +423,13 @@ def _normalize_layout(target: Path, exe_name: str) -> bool:
                 d.rmdir()
             except OSError:
                 pass
-        try:
-            nested.rmdir()
-        except OSError:
-            pass
+        cur = nested
+        while cur != target and cur != cur.parent:
+            try:
+                cur.rmdir()
+            except OSError:
+                break
+            cur = cur.parent
     return (target / exe_name).is_file()
 
 
@@ -435,6 +456,7 @@ def install(build_sel: str, log_fn=None, proxy: str = "",
 
     if build_sel == "manual":
         llama_dir.mkdir(parents=True, exist_ok=True)
+        (llama_dir / ".version").unlink(missing_ok=True)
         models_dir = get_models_dir()
         models_dir.mkdir(parents=True, exist_ok=True)
         log_fn("已创建 llama.cpp 文件夹（手动安装模式）。")
@@ -458,7 +480,9 @@ def install(build_sel: str, log_fn=None, proxy: str = "",
     steps = InstallSteps(2, weights=[90, 10])
     dl_step, extract_step = 1, 2
     if channel == "stable":
-        ch = {"tag": f"{STABLE_VERSION} · {STABLE_BUILD_TAG}", "builds": _stable_builds()}
+        ch = {"tag": f"{STABLE_VERSION} · {STABLE_BUILD_TAG}",
+              "version": STABLE_BUILD_TAG,
+              "builds": _stable_builds()}
     else:
         try:
             _check_cancel()
@@ -469,6 +493,7 @@ def install(build_sel: str, log_fn=None, proxy: str = "",
             _log_network_fallback(log_fn, llama_dir)
             return {"ok": False, "error": f"获取 release 失败: {e}"}
         ch = release["channels"][0]
+    build_ver = str(ch.get("version") or ch.get("tag") or "").strip()
     build = _parse_build_sel(build_sel, ch["builds"])
     if build is None:
         return {"ok": False, "error": f"未找到构建: {build_sel}"}
@@ -476,12 +501,18 @@ def install(build_sel: str, log_fn=None, proxy: str = "",
         _check_cancel()
     except InstallCancelled:
         return {"ok": False, "cancelled": True, "error": "安装已取消"}
-    llama_dir.mkdir(parents=True, exist_ok=True)
-
+    llama_dir.parent.mkdir(parents=True, exist_ok=True)
+    staging_dir = llama_dir.parent / ".llama_staging"
+    if staging_dir.exists():
+        force_rmtree(staging_dir)
+    dl_dir = staging_dir / "_dl"
+    out_dir = staging_dir / "out"
     key = build["key"]
-    pre_zip = llama_dir / f"_pre_{key}.zip"
-    cu_zip = llama_dir / f"_cudart_{key}.zip"
+    pre_zip = dl_dir / f"_pre_{key}.zip"
+    cu_zip = dl_dir / f"_cudart_{key}.zip"
     try:
+        dl_dir.mkdir(parents=True, exist_ok=True)
+        out_dir.mkdir(parents=True, exist_ok=True)
         tag = build["type"] + ((" " + build["ver"]) if build["ver"] else "")
         log_fn(f"开始安装 llama.cpp（{ch['tag']} · {tag}）…")
         _check_cancel()
@@ -498,6 +529,10 @@ def install(build_sel: str, log_fn=None, proxy: str = "",
                           "size": int(build.get("cudart_size") or 0),
                           "label": "cudart"})
         total_bytes = sum(e["size"] for e in items)
+        from . import models_downloader
+        disk_err = models_downloader._disk_error(str(staging_dir), total_bytes * 3)
+        if disk_err:
+            return {"ok": False, "error": disk_err}
         dl_lock = threading.Lock()
         dl_state = {"done_base": 0, "total": total_bytes, "log_pct": -1}
 
@@ -523,7 +558,6 @@ def install(build_sel: str, log_fn=None, proxy: str = "",
             steps.push(dl_step, pct)
 
         steps.push(dl_step)
-        from . import models_downloader
         dbg = debug_log()
 
         def _download_log(msg: str) -> None:
@@ -534,9 +568,11 @@ def install(build_sel: str, log_fn=None, proxy: str = "",
 
         def _try_source(src: str) -> bool:
             nonlocal r, pending
-            r = models_downloader.download_urls_parallel(
+            for e in pending:
+                _clean_invalid_zip(dl_dir / e["filename"])
+            r = models_downloader.download_urls(
                 [{**e, "url": _proxy_url(src, e["url"])} for e in pending],
-                str(llama_dir), log_fn=_download_log, progress_cb=_dl_progress,
+                str(dl_dir), log_fn=_download_log, progress_cb=_dl_progress,
                 cancel_event=stop_event, fail_fast=not proxy)
             if r.get("cancelled"):
                 raise InstallCancelled()
@@ -553,30 +589,30 @@ def install(build_sel: str, log_fn=None, proxy: str = "",
                     dl_state["done_base"] += sum(int(e["size"] or 0) for e in done)
             return False
 
-        ranked_proxies: Optional[List[str]] = None
+        ranked_sources: Optional[List[str]] = None
 
         def _run_sources() -> bool:
-            nonlocal ranked_proxies
+            nonlocal r, ranked_sources
             if proxy:
                 _try_source(proxy)
                 return bool(r.get("ok"))
-            if _try_source(""):
-                return True
             if not pending:
                 return False
-            if ranked_proxies is None:
-                ranked_proxies = _rank_proxies(pending[0]["url"], stop_event, dbg)
-            if ranked_proxies:
-                dbg(f"GitHub 直连下载失败，改用加速源 {ranked_proxies[0]}…")
-            else:
-                dbg("加速源测速均失败，跳过加速源")
-            for i, src in enumerate(ranked_proxies):
+            if ranked_sources is None:
+                log_fn("正在测速选择下载源…")
+                ranked_sources = _rank_sources(pending[0]["url"], stop_event, dbg)
+            if not ranked_sources:
+                dbg("下载源测速均失败")
+                r = {"ok": False, "error": "所有下载源测速均失败"}
+                return False
+            dbg(f"选用最快下载源：{_source_name(ranked_sources[0])}")
+            for i, src in enumerate(ranked_sources):
                 if _try_source(src):
                     return True
                 if not pending:
                     return False
-                if i + 1 < len(ranked_proxies):
-                    dbg(f"加速源 {src}下载失败，改用加速源 {ranked_proxies[i + 1]}…")
+                if i + 1 < len(ranked_sources):
+                    dbg(f"{_source_name(src)} 下载失败，改用 {_source_name(ranked_sources[i + 1])}…")
             return bool(r.get("ok"))
 
         if not _run_sources() and channel == "stable" and pending:
@@ -599,21 +635,23 @@ def install(build_sel: str, log_fn=None, proxy: str = "",
                     if changed:
                         log_fn(f"稳定版内置地址失效，改用构建列表中的 {STABLE_BUILD_TAG} 资产重试…")
                         for e in changed:
-                            (llama_dir / e["filename"]).unlink(missing_ok=True)
+                            p = dl_dir / e["filename"]
+                            p.unlink(missing_ok=True)
+                            models_downloader._delete_chunk_temp(str(p))
                         for e in pending:
                             e["url"], e["size"] = fallback[e["label"]]
                         with dl_lock:
                             dl_state["total"] = dl_state["done_base"] + sum(e["size"] for e in pending)
                             dl_state["log_pct"] = -1
-                        ranked_proxies = None
+                        ranked_sources = None
                         _run_sources()
         if not r.get("ok"):
             errs = "；".join(dict.fromkeys(str(f["error"]) for f in r.get("failed") or []))
-            _log_network_fallback(log_fn, llama_dir)
+            _log_network_fallback(log_fn, llama_dir, tag)
             if proxy:
                 log_fn(f"提示：当前加速代理站 {proxy} 可能已失效或暂时不稳定。")
                 log_fn("可用浏览器/搜索引擎搜索「GitHub 加速代理」查找最新可用地址，")
-                log_fn("回到安装弹窗的「加速代理地址」中换一个再试；也可改用「优先 GitHub 直连」或「手动安装」。")
+                log_fn("回到安装弹窗的「加速代理地址」中换一个再试；也可改用「自动选择下载源」或「手动安装」。")
             else:
                 log_fn("GitHub 直连与内置加速源均下载失败：请稍后再试，或在安装弹窗手动填写加速代理地址。")
             return {"ok": False, "error": f"下载失败: {errs or r.get('error') or '未知错误'}"}
@@ -621,16 +659,35 @@ def install(build_sel: str, log_fn=None, proxy: str = "",
         _check_cancel()
         steps.push(extract_step)
         with zipfile.ZipFile(pre_zip) as z:
-            z.extractall(llama_dir)
+            z.extractall(out_dir)
         if build.get("cudart_url"):
             _check_cancel()
             with zipfile.ZipFile(cu_zip) as z:
-                z.extractall(llama_dir)
+                z.extractall(out_dir)
         else:
             log_fn("该版本无独立 cudart 包，跳过")
 
-        if not _normalize_layout(llama_dir, exe_name):
+        if not _normalize_layout(out_dir, exe_name):
             return {"ok": False, "error": "解压后未找到 llama-server.exe，目录结构可能异常"}
+        if build_ver:
+            (out_dir / ".version").write_text(build_ver, encoding="utf-8")
+        backup_dir = llama_dir.parent / ".llama_old"
+        if backup_dir.exists():
+            force_rmtree(backup_dir)
+        had_old = llama_dir.exists()
+        if had_old:
+            llama_dir.rename(backup_dir)
+        try:
+            out_dir.rename(llama_dir)
+        except Exception:
+            if had_old and backup_dir.exists():
+                backup_dir.rename(llama_dir)
+            raise
+        if had_old and backup_dir.exists():
+            try:
+                force_rmtree(backup_dir)
+            except Exception:
+                pass
         models_dir = get_models_dir()
         models_dir.mkdir(parents=True, exist_ok=True)
         log_fn(f"[完成] 安装完成：llama.cpp（{tag}）已就绪，请进入本地推理页面下载模型或将模型放入 {models_dir}")
@@ -645,8 +702,8 @@ def install(build_sel: str, log_fn=None, proxy: str = "",
     except Exception as e:
         return {"ok": False, "error": f"安装失败: {e}"}
     finally:
-        pre_zip.unlink(missing_ok=True)
-        cu_zip.unlink(missing_ok=True)
+        if staging_dir.exists():
+            force_rmtree(staging_dir)
 
 
 def remove(log_fn=None) -> Dict[str, Any]:

@@ -66,6 +66,15 @@ async function refreshTaggerBadges() {
   } catch (e) {}
 }
 
+async function refreshTranscribeBadges() {
+  if (!state.transcribeEnabled) return;
+  try {
+    const ids = await apiCall('get_transcribe_transcribed_ids');
+    if (ids) state.transcribeTranscribedIds = new Set(ids);
+    _patchVisibleBadges();
+  } catch (e) {}
+}
+
 function _patchVisibleBadges() {
   for (const [, card] of _cardMap) {
     const v = card._video;

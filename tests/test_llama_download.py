@@ -13,7 +13,7 @@ from gui_app import llama_cpp, llama_install
 
 
 class _InstallEnv:
-    PROBE_RANK = ()
+    PROBE_RANK = ("",)
 
     def _fake_build(self):
         return {"type": "cuda", "ver": "13", "key": "cuda-13",
@@ -31,7 +31,7 @@ class _InstallEnv:
                            {"id": "pre", "tag": "b123", "builds": [self._fake_build()]}]}),
             mock.patch.object(llama_install, "_STABLE_BUILDS", [self._fake_build()]),
             mock.patch("gui_app.llama_install._fetch_stable_build_from_api", return_value=None),
-            mock.patch.object(llama_install, "_rank_proxies", return_value=list(self.PROBE_RANK)),
+            mock.patch.object(llama_install, "_rank_sources", return_value=list(self.PROBE_RANK)),
         ):
             p.start()
             self.addCleanup(p.stop)
@@ -73,17 +73,41 @@ class TestInstallLifecycle(unittest.TestCase, _InstallEnv):
 
     def test_failed_and_bad_zip_clean_partial(self):
         llama_dir = self._patch_env()
-        pre_zip = llama_dir / "_pre_cuda-13.zip"
+        staging_dir = llama_dir.parent / ".llama_staging"
         for status in ("fail", "readme_zip"):
-            with mock.patch("gui_app.models_downloader.download_urls_parallel",
+            with mock.patch("gui_app.models_downloader.download_urls",
                             side_effect=lambda items, d, s=status, **_: self._fake_dl(items, d, s)):
                 r = llama_cpp.install("cuda-13")
             self.assertFalse(r["ok"])
-            self.assertFalse(pre_zip.exists())
+            self.assertFalse(staging_dir.exists())
+
+    def test_atomic_upgrade_replaces_old_dll_and_preserves_on_failure(self):
+        llama_dir = self._patch_env()
+        staging_dir = llama_dir.parent / ".llama_staging"
+        llama_dir.mkdir(parents=True)
+        old_dll = llama_dir / "old.dll"
+        old_dll.write_bytes(b"old")
+
+        for status in ("fail", "readme_zip", "cancel"):
+            with mock.patch("gui_app.models_downloader.download_urls",
+                            side_effect=lambda items, d, s=status, **_: self._fake_dl(items, d, s)):
+                r = llama_cpp.install("cuda-13")
+            self.assertFalse(r["ok"])
+            self.assertTrue(old_dll.exists())
+            self.assertFalse(staging_dir.exists())
+
+        p, _ = self._capture_llama_config()
+        with p, mock.patch("gui_app.models_downloader.download_urls",
+                           side_effect=lambda items, d, **_: self._fake_dl(items, d, "zip")):
+            r = llama_cpp.install("cuda-13")
+        self.assertTrue(r["ok"])
+        self.assertTrue((llama_dir / "llama-server.exe").is_file())
+        self.assertFalse(old_dll.exists())
+        self.assertFalse(staging_dir.exists())
 
     def test_cancel_mid_and_before_start(self):
         llama_dir = self._patch_env()
-        pre_zip = llama_dir / "_pre_cuda-13.zip"
+        staging_dir = llama_dir.parent / ".llama_staging"
         ev = threading.Event()
         seen = {}
 
@@ -91,16 +115,16 @@ class TestInstallLifecycle(unittest.TestCase, _InstallEnv):
             seen["ev"] = cancel_event
             return self._fake_dl(items, dest_root, "cancel", cancel_event)
 
-        with mock.patch("gui_app.models_downloader.download_urls_parallel", side_effect=_cancel_dl):
+        with mock.patch("gui_app.models_downloader.download_urls", side_effect=_cancel_dl):
             r = llama_cpp.install("cuda-13", stop_event=ev)
         self.assertTrue(not r["ok"] and r["cancelled"] and seen["ev"] is ev)
-        self.assertFalse(pre_zip.exists())
+        self.assertFalse(staging_dir.exists())
 
         ev2 = threading.Event()
         ev2.set()
         r2 = llama_cpp.install("cuda-13", stop_event=ev2)
         self.assertTrue(not r2["ok"] and r2["cancelled"])
-        self.assertFalse(pre_zip.exists())
+        self.assertFalse(staging_dir.exists())
 
     def test_unknown_channel_fails(self):
         self._patch_env()
@@ -111,12 +135,12 @@ class TestInstallLifecycle(unittest.TestCase, _InstallEnv):
     def test_install_auto_and_manual_enable_switches(self):
         llama_dir = self._patch_env()
         p, writes = self._capture_llama_config()
-        with p, mock.patch("gui_app.models_downloader.download_urls_parallel",
+        with p, mock.patch("gui_app.models_downloader.download_urls",
                            side_effect=lambda items, d, **_: self._fake_dl(items, d, "zip")):
             r = llama_cpp.install("cuda-13")
         self.assertTrue(r["ok"])
         self.assertEqual(writes[-1], {"enabled": True, "integrate": True})
-        self.assertFalse((llama_dir / "_pre_cuda-13.zip").exists())
+        self.assertFalse((llama_dir.parent / ".llama_staging").exists())
 
         with p:
             r2 = llama_cpp.install("manual")
@@ -246,7 +270,7 @@ class TestReleaseChannels(unittest.TestCase):
 
 class TestInstallAutoSources(unittest.TestCase, _InstallEnv):
     ACC = tuple(f"https://acc{i}" for i in range(1, 6))
-    PROBE_RANK = ACC
+    PROBE_RANK = ("", *ACC)
 
     def setUp(self):
         p = mock.patch.object(llama_install, "_AUTO_PROXIES", self.ACC)
@@ -273,7 +297,7 @@ class TestInstallAutoSources(unittest.TestCase, _InstallEnv):
                     "failed": [{"file": it["label"], "error": "reset"} for it in failed],
                     "dir": dest_root}
 
-        with p, mock.patch("gui_app.models_downloader.download_urls_parallel", side_effect=_dl):
+        with p, mock.patch("gui_app.models_downloader.download_urls", side_effect=_dl):
             return llama_cpp.install("cuda-13", log_fn=lambda _s: None, proxy=proxy)
 
     def test_direct_success_single_pass(self):
@@ -308,16 +332,191 @@ class TestInstallAutoSources(unittest.TestCase, _InstallEnv):
             return {"ok": False, "error": "磁盘空间不足：约需 1 GB，剩余 1 MB",
                     "downloaded": 0, "failed": [], "cancelled": False, "dir": ""}
 
-        with p, mock.patch("gui_app.models_downloader.download_urls_parallel", side_effect=_dl):
+        with p, mock.patch("gui_app.models_downloader.download_urls", side_effect=_dl):
             r = llama_cpp.install("cuda-13", log_fn=lambda _s: None)
         self.assertEqual(len(calls), 1)
         self.assertIn("磁盘空间不足", r["error"])
 
     def test_manual_proxy_single_pass_without_fail_fast(self):
-        r = self._install(proxy="https://p", failed_urls={
-            "https://p/http://x/pre.zip", "https://p/http://x/cudart.zip"})
+        self._patch_env()
+        p, _ = self._capture_llama_config()
+        failed_urls = {"https://p/http://x/pre.zip", "https://p/http://x/cudart.zip"}
+
+        def _dl(items, dest_root, fail_fast=False, **_):
+            self.calls.append(([it["url"] for it in items], fail_fast))
+            for it in items:
+                (Path(dest_root) / it["filename"]).write_bytes(b"partial")
+            return {"ok": False, "cancelled": False, "downloaded": 0,
+                    "failed": [{"file": it["label"], "error": "reset"} for it in items],
+                    "dir": dest_root}
+
+        with p, mock.patch.object(llama_install, "_rank_sources") as rank_mock, \
+             mock.patch("gui_app.models_downloader.download_urls", side_effect=_dl):
+            r = llama_cpp.install("cuda-13", log_fn=lambda _s: None, proxy="https://p")
         self.assertFalse(r["ok"])
-        self.assertEqual(self.calls, [([f"https://p/http://x/{n}.zip" for n in ("pre", "cudart")], False)])
+        rank_mock.assert_not_called()
+        self.assertEqual(self.calls, [(sorted(failed_urls, reverse=True), False)])
+
+    def test_proxy_ranked_faster_tried_before_direct(self):
+        self.PROBE_RANK = (self.ACC[2], "", self.ACC[0])
+        r = self._install(failed_urls={
+            f"{self.ACC[2]}/http://x/pre.zip",
+            f"{self.ACC[2]}/http://x/cudart.zip",
+        })
+        self.assertTrue(r["ok"])
+        self.assertEqual([batch for batch, _ in self.calls], [
+            [f"{self.ACC[2]}/http://x/pre.zip", f"{self.ACC[2]}/http://x/cudart.zip"],
+            ["http://x/pre.zip", "http://x/cudart.zip"],
+        ])
+
+    def test_all_probes_fail_skips_download(self):
+        self.PROBE_RANK = ()
+        self._patch_env()
+        p, _ = self._capture_llama_config()
+        with p, mock.patch("gui_app.models_downloader.download_urls") as dl_mock:
+            r = llama_cpp.install("cuda-13", log_fn=lambda _s: None)
+        self.assertFalse(r["ok"])
+        self.assertIn("测速", r["error"])
+        dl_mock.assert_not_called()
+
+    def test_dirty_partial_zip_cleaned_before_retry(self):
+        self._patch_env()
+        p, _ = self._capture_llama_config()
+        seen_exists = []
+
+        def _dl(items, dest_root, **_):
+            pre = Path(dest_root) / items[0]["filename"]
+            seen_exists.append(pre.exists())
+            if len(seen_exists) == 1:
+                pre.write_bytes(b"<html>error</html>")
+                return {"ok": False, "cancelled": False, "downloaded": 0,
+                        "failed": [{"file": it["label"], "error": "reset"} for it in items],
+                        "dir": dest_root}
+            for it in items:
+                with zipfile.ZipFile(Path(dest_root) / it["filename"], "w") as z:
+                    z.writestr("llama-server.exe", "MZ")
+            return {"ok": True, "cancelled": False, "downloaded": len(items),
+                    "failed": [], "dir": dest_root}
+
+        with p, mock.patch("gui_app.models_downloader.download_urls", side_effect=_dl):
+            r = llama_cpp.install("cuda-13", log_fn=lambda _s: None)
+        self.assertTrue(r["ok"])
+        self.assertEqual(seen_exists, [False, False])
+
+    def test_disk_shortage_rejected_before_probe(self):
+        self._patch_env()
+        p, _ = self._capture_llama_config()
+        with p, mock.patch("gui_app.models_downloader.shutil.disk_usage") as du, \
+             mock.patch.object(llama_install, "_rank_sources") as rank_mock, \
+             mock.patch("gui_app.models_downloader.download_urls") as dl_mock:
+            du.return_value.free = 500
+            r = llama_cpp.install("cuda-13", log_fn=lambda _s: None)
+        self.assertFalse(r["ok"])
+        self.assertIn("磁盘空间不足", r["error"])
+        rank_mock.assert_not_called()
+        dl_mock.assert_not_called()
+
+    def test_network_fallback_uses_build_tag(self):
+        logs = []
+        llama_install._log_network_fallback(logs.append, Path("x"), "vulkan")
+        text = "\n".join(logs)
+        self.assertIn("vulkan 预编译包", text)
+        self.assertNotIn("cuda", text.lower())
+
+
+class TestRankSources(unittest.TestCase):
+    def _make_resp(self, payload: bytes, delay: float = 0.0):
+        class _Resp:
+            def __init__(self):
+                self._offset = 0
+                self._closed = False
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                self.close()
+
+            def close(self):
+                self._closed = True
+
+            def read(self, size):
+                if self._closed or self._offset >= len(payload):
+                    return b""
+                if delay:
+                    time.sleep(delay)
+                chunk = payload[self._offset:self._offset + size]
+                self._offset += len(chunk)
+                return chunk
+
+        return _Resp()
+
+    def test_probes_direct_and_proxies_together_and_ranks_by_speed(self):
+        target = "https://github.com/org/repo/releases/download/b1/a.zip"
+        proxies = ("https://fast", "https://badzip", "https://err")
+        seen_urls = []
+        seen_lock = threading.Lock()
+        zip_data = b"PK\x03\x04" + b"0" * (llama_install._PROXY_PROBE_BYTES - 4)
+
+        def fake_urlopen(req, timeout=5.0):
+            url = req.full_url
+            with seen_lock:
+                seen_urls.append(url)
+            if url == target:
+                return self._make_resp(zip_data, delay=0.002)
+            if url == f"https://fast/{target}":
+                return self._make_resp(zip_data, delay=0.0)
+            if url == f"https://badzip/{target}":
+                return self._make_resp(b"HTML" + b"0" * (llama_install._PROXY_PROBE_BYTES - 4))
+            raise OSError("connection refused")
+
+        logs = []
+        with mock.patch.object(llama_install, "_AUTO_PROXIES", proxies), \
+             mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            ranked = llama_install._rank_sources(target, dbg=logs.append)
+
+        self.assertEqual(set(seen_urls), {target, *(f"{p}/{target}" for p in proxies)})
+        self.assertEqual(ranked, ["https://fast", ""])
+        self.assertTrue(any("GitHub 直连" in m for m in logs))
+        self.assertTrue(any("响应非 zip" in m for m in logs))
+
+    def test_cancelled_raises(self):
+        ev = threading.Event()
+        ev.set()
+        with self.assertRaises(llama_install.InstallCancelled):
+            llama_install._rank_sources("http://x/a.zip", stop_event=ev)
+
+    def test_fast_source_exits_early_before_window(self):
+        target = "https://github.com/org/repo/releases/download/b1/a.zip"
+        zip_data = b"PK\x03\x04" + b"0" * (llama_install._PROXY_PROBE_BYTES - 4)
+        hang_ev = threading.Event()
+
+        class _HangResp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                self.close()
+
+            def close(self):
+                hang_ev.set()
+
+            def read(self, size):
+                hang_ev.wait(5)
+                return b""
+
+        def fake_urlopen(req, timeout=5.0):
+            if req.full_url == target:
+                return self._make_resp(zip_data)
+            return _HangResp()
+
+        with mock.patch.object(llama_install, "_AUTO_PROXIES", ("https://hang",)), \
+             mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            t0 = time.monotonic()
+            ranked = llama_install._rank_sources(target)
+            elapsed = time.monotonic() - t0
+        self.assertEqual(ranked, [""])
+        self.assertLess(elapsed, llama_install._PROXY_PROBE_WINDOW - 0.5)
 
 
 if __name__ == "__main__":

@@ -396,18 +396,16 @@ pub fn clear_probe_cache() {
 
 /// 文件头尾指纹 MD5。
 fn _file_fingerprint(video_path: &str, size: u64) -> Option<String> {
-    partial_file_md5(video_path, _PROBE_FP_CHUNK as usize, Some(size)).ok()
+    partial_file_md5(video_path, _PROBE_FP_CHUNK as usize, Some(size), false).ok()
 }
 
 /// 生成探针缓存键。
 fn _cache_key(video_path: &str, config: &Config, kind: &str) -> Option<(String, u64)> {
     let md = path_stat(video_path).ok()?;
-    let mtime = md
-        .modified()
-        .ok()?
-        .duration_since(std::time::UNIX_EPOCH)
-        .ok()?
-        .as_nanos();
+    let mtime: i128 = match md.modified().ok()?.duration_since(std::time::UNIX_EPOCH) {
+        Ok(d) => d.as_nanos() as i128,
+        Err(e) => -(e.duration().as_nanos() as i128),
+    };
     let per_point = if kind == "direct" {
         config.frames_per_point
     } else {

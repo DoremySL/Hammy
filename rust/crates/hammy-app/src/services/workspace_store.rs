@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex, MutexGuard};
 use std::time::SystemTime;
 
+use rusqlite::OptionalExtension;
 use serde_json::{json, Map, Value};
 
 use hammy_engine::utils::{normcase_normpath, path_exists, path_stat, to_long_path};
@@ -747,14 +748,14 @@ pub fn remove_history_by_keys(keys: &[(String, String)]) -> io::Result<()> {
 }
 
 /// 从 history_tags 及缓存 nfo_xml 中删除指定视频的一条标签。
-pub fn delete_history_tag(vid: &str, tag: &str) -> bool {
+pub fn delete_history_tag(vid: &str, tag: &str) -> io::Result<bool> {
     let db = workspace_db_file();
     if !db.exists() {
-        return false;
+        return Ok(false);
     }
     let target = tag.trim();
     if target.is_empty() {
-        return false;
+        return Ok(false);
     }
     with_db_tx(&db, WORKSPACE_SCHEMA, false, |tx| {
         let row: Option<(String, String)> = tx
@@ -763,7 +764,7 @@ pub fn delete_history_tag(vid: &str, tag: &str) -> bool {
                 [vid],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
-            .ok();
+            .optional()?;
         let Some((orig, nfo_xml)) = row else {
             return Ok(false);
         };
@@ -783,7 +784,6 @@ pub fn delete_history_tag(vid: &str, tag: &str) -> bool {
         }
         Ok(true)
     })
-    .unwrap_or(false)
 }
 
 // ═══ 测试辅助 ══════════════════════════════════════════════════

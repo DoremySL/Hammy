@@ -1,6 +1,7 @@
-//! 简易视频去重：大小分组 + 头尾部分哈希 → 移入 _duplicates/ 子目录（Python `batch_rename/dedup.py` 对位）。
+//! 简易视频去重：大小分组 + 中尾部分哈希 → 移入 _duplicates/ 子目录。
 
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use std::sync::OnceLock;
 
 use fancy_regex::Regex;
@@ -9,74 +10,61 @@ use serde::Serialize;
 
 pub use crate::env::DUPLICATES_DIR;
 use crate::failed::move_with_companion;
-use crate::utils::{normcase_normpath, partial_file_md5, path_stat};
+use crate::naming::path_stem;
+use crate::utils::{normcase_normpath, partial_file_md5, path_exists, path_stat};
 
-/// 头 / 尾各读取的字节数
 const _CHUNK: usize = 1024 * 1024;
+const _SUB_SUFFIXES: [&str; 2] = [".srt", ".zh.srt"];
 
 // ═══ 部分哈希 ══════════════════════════════════════════════════
 
-/// 读取文件头尾各 _CHUNK 字节计算 MD5，失败返回 None。
+/// 读取文件中段与尾段各 _CHUNK 字节计算 MD5，失败返回 None。
 pub fn partial_hash(path: &str) -> Option<String> {
-    partial_file_md5(path, _CHUNK, None).ok()
+    partial_file_md5(path, _CHUNK, None, true).ok()
+}
+
+// ═══ 保留排序 ══════════════════════════════════════════════════
+
+fn copy_markers_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)[（(\[]\d{1,3}[)）\]]|副本|拷贝|(?:^|[\s_-])(?:copy|dup)(?=$|[\s_\d-])|_\d{1,3}$",
+        )
+        .expect("static pattern infallible")
+    })
+}
+
+fn has_companion_sub(path: &str) -> bool {
+    let p = Path::new(path);
+    let parent = p.parent().unwrap_or(Path::new(""));
+    let stem = path_stem(p);
+    _SUB_SUFFIXES
+        .iter()
+        .any(|suf| path_exists(parent.join(format!("{stem}{suf}"))))
+}
+
+/// 文件与命名保留优先级排序键（越小越优先）。
+pub fn file_keep_key(path: &str) -> (u8, usize, usize, usize, String) {
+    let norm = normcase_normpath(path);
+    let pp = Path::new(&norm);
+    let stem = path_stem(pp);
+    let markers = copy_markers_re()
+        .find_iter(&stem)
+        .filter_map(Result::ok)
+        .count();
+    (
+        u8::from(!has_companion_sub(path)),
+        markers,
+        pp.components().count(),
+        stem.chars().count(),
+        norm,
+    )
 }
 
 // ═══ 查找重复 ══════════════════════════════════════════════════
 
-/// 副本标记："(1)" 一类计数后缀、"副本/copy" 字样
-fn copy_markers_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(r"(?i)[（(\[]\d{1,3}[)）\]]|副本|copy").expect("static pattern infallible")
-    })
-}
-
-/// Python 对位 `_norm = normcase(normpath(p))`。
-fn _norm(path: &str) -> String {
-    normcase_normpath(path)
-}
-
-/// Python 对位 `_dedup_sort_key` 前三段（p 已 norm）：(目录, 副本标记数, stem 长度)。
-fn _dedup_sort_key_parts(p: &str) -> (String, usize, usize) {
-    // os.path.splitext(os.path.basename(p))[0]
-    let basename = splitext_stem(p);
-    let marker_count = copy_markers_re()
-        .find_iter(&basename)
-        .filter_map(Result::ok)
-        .count();
-    let dirname = match std::path::Path::new(p).parent() {
-        Some(d) if d.as_os_str().is_empty() => String::new(),
-        Some(d) => d.to_string_lossy().to_string(),
-        None => String::new(),
-    };
-    (dirname, marker_count, basename.chars().count())
-}
-
-/// os.path.splitext stem 语义（genericpath._splitext，忽略前导点）；与 `naming::path_stem`（pathlib 语义）在前导点名字上分叉。
-fn splitext_stem(path: &str) -> String {
-    let chars: Vec<char> = path.chars().collect();
-    // os.path.basename：最后一个 / 或 \ 之后
-    let start = chars
-        .iter()
-        .rposition(|c| *c == '/' || *c == '\\')
-        .map_or(0, |i| i + 1);
-    match chars.iter().rposition(|c| *c == '.') {
-        // dotIndex > sepIndex（basename 内即 dot 存在于末组件）
-        Some(d) if d >= start => {
-            let mut i = start;
-            while i < d {
-                if chars[i] != '.' {
-                    return chars[start..d].iter().collect();
-                }
-                i += 1;
-            }
-            chars[start..].iter().collect()
-        }
-        _ => chars[start..].iter().collect(),
-    }
-}
-
-/// 去重分组结果（Python 对位 dict：键序 keeps→remove→size，B 层数据契约）。
+/// 去重分组结果。
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct DupGroup {
     pub keeps: Vec<String>,
@@ -84,92 +72,129 @@ pub struct DupGroup {
     pub size: u64,
 }
 
-/// 查找内容重复分组：preferred（normcase 已处理集合）内成员全保留，无已处理成员时按排序保留第一个。
-pub fn find_duplicates(paths: &[String], preferred: Option<&HashSet<String>>) -> Vec<DupGroup> {
+/// 查找内容重复分组（使用预收集文件大小跳过重复 stat）。
+pub fn find_duplicates_with_sizes(
+    paths: &[String],
+    preferred: Option<&HashSet<String>>,
+    sizes: Option<&HashMap<String, u64>>,
+) -> Vec<DupGroup> {
     let empty = HashSet::new();
     let pref = preferred.unwrap_or(&empty);
-    // 1) 按文件大小分组（大小不同必然不重复）
-    // Python dict 插入序 = 首现序，用 order Vec + HashMap 复刻（分组顺序可观察）
+
     let mut size_order: Vec<u64> = Vec::new();
     let mut by_size: HashMap<u64, Vec<String>> = HashMap::new();
     for p in paths {
-        let Ok(st) = path_stat(p) else { continue };
-        let size = st.len();
+        let size = match sizes.and_then(|m| m.get(p).copied()) {
+            Some(s) => s,
+            None => match path_stat(p) {
+                Ok(st) => st.len(),
+                Err(_) => continue,
+            },
+        };
         if !by_size.contains_key(&size) {
             size_order.push(size);
         }
         by_size.entry(size).or_default().push(p.clone());
     }
 
-    let mut groups: Vec<DupGroup> = Vec::new();
+    let mut candidates: Vec<(u64, String)> = Vec::new();
     for size in size_order {
         let same_size = &by_size[&size];
         if same_size.len() < 2 {
             continue;
         }
-        // 2) 同大小内再按部分哈希分组
-        let mut hash_order: Vec<String> = Vec::new();
-        let mut by_hash: HashMap<String, Vec<String>> = HashMap::new();
         for p in same_size {
-            let Some(digest) = partial_file_md5(p, _CHUNK, Some(size)).ok() else {
-                continue; // 无法读取 → 跳过，不参与判重
-            };
-            if !by_hash.contains_key(&digest) {
-                hash_order.push(digest.clone());
-            }
-            by_hash.entry(digest).or_default().push(p.clone());
-        }
-
-        for digest in hash_order {
-            let Some(dup) = by_hash.remove(&digest) else {
-                continue;
-            };
-            if dup.len() < 2 {
-                continue;
-            }
-            let mut keyed: Vec<((String, usize, usize), String, String)> = dup
-                .into_iter()
-                .map(|p| {
-                    let norm = _norm(&p);
-                    let key = _dedup_sort_key_parts(&norm);
-                    (key, norm, p)
-                })
-                .collect();
-            // 排序键末位是 normcase 路径（唯一），全序无平局，稳定性不影响结果
-            keyed.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-            let prefers_any = keyed.iter().any(|(_, norm, _)| pref.contains(norm));
-            let keeps: Vec<String>;
-            let remove: Vec<String>;
-            if prefers_any {
-                let mut keep_v = Vec::new();
-                let mut remove_v = Vec::new();
-                for (_, norm, p) in keyed {
-                    if pref.contains(&norm) {
-                        keep_v.push(p);
-                    } else {
-                        remove_v.push(p);
-                    }
-                }
-                keeps = keep_v;
-                remove = remove_v;
-            } else {
-                let mut sorted: Vec<String> = keyed.into_iter().map(|(_, _, p)| p).collect();
-                let first = sorted.remove(0);
-                // Python 对位 `p not in keeps`：按原始字符串值比较
-                remove = sorted
-                    .into_iter()
-                    .filter(|p| p.as_str() != first.as_str())
-                    .collect();
-                keeps = vec![first];
-            }
-            groups.push(DupGroup {
-                keeps,
-                remove,
-                size,
-            });
+            candidates.push((size, p.clone()));
         }
     }
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .min(8)
+        .min(candidates.len());
+    let chunk = candidates.len().div_ceil(workers);
+    let digests: Vec<Option<String>> = std::thread::scope(|s| {
+        let handles: Vec<_> = candidates
+            .chunks(chunk)
+            .map(|slice| {
+                s.spawn(move || {
+                    slice
+                        .iter()
+                        .map(|(size, p)| partial_file_md5(p, _CHUNK, Some(*size), true).ok())
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        let mut out = Vec::with_capacity(candidates.len());
+        for h in handles {
+            match h.join() {
+                Ok(v) => out.extend(v),
+                Err(e) => std::panic::resume_unwind(e),
+            }
+        }
+        out
+    });
+
+    let mut key_order: Vec<(u64, String)> = Vec::new();
+    let mut by_key: HashMap<(u64, String), Vec<String>> = HashMap::new();
+    for ((size, p), digest) in candidates.into_iter().zip(digests) {
+        let Some(digest) = digest else { continue };
+        let k = (size, digest);
+        if !by_key.contains_key(&k) {
+            key_order.push(k.clone());
+        }
+        by_key.entry(k).or_default().push(p);
+    }
+
+    let mut groups: Vec<DupGroup> = Vec::new();
+    for k in key_order {
+        let size = k.0;
+        let Some(dup) = by_key.remove(&k) else {
+            continue;
+        };
+        if dup.len() < 2 {
+            continue;
+        }
+        let mut keyed: Vec<((u8, usize, usize, usize, String), String)> = dup
+            .into_iter()
+            .map(|p| (file_keep_key(&p), p))
+            .collect();
+        keyed.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let prefers_any = keyed.iter().any(|(key, _)| pref.contains(&key.4));
+        let (keeps, remove) = if prefers_any {
+            let mut keep_v = Vec::new();
+            let mut remove_v = Vec::new();
+            for (key, p) in keyed {
+                if pref.contains(&key.4) {
+                    keep_v.push(p);
+                } else {
+                    remove_v.push(p);
+                }
+            }
+            (keep_v, remove_v)
+        } else {
+            let mut sorted: Vec<String> = keyed.into_iter().map(|(_, p)| p).collect();
+            let first = sorted.remove(0);
+            let rem = sorted.into_iter().filter(|p| p != &first).collect();
+            (vec![first], rem)
+        };
+        groups.push(DupGroup {
+            keeps,
+            remove,
+            size,
+        });
+    }
     groups
+}
+
+/// 查找内容重复分组：preferred（normcase 已处理集合）内成员全保留，无已处理成员时按排序保留第一个。
+pub fn find_duplicates(paths: &[String], preferred: Option<&HashSet<String>>) -> Vec<DupGroup> {
+    find_duplicates_with_sizes(paths, preferred, None)
 }
 
 // ═══ 执行移动 ══════════════════════════════════════════════════
@@ -208,7 +233,6 @@ pub fn move_to_duplicates(remove_paths: &[String]) -> (Vec<String>, Vec<String>)
 mod tests {
     use super::*;
     use std::fs;
-    use std::path::Path;
 
     struct TempRoot(tempfile::TempDir);
 
@@ -240,16 +264,26 @@ mod tests {
         assert_eq!(partial_hash(&tiny1), partial_hash(&tiny2));
         assert!(partial_hash(&format!("{}/nope.mp4", t.root())).is_none());
 
-        let mid = vec![b'M'; 1024 * 1024];
-        let mut ca = vec![b'A'; 1024 * 1024];
-        ca.extend(&mid);
-        ca.extend(vec![b'A'; 1024 * 1024]);
-        let mut cb = vec![b'A'; 1024 * 1024];
-        cb.extend(&mid);
-        cb.extend(vec![b'Z'; 1024 * 1024]);
+        let m = 1024 * 1024;
+        let mut ca = vec![b'A'; m];
+        ca.extend(vec![b'M'; m]);
+        ca.extend(vec![b'T'; m]);
+        let mut cb = vec![b'B'; m];
+        cb.extend(vec![b'M'; m]);
+        cb.extend(vec![b'T'; m]);
+        let mut cc = vec![b'A'; m];
+        cc.extend(vec![b'X'; m]);
+        cc.extend(vec![b'T'; m]);
+        let mut cd = vec![b'A'; m];
+        cd.extend(vec![b'M'; m]);
+        cd.extend(vec![b'Z'; m]);
         let ha = t.write("big_a.mp4", &ca);
         let hb = t.write("big_b.mp4", &cb);
-        assert_ne!(partial_hash(&ha), partial_hash(&hb));
+        let hc = t.write("big_c.mp4", &cc);
+        let hd = t.write("big_d.mp4", &cd);
+        assert_eq!(partial_hash(&ha), partial_hash(&hb));
+        assert_ne!(partial_hash(&ha), partial_hash(&hc));
+        assert_ne!(partial_hash(&ha), partial_hash(&hd));
     }
 
     #[test]
@@ -273,7 +307,7 @@ mod tests {
     }
 
     #[test]
-    fn keep_selection_prefers_original_and_shortest_path() {
+    fn keep_selection_rules() {
         let t = TempRoot::new();
         let deep = t.write("x/y/z/deep.mp4", &b"dup1".repeat(50));
         let shallow = t.write("top.mp4", &b"dup1".repeat(50));
@@ -284,6 +318,38 @@ mod tests {
         let copy1 = t.write("x (1).mp4", &b"dup2".repeat(50));
         let g2 = find_duplicates(&[copy1.clone(), long_orig.clone()], None);
         assert_eq!((&g2[0].keeps, &g2[0].remove), (&vec![long_orig], &vec![copy1]));
+
+        // 跨目录：无副本标记优先于目录字典序
+        let copy_a = t.write("a/video (1).mp4", &b"dup3".repeat(50));
+        let orig_z = t.write("z/video.mp4", &b"dup3".repeat(50));
+        let g3 = find_duplicates(&[copy_a.clone(), orig_z.clone()], None);
+        assert_eq!((&g3[0].keeps, &g3[0].remove), (&vec![orig_z], &vec![copy_a]));
+
+        // 伴随字幕优先保留
+        let bare = t.write("bare.mp4", &b"dup4".repeat(50));
+        let subbed = t.write("z/very_long_name_1.mp4", &b"dup4".repeat(50));
+        t.write("z/very_long_name_1.zh.srt", b"1\n00:00:00,000 --> 00:00:01,000\nhi\n");
+        let g4 = find_duplicates(&[bare.clone(), subbed.clone()], None);
+        assert_eq!((&g4[0].keeps, &g4[0].remove), (&vec![subbed], &vec![bare]));
+
+        // 扩展副本标记不误伤 copyright
+        let orig_cr = t.write("copyright_notice.mp4", &b"dup5".repeat(50));
+        let c1 = t.write("video 拷贝.mp4", &b"dup5".repeat(50));
+        let c2 = t.write("video_1.mp4", &b"dup5".repeat(50));
+        let g5 = find_duplicates(&[c1.clone(), c2.clone(), orig_cr.clone()], None);
+        assert_eq!(g5[0].keeps, vec![orig_cr]);
+        let rem_set: HashSet<&String> = g5[0].remove.iter().collect();
+        assert_eq!(rem_set, [&c1, &c2].into_iter().collect());
+    }
+
+    #[test]
+    fn find_duplicates_uses_presupplied_sizes() {
+        let t = TempRoot::new();
+        let a = t.write("a.mp4", &b"same".repeat(50));
+        let b = t.write("b.mp4", &b"same".repeat(50));
+        let sizes: HashMap<String, u64> = [(a.clone(), 200), (b.clone(), 200)].into_iter().collect();
+        let g = find_duplicates_with_sizes(&[a, b], None, Some(&sizes));
+        assert_eq!(g.len(), 1);
     }
 
     #[test]
@@ -291,37 +357,41 @@ mod tests {
         let t = TempRoot::new();
         let pend = t.write("x.mp4", &b"dup3".repeat(50));
         let proc = t.write("a very long processed name.mp4", &b"dup3".repeat(50));
-        let pref: HashSet<String> = [_norm(&proc)].into_iter().collect();
+        let pref: HashSet<String> = [normcase_normpath(&proc)].into_iter().collect();
         let g = find_duplicates(&[pend.clone(), proc.clone()], Some(&pref));
         assert_eq!((&g[0].keeps, &g[0].remove), (&vec![proc.clone()], &vec![pend.clone()]));
 
-        // 全部已处理 → 全部保留，不删任何文件
-        let all_pref: HashSet<String> = [_norm(&pend), _norm(&proc)].into_iter().collect();
+        let all_pref: HashSet<String> = [normcase_normpath(&pend), normcase_normpath(&proc)]
+            .into_iter()
+            .collect();
         let g2 = find_duplicates(&[pend, proc], Some(&all_pref));
         assert_eq!(g2[0].keeps.len(), 2);
         assert!(g2[0].remove.is_empty());
     }
 
     #[test]
-    fn move_to_duplicates_lifecycle() {
+    fn move_to_duplicates_moves_all_companions() {
         let t = TempRoot::new();
         let keep = t.write("keep.mp4", &b"data".repeat(100));
         let dup = t.write("dup.mp4", &b"data".repeat(100));
+        for suf in [".nfo", ".srt", ".zh.srt", "-poster.jpg"] {
+            t.write(&format!("dup{suf}"), b"x");
+        }
         let (moved, errors) = move_to_duplicates(std::slice::from_ref(&dup));
         assert_eq!(moved, vec![dup.clone()]);
         assert!(errors.is_empty());
-        assert!(!Path::new(&dup).exists());
         assert!(Path::new(&keep).exists());
-        assert!(t.0.path().join(DUPLICATES_DIR).join("dup.mp4").exists());
+        for suf in [".mp4", ".nfo", ".srt", ".zh.srt", "-poster.jpg"] {
+            assert!(!t.0.path().join(format!("dup{suf}")).exists());
+            assert!(t.0.path().join(DUPLICATES_DIR).join(format!("dup{suf}")).exists());
+        }
 
-        // 同名冲突自动追加 _1 后缀
         let dup2 = t.write("dup.mp4", &b"data2".repeat(100));
         let (moved2, errors2) = move_to_duplicates(std::slice::from_ref(&dup2));
         assert_eq!(moved2, vec![dup2]);
         assert!(errors2.is_empty());
         assert!(t.0.path().join(DUPLICATES_DIR).join("dup_1.mp4").exists());
 
-        // 不存在的文件上报错误
         let ghost = format!("{}/ghost.mp4", t.root());
         let (moved3, errors3) = move_to_duplicates(&[ghost]);
         assert!(moved3.is_empty());

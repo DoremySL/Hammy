@@ -40,14 +40,16 @@ class TestDedup(unittest.TestCase):
         b = self._write("b.mp4", b"tiny")
         self.assertEqual(partial_hash(a), partial_hash(b))
 
-    def test_partial_hash_head_tail_distinction(self):
-        # 头尾不同、中间相同 → 哈希应不同（验证确实读了头尾两段）
-        big = 3 * 1024 * 1024  # 3MB，触发头尾采样
-        a = self._write("a.mp4", b"A" * 1024 * 1024 + b"M" * 1024 * 1024 + b"A" * 1024 * 1024)
-        b = self._write("b.mp4", b"A" * 1024 * 1024 + b"M" * 1024 * 1024 + b"Z" * 1024 * 1024)
-        with open(a, "rb") as fh:
-            self.assertEqual(len(fh.read()), big)
-        self.assertNotEqual(partial_hash(a), partial_hash(b))
+    def test_partial_hash_mid_tail_ignores_head_metadata(self):
+        # 3MB 大文件：仅头 1MB 元数据不同 → 哈希相同；中段或尾段不同 → 哈希不同
+        m = 1024 * 1024
+        a = self._write("a.mp4", b"H1" * (m // 2) + b"M" * m + b"T" * m)
+        b = self._write("b.mp4", b"H2" * (m // 2) + b"M" * m + b"T" * m)
+        c = self._write("c.mp4", b"H1" * (m // 2) + b"X" * m + b"T" * m)
+        d = self._write("d.mp4", b"H1" * (m // 2) + b"M" * m + b"Z" * m)
+        self.assertEqual(partial_hash(a), partial_hash(b))
+        self.assertNotEqual(partial_hash(a), partial_hash(c))
+        self.assertNotEqual(partial_hash(a), partial_hash(d))
 
     def test_partial_hash_nonexistent_returns_none(self):
         self.assertIsNone(partial_hash(str(self.root / "nope.mp4")))
@@ -97,6 +99,31 @@ class TestDedup(unittest.TestCase):
         groups = find_duplicates([copy1, long_orig])
         self.assertEqual(groups[0]["keeps"], [long_orig])
         self.assertEqual(groups[0]["remove"], [copy1])
+
+    def test_find_duplicates_marker_beats_dir_across_dirs(self):
+        # 跨目录时无副本标记优先于目录字典序
+        copy_a = self._write("a/video (1).mp4", b"dup content" * 50)
+        orig_z = self._write("z/video.mp4", b"dup content" * 50)
+        groups = find_duplicates([copy_a, orig_z])
+        self.assertEqual(groups[0]["keeps"], [orig_z])
+        self.assertEqual(groups[0]["remove"], [copy_a])
+
+    def test_find_duplicates_companion_sub_wins(self):
+        # 带伴随字幕优先保留
+        bare = self._write("a.mp4", b"dup content" * 50)
+        subbed = self._write("z/very_long_name_1.mp4", b"dup content" * 50)
+        self._write("z/very_long_name_1.zh.srt", b"1\n00:00:00,000 --> 00:00:01,000\nhi\n")
+        groups = find_duplicates([bare, subbed])
+        self.assertEqual(groups[0]["keeps"], [subbed])
+        self.assertEqual(groups[0]["remove"], [bare])
+
+    def test_find_duplicates_copy_markers_extended(self):
+        orig = self._write("copyright_notice.mp4", b"dup content" * 50)
+        c1 = self._write("video 拷贝.mp4", b"dup content" * 50)
+        c2 = self._write("video_1.mp4", b"dup content" * 50)
+        groups = find_duplicates([c1, c2, orig])
+        self.assertEqual(groups[0]["keeps"], [orig])
+        self.assertEqual(set(groups[0]["remove"]), {c1, c2})
 
     def test_find_duplicates_prefers_processed(self):
         # 已处理视频优先保留，待处理副本推荐移除

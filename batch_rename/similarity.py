@@ -1,41 +1,43 @@
-"""同内容不同版本视频比对核心：抽帧指纹 + 平移对齐 + 头尾多余量推断。"""
+"""同内容不同版本视频比对核心：定点/分窗指纹 + 平移对齐 + 聚组。"""
 from __future__ import annotations
 
+from pathlib import Path
 import threading
-from bisect import bisect_left, bisect_right
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
+from .dedup import file_keep_key
 from .dependencies import ffmpeg_tools
+from .env import WEAK_CONTAINER_EXTS
 from .phash import dhash_gray
 from .utils import norm_path, to_long_path
 from .video import run_subprocess_with_cancel
 
 # ── 指纹 ──
-WINDOW_POS = (0.02, 0.25, 0.50, 0.75, 0.92)  # 窗口位置（占时长比例）
-PHASE1_WINDOW = 2  # 阶段 1 粗判窗
-SHORT_VIDEO_SEC = 150.0   # 短视频时长阈值
-_FRAME_BYTES = 72         # 9x8 灰度
+SAMPLE_POS = (0.15, 0.32, 0.50, 0.68, 0.85)
+_FAST_FFMPEG_ARGS = ("-skip_loop_filter", "all", "-flags2", "fast")
+_FRAME_BYTES = 72
 _WINDOW_TIMEOUT = 60.0
-_FULL_TIMEOUT = 300.0
 
 # ── 判定 ──
-ASPECT_TOL = 0.02         # 宽高比预筛容差
-DHASH_MAX_DIST = 10       # 单帧汉明距离阈值（/64）
-MIN_MATCHED_WINDOWS = 3   # 匹配窗数下限
-SHORT_MIN_MATCH = 30      # 短视频单段匹配帧下限
-PRE_FILTER_DIST = 20      # 阶段 1 预筛阈值
+ASPECT_TOL = 0.02
+DHASH_MAX_DIST = 10
+MIN_MATCHED_WINDOWS = 3
+POINT_PHASE1_DIST = 14
+POINT_MATCH_DIST = 12
+POINT_TIGHT_DIST = 5
 
 
 @dataclass(frozen=True)
 class ScanMode:
     """扫描模式参数。"""
     dur_tol: float
-    delta_range: float
+    delta_range: int
     window_sec: float
     window_min_match: int
     windows: Tuple[int, ...] = (0, 1, 2, 3, 4)
-    short_sec: float = SHORT_VIDEO_SEC
+    phase1_windows: Tuple[int, ...] = (2,)
+    check_aspect: bool = True
     tiered_dur_tol: bool = False
 
     def dur_tol_for(self, duration: float) -> float:
@@ -43,21 +45,22 @@ class ScanMode:
         if not self.tiered_dur_tol:
             return self.dur_tol
         if duration < 60.0:
-            return 0.0
-        if duration <= 180.0:
             return 1.0
-        return 2.0
+        if duration < 180.0:
+            return 1.5
+        return self.dur_tol
 
 
-# 快速 / 常规 / 极慢
-FAST = ScanMode(2.0, 2.0, 15.0, 6, (1, 2, 3), 90.0, tiered_dur_tol=True)
-NORMAL = ScanMode(15.0, 15.0, 30.0, 8)
-EXTREME = ScanMode(35.0, 35.0, 60.0, 8)
+FAST = ScanMode(2.5, 0, 0.0, 0, (0, 1, 2, 3, 4), (1, 2),
+                check_aspect=True, tiered_dur_tol=True)
+NORMAL = ScanMode(15.0, 15, 20.0, 5, (0, 1, 2, 3, 4), (2,), check_aspect=True)
+EXTREME = ScanMode(35.0, 35, 36.0, 5, (0, 1, 2, 3, 4), (2,), check_aspect=False)
 SCAN_MODES = {"fast": FAST, "normal": NORMAL, "extreme": EXTREME}
 
 
 def _is_flat(b: bytes) -> bool:
-    return max(b) - min(b) <= 4
+    s = sorted(b)
+    return (s[54] - s[18]) <= 4
 
 
 def _frames_from_raw(raw: bytes, t0: float) -> List[Tuple[float, int]]:
@@ -71,93 +74,51 @@ def _frames_from_raw(raw: bytes, t0: float) -> List[Tuple[float, int]]:
     return out
 
 
+def _window_span(duration: float, idx: int, mode: ScanMode) -> Tuple[int, float]:
+    actual_sec = min(mode.window_sec, duration, max(4.0, duration * 0.4))
+    max_pos = max(0.0, duration - actual_sec)
+    pos = max(0, min(int(round(max_pos)),
+                     int(round(SAMPLE_POS[idx] * duration - actual_sec * 0.5))))
+    return pos, actual_sec
+
+
 def fingerprint_windows(path: str, duration: float,
                         idxs: Sequence[int],
                         stop_event: threading.Event,
                         mode: ScanMode = NORMAL) -> Dict[int, List[Tuple[float, int]]]:
-    """抽取指纹帧 [(t, hash)]：短视频整段单次解码；长片按比例多点开窗。"""
+    """抽取指纹帧 [(t, hash)]：FAST 为单帧定点，其余模式为分窗 fps=1。"""
     if not ffmpeg_tools.ffmpeg:
         ffmpeg_tools.locate()
-    vf = "fps=1,scale=9:8,format=gray"
     raw_out = ["-f", "rawvideo", "-pix_fmt", "gray", "pipe:1"]
-
-    def run(cmd: List[str], t0: float, timeout: float) -> List[Tuple[float, int]]:
-        _, stdout, _ = run_subprocess_with_cancel(cmd, timeout, stop_event)
-        return _frames_from_raw(stdout or b"", t0)
-
     src = to_long_path(path)
-    # 短视频：整段单次解码
-    if duration <= mode.short_sec:
-        cmd = ["-i", src, "-vf", vf, *raw_out]
-        return {0: run([ffmpeg_tools.ffmpeg, "-y", *cmd], 0.0, _FULL_TIMEOUT)}
     result: Dict[int, List[Tuple[float, int]]] = {}
+    point_mode = mode.window_sec <= 0
+
     for i in idxs:
         if stop_event.is_set():
             break
-        # 取整秒对齐 fps=1 采样栅格
-        pos = round(WINDOW_POS[i] * duration)
-        cmd = ["-ss", f"{pos:.3f}", "-i", src, "-t", f"{mode.window_sec:.3f}",
-               "-vf", vf, *raw_out]
-        result[i] = run([ffmpeg_tools.ffmpeg, "-y", *cmd], pos, _WINDOW_TIMEOUT)
+        if point_mode:
+            pos = round(SAMPLE_POS[i] * duration, 2)
+            cmd = [ffmpeg_tools.ffmpeg, "-y", *_FAST_FFMPEG_ARGS,
+                   "-ss", f"{pos:.3f}", "-i", src, "-frames:v", "1",
+                   "-vf", "scale=9:8,format=gray", *raw_out]
+            _, stdout, _ = run_subprocess_with_cancel(cmd, _WINDOW_TIMEOUT, stop_event)
+            raw = stdout or b""
+            if len(raw) >= _FRAME_BYTES and not _is_flat(raw[:_FRAME_BYTES]):
+                result[i] = [(pos, dhash_gray(raw[:_FRAME_BYTES]))]
+            else:
+                result[i] = []
+        else:
+            pos, sec = _window_span(duration, i, mode)
+            cmd = [ffmpeg_tools.ffmpeg, "-y", *_FAST_FFMPEG_ARGS,
+                   "-ss", f"{pos:.3f}", "-i", src, "-t", f"{sec:.3f}",
+                   "-vf", "fps=1,scale=9:8,format=gray", *raw_out]
+            _, stdout, _ = run_subprocess_with_cancel(cmd, _WINDOW_TIMEOUT, stop_event)
+            result[i] = _frames_from_raw(stdout or b"", pos)
     return result
 
 
-# ── 对齐 ──
-
-def _match_count(bin_a: List[Tuple[float, int]], bin_b: List[Tuple[float, int]],
-                 delta: float, cap: int = 10 ** 9) -> int:
-    """按平移量 delta 统计匹配帧数。"""
-    if not bin_a or not bin_b:
-        return 0
-    tb = [f[0] for f in bin_b]
-    count = 0
-    for t, h in bin_a:
-        lo = bisect_left(tb, t + delta - 0.5)
-        hi = bisect_right(tb, t + delta + 0.5)
-        for j in range(lo, hi):
-            if (h ^ bin_b[j][1]).bit_count() <= DHASH_MAX_DIST:
-                count += 1
-                break
-        if count >= cap:
-            break
-    return count
-
-
-def _bin_by_time(frames: List[Tuple[float, int]], n: int) -> List[List[Tuple[float, int]]]:
-    t0, t1 = frames[0][0], frames[-1][0]
-    if t1 <= t0:
-        return [frames]
-    bins: List[List[Tuple[float, int]]] = [[] for _ in range(n)]
-    step = (t1 - t0) / n
-    for f in frames:
-        idx = min(n - 1, int((f[0] - t0) / step))
-        bins[idx].append(f)
-    return bins
-
-
-def _bin_by_windows(frames: List[Tuple[float, int]], duration: float,
-                    window_sec: float,
-                    idxs: Sequence[int] = (0, 1, 2, 3, 4)) -> List[List[Tuple[float, int]]]:
-    """单段指纹按窗口位置切 bin。"""
-    bins: List[List[Tuple[float, int]]] = []
-    for i in idxs:
-        p = WINDOW_POS[i] * duration
-        bins.append([f for f in frames if p - 0.5 <= f[0] < p + window_sec])
-    return bins
-
-
-def pre_dist(fa: List[Tuple[float, int]], fb: List[Tuple[float, int]]) -> int:
-    """阶段 1 帧级粗筛距离。"""
-    if not fa or not fb:
-        return PRE_FILTER_DIST + 1
-    src, other = (fa, fb) if len(fa) <= len(fb) else (fb, fa)
-    k = max(0, len(src) // 2 - 1)
-    mids = src[k:k + 3]
-    near = [h for t, h in other if abs(t - mids[0][0]) <= 3.0]
-    if not near:
-        return 0  # 无近邻帧时放行粗筛，交由 align 处理大平移
-    return min((x ^ y).bit_count() for _, x in mids for y in near)
-
+# ── 匹配与对齐 ──
 
 @dataclass(frozen=True)
 class AlignResult:
@@ -168,82 +129,102 @@ class AlignResult:
     total: int
 
 
+def _match_count_map(bin_a: List[Tuple[float, int]],
+                     b_map: Dict[int, int], delta: int) -> int:
+    if not bin_a or not b_map:
+        return 0
+    count = 0
+    for t, h in bin_a:
+        hb = b_map.get(int(round(t)) + delta)
+        if hb is not None and (h ^ hb).bit_count() <= DHASH_MAX_DIST:
+            count += 1
+    return count
+
+
+def match_points(fp_a: Dict[int, List[Tuple[float, int]]],
+                 fp_b: Dict[int, List[Tuple[float, int]]],
+                 idxs: Sequence[int],
+                 quick: bool = False) -> Optional[AlignResult]:
+    """定点单帧指纹匹配。"""
+    if quick:
+        for i in idxs:
+            fa, fb = fp_a.get(i), fp_b.get(i)
+            if fa and fb and (fa[0][1] ^ fb[0][1]).bit_count() <= POINT_PHASE1_DIST:
+                return AlignResult(0.0, 1, len(idxs), 1)
+        return None
+    dists = []
+    for i in idxs:
+        fa, fb = fp_a.get(i), fp_b.get(i)
+        if fa and fb:
+            dists.append((fa[0][1] ^ fb[0][1]).bit_count())
+    hits = sum(1 for d in dists if d <= POINT_MATCH_DIST)
+    tight = sum(1 for d in dists if d <= POINT_TIGHT_DIST)
+    if hits >= MIN_MATCHED_WINDOWS or tight >= 2:
+        return AlignResult(0.0, hits, len(dists), hits)
+    return None
+
+
 def align(segs_a: List[List[Tuple[float, int]]], segs_b: List[List[Tuple[float, int]]],
           delta_dur: float, duration_a: float, duration_b: float = 0.0,
           quick: bool = False, mode: ScanMode = NORMAL) -> Optional[AlignResult]:
-    """平移试错对齐。"""
-    short = duration_a <= mode.short_sec
-    if not segs_a or not segs_b or not any(segs_a) or not any(segs_b):
+    """分窗整数秒平移对齐。"""
+    if (not segs_a or not segs_b or len(segs_a) != len(segs_b)
+            or not any(segs_a) or not any(segs_b)):
         return None
+    if not any(a and b for a, b in zip(segs_a, segs_b)):
+        return None
+
+    n_bins = len(segs_a)
     if quick:
-        bins_a, bins_b = [segs_a[0]], [segs_b[0]]
-    elif len(segs_a) > 1 and len(segs_b) > 1:
-        bins_a, bins_b = segs_a, segs_b
-    elif len(segs_a) == 1 and len(segs_b) == 1:
-        if short:
-            bins_a, bins_b = segs_a, segs_b
-        else:
-            bins_a = _bin_by_time(segs_a[0], 5)
-            bins_b = _bin_by_time(segs_b[0], 5)
-    elif len(segs_a) > 1:
-        bins_a = segs_a
-        bins_b = _bin_by_windows(segs_b[0], duration_b or duration_a,
-                                 mode.window_sec, mode.windows)
+        avail = min(len(segs_a[0]), len(segs_b[0]))
+        thr = min(mode.window_min_match, max(2, avail // 2))
     else:
-        bins_b = segs_b
-        bins_a = _bin_by_windows(segs_a[0], duration_a, mode.window_sec, mode.windows)
-    if not bins_a or not bins_b or len(bins_a) != len(bins_b):
-        return None
-    n_bins = len(bins_a)
-    probe_pair = next(((a, b) for a, b in zip(bins_a, bins_b) if a and b), None)
-    if probe_pair is None:
-        return None
+        dur_min = min(duration_a, duration_b or duration_a)
+        thr = min(mode.window_min_match, max(2, int(dur_min * 0.4) // 3))
 
-    if mode.delta_range <= 5:
-        probe_deltas = list(range(-int(mode.delta_range), int(mode.delta_range) + 1))
-    else:
-        probe_deltas = [0] + [d * s for d in range(5, int(mode.delta_range) + 1, 5)
-                              for s in (1, -1)]
-    if not any(_match_count(probe_pair[0], probe_pair[1], d, cap=2) >= 2 for d in probe_deltas):
-        return None
-
-    deltas = [float(d) for d in range(int(-mode.delta_range), int(mode.delta_range) + 1)]
-    best_delta, best_total, best_bins = 0.0, -1, []
-    for d in deltas:
-        per = [_match_count(a, b, d) for a, b in zip(bins_a, bins_b)]
+    dicts_b = [{int(round(t)): h for t, h in b} for b in segs_b]
+    best_delta, best_matched, best_total = 0, -1, -1
+    for d in range(-mode.delta_range, mode.delta_range + 1):
+        per = [_match_count_map(a, db, d) for a, db in zip(segs_a, dicts_b)]
         total = sum(per)
-        if total > best_total:
-            best_delta, best_total, best_bins = d, total, per
+        matched = sum(1 for c in per if c >= thr)
+        if (matched, total) > (best_matched, best_total):
+            best_delta, best_matched, best_total = d, matched, total
     if best_total <= 0:
         return None
-    single = n_bins == 1
-    if single and short:
-        avail = min(len(bins_a[0]), len(bins_b[0]))
-        thr = min(SHORT_MIN_MATCH, max(1, avail // 2))
-    else:
-        thr = mode.window_min_match
-    matched = sum(1 for c in best_bins if c >= thr)
-    ok = (best_bins[0] >= thr) if (quick or single) else matched >= MIN_MATCHED_WINDOWS
+    ok = (best_matched >= 1) if quick else best_matched >= MIN_MATCHED_WINDOWS
     if not ok:
         return None
-    return AlignResult(best_delta, matched, n_bins, best_total)
+    return AlignResult(float(best_delta), best_matched, n_bins, best_total)
 
 
-# ── 聚组与多余量 ──
+def match_pair(fp_a: Dict[int, List[Tuple[float, int]]],
+               fp_b: Dict[int, List[Tuple[float, int]]],
+               duration_a: float, duration_b: float,
+               mode: ScanMode = NORMAL,
+               quick: bool = False) -> Optional[AlignResult]:
+    """统一比对入口：按模式分派定点匹配或分窗对齐。"""
+    idxs = mode.phase1_windows if quick else mode.windows
+    if mode.window_sec <= 0:
+        return match_points(fp_a, fp_b, idxs, quick=quick)
+    return align([fp_a.get(i, []) for i in idxs],
+                 [fp_b.get(i, []) for i in idxs],
+                 duration_b - duration_a, duration_a, duration_b,
+                 quick=quick, mode=mode)
 
-def infer_extras(members: Sequence[str], metas: Dict[str, Dict]) -> Dict[str, float]:
-    """按时长差计算各成员相对最短版本的多余时长。"""
-    if not members:
-        return {}
-    durs = {m: float((metas.get(m) or {}).get("duration", 0.0)) for m in members}
-    base = min(durs.values())
-    return {m: d - base for m, d in durs.items()}
+
+# ── 聚组与保留 ──
+
+_CODEC_FACTOR = {"av1": 1.5, "hevc": 1.4, "vp9": 1.25, "h264": 1.0}
+_CODEC_DEFAULT_FACTOR = 0.85
+_RES_TIER_RATIO = 0.95
 
 
-def _res_height(res: str) -> int:
+def _res_area(res: str) -> int:
     try:
-        return int(res.split("x")[1])
-    except (IndexError, ValueError):
+        w, h = res.split("x")
+        return int(w) * int(h)
+    except (ValueError, AttributeError):
         return 0
 
 
@@ -256,13 +237,35 @@ def aspect_ratio(res: str) -> float:
         return 0.0
 
 
-# 编码优先级
-_CODEC_PRIORITY = {"hevc": 4, "av1": 3, "vp9": 2, "h264": 1}
+def _effective_bitrate(meta: Dict) -> float:
+    factor = _CODEC_FACTOR.get((meta.get("codec") or "").lower(), _CODEC_DEFAULT_FACTOR)
+    size = float(meta.get("size") or 0)
+    dur = float(meta.get("duration") or 0)
+    return (size / dur if dur > 0 else size) * factor
+
+
+def _is_standard_container(path: str) -> bool:
+    return Path(path).suffix.lower() not in WEAK_CONTAINER_EXTS
+
+
+def _pick_best_member(members: Sequence[str], metas: Dict[str, Dict]) -> str:
+    pool = [m for m in members if metas[m].get("has_audio")] or list(members)
+    max_area = max(_res_area(metas[m].get("resolution", "")) for m in pool)
+    if max_area > 0:
+        pool = [m for m in pool if _res_area(metas[m].get("resolution", "")) >= max_area * _RES_TIER_RATIO]
+    return min(
+        pool,
+        key=lambda m: (
+            0 if _is_standard_container(m) else 1,
+            -_effective_bitrate(metas[m]),
+            file_keep_key(m),
+        ),
+    )
 
 
 def cluster_groups(metas: Dict[str, Dict], accepted: List[Tuple[str, str, AlignResult]],
                    preferred: Optional[Set[str]] = None):
-    """union-find 聚组，返回 [{paths, keeps, extras, edges}]；preferred 优先保留已处理成员。"""
+    """union-find 聚组，返回 [{paths, keeps, edges}]；preferred 优先保留已处理成员。"""
     parent: Dict[str, str] = {}
 
     def find(x: str) -> str:
@@ -290,14 +293,8 @@ def cluster_groups(metas: Dict[str, Dict], accepted: List[Tuple[str, str, AlignR
     pref = preferred or set()
     out = []
     for root, members in groups.items():
-        extras = infer_extras(members, metas)
         keeps = [m for m in members if norm_path(m) in pref]
         if not keeps:
-            best = max(members, key=lambda m: (_res_height(metas[m].get("resolution", "")),
-                                               -extras[m],
-                                               _CODEC_PRIORITY.get(metas[m].get("codec", ""), 0),
-                                               metas[m].get("size", 0)))
-            keeps = [best]
-        out.append({"paths": members, "keeps": keeps, "extras": extras,
-                    "edges": edges_by[root]})
+            keeps = [_pick_best_member(members, metas)]
+        out.append({"paths": members, "keeps": keeps, "edges": edges_by[root]})
     return out

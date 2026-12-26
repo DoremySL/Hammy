@@ -12,6 +12,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use fancy_regex::Regex;
+use rusqlite::OptionalExtension;
 use serde_json::{json, Map, Value};
 
 use hammy_engine::config::Config;
@@ -1796,12 +1797,14 @@ pub fn get_tagger_status() -> Value {
 /// 提交 tagger 模块配置（Python `set_tagger_config`：values 原地并入模块文件）。
 pub fn set_tagger_config(values: &Value) -> Value {
     let patch = values.as_object().cloned().unwrap_or_default();
-    let _ = update_tagger_config(|c| {
+    if let Err(e) = update_tagger_config(|c| {
         for (k, v) in &patch {
             c.insert(k.clone(), v.clone());
         }
         Mutate::Modified
-    });
+    }) {
+        return json!({"ok": false, "error": format!("保存配置失败: {e}")});
+    }
     json!({"ok": true})
 }
 
@@ -1810,10 +1813,12 @@ pub fn set_tagger_enabled(enabled: bool) -> Value {
     if !tagger_dir().is_dir() {
         return json!({"ok": true, "enabled": enabled});
     }
-    let _ = update_tagger_config(|c| {
+    if let Err(e) = update_tagger_config(|c| {
         c.insert("enabled".to_string(), json!(enabled));
         Mutate::Modified
-    });
+    }) {
+        return json!({"ok": false, "error": format!("保存配置失败: {e}")});
+    }
     json!({"ok": true, "enabled": enabled})
 }
 
@@ -2409,7 +2414,8 @@ pub fn delete_tagger_tag(video_id: &str, group: &str, name: &str) -> Value {
                 [video_id],
                 |r| r.get::<_, i64>(0),
             )
-            .is_ok();
+            .optional()?
+            .is_some();
         Ok(char_ip)
     }) {
         Ok(char_ip) => json!({"ok": true, "char_ip": char_ip}),
@@ -2515,7 +2521,8 @@ pub fn rename_tagger_vid(old_vid: &str, new_vid: &str) {
                 [old_vid],
                 |r| r.get::<_, i64>(0),
             )
-            .is_ok();
+            .optional()?
+            .is_some();
         if !exists {
             return Ok(());
         }

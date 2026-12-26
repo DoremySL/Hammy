@@ -76,6 +76,8 @@ def get_status() -> Dict[str, Any]:
     """返回 llama.cpp 安装/运行状态。"""
     dir_exists = LLAMA_DIR.is_dir()
     ready = (LLAMA_DIR / EXE_NAME).is_file()
+    vf = LLAMA_DIR / ".version"
+    version = vf.read_text(encoding="utf-8").strip() if ready and vf.is_file() else ""
     with _state_lock:
         running = bool(_llama_state["running"]) and _llama_proc is not None and _llama_proc.poll() is None
         state = dict(_llama_state)
@@ -83,6 +85,7 @@ def get_status() -> Dict[str, Any]:
     return {
         "dir_exists": dir_exists,
         "ready": ready,
+        "version": version,
         "models_dir": str(get_models_dir()),
         "default_models_dir": str(MODELS_DIR),
         "models": scan_models(),

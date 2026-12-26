@@ -5,11 +5,11 @@ from typing import List, Optional, Tuple
 
 from .env import FAILED_DIR, logger
 from .utils import to_long_path, path_exists, rename_file
-from .naming import resolve_collision
+from .naming import rename_companion_files, resolve_collision
 
 
 def move_with_companion(full_path: str, subdir: str) -> Tuple[bool, Optional[Path], str]:
-    """移入自身目录的 <subdir>/ 子目录，并带上同名 .nfo。返回 (ok, dest, err)。"""
+    """移入自身目录的 <subdir>/ 子目录，并带上伴随文件。返回 (ok, dest, err)。"""
     try:
         if not path_exists(full_path):
             return False, None, "文件不存在"
@@ -24,11 +24,7 @@ def move_with_companion(full_path: str, subdir: str) -> Tuple[bool, Optional[Pat
         ok, err = rename_file(full_path, str(dest))
         if not ok:
             return False, None, err or "系统重命名失败"
-        src_nfo = p.with_suffix(".nfo")
-        if path_exists(str(src_nfo)):
-            nfo_ok, nfo_err = rename_file(str(src_nfo), str(dest.with_suffix(".nfo")))
-            if not nfo_ok:
-                logger.warning(f"移动伴随 NFO 失败: {src_nfo.name}: {nfo_err}")
+        rename_companion_files(p, dest)
         return True, dest, ""
     except OSError as e:
         return False, None, str(e)

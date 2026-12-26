@@ -168,7 +168,7 @@ impl AiError {
         }
     }
 
-    fn retry_after_secs(&self) -> Option<f64> {
+    pub fn retry_after_secs(&self) -> Option<f64> {
         match self {
             AiError::RateLimit { retry_after, .. }
             | AiError::Server { retry_after, .. }

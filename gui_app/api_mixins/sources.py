@@ -64,7 +64,8 @@ class SourcesMixin:
 
     def find_duplicates(self) -> Dict[str, Any]:
         done = discovery.processed_paths()
-        groups = dedup.find_duplicates(discovery.collect_all(), done)
+        paths, sizes = discovery.collect_with_sizes()
+        groups = dedup.find_duplicates(paths, done, sizes=sizes)
         out: List[Dict[str, Any]] = []
         total_remove = 0
         for g in groups:
@@ -92,12 +93,10 @@ class SourcesMixin:
             return {"error": "没有需要移除的文件"}
         moved, errors = dedup.move_to_duplicates(list(remove_paths))
         hist_removed = 0
-        for p in moved:
-            try:
-                if workspace_service.remove_history_for_path(p):
-                    hist_removed += 1
-            except Exception as e:
-                sys.stderr.write(f"[sources] 清理 history 失败 ({p}): {e}\n")
+        try:
+            hist_removed = workspace_service.remove_history_for_paths(moved)
+        except Exception as e:
+            sys.stderr.write(f"[sources] 清理 history 失败: {e}\n")
         result = self.scan()
         result["dedup_moved"] = len(moved)
         result["dedup_failed"] = len(errors)

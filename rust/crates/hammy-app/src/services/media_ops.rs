@@ -42,10 +42,10 @@ fn name_of(p: &str) -> String {
 }
 
 pub fn delete_history_tag(vid: &str, tag: &str) -> Value {
-    if store_delete_history_tag(vid, tag) {
-        json!({"ok": true})
-    } else {
-        json!({"ok": false, "error": "未找到对应记录或标签"})
+    match store_delete_history_tag(vid, tag) {
+        Ok(true) => json!({"ok": true}),
+        Ok(false) => json!({"ok": false, "error": "未找到对应记录或标签"}),
+        Err(e) => json!({"ok": false, "error": format!("删除标签失败: {e}")}),
     }
 }
 
@@ -290,11 +290,10 @@ pub fn export_to_folder(
                             errors.push(format!("{}: {e}", name_of(&poster.to_string_lossy())))
                         }
                     }
-                } else if !vid.is_empty() {
-                    if let Ok(true) = write_poster_file(&target.to_string_lossy(), vid, &poster_target)
-                    {
-                        poster_count += 1;
-                    }
+                } else if !vid.is_empty()
+                    && write_poster_file(&target.to_string_lossy(), vid, &poster_target)?
+                {
+                    poster_count += 1;
                 }
             }
             Ok(())

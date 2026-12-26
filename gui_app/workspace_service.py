@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from . import discovery
 from .sqlite_util import CACHE_SCHEMA, WORKSPACE_SCHEMA, connect_db, remove_db_files
@@ -104,21 +104,32 @@ def restore_videos(vids: List[str]) -> Dict[str, Any]:
     return {"ok": failed == 0, "ok_count": ok, "failed_count": failed, "messages": msgs[:10]}
 
 
-def remove_history_for_path(path: str) -> bool:
-    """按现路径（new_path）删 history 条目并清理缩略图。"""
-    target = norm_path(path)
-    vid = ""
+def remove_history_for_paths(paths: Iterable[str]) -> int:
+    """按现路径（含 skipped 的原路径）批量删 history 条目并清理缩略图。"""
+    targets = {norm_path(p) for p in paths if p}
+    if not targets:
+        return 0
+    keys: List[Tuple[str, str]] = []
+    vids: List[str] = []
     with store_lock:
-        for row_vid, _, _, new_p in load_history_paths():
-            if new_p and norm_path(new_p) == target:
-                vid = row_vid or ""
-                break
-        if vid:
-            remove_history_by_id(vid)
-    if not vid:
-        return False
-    discovery.invalidate_thumbnail(vid)
-    return True
+        for row_vid, status, orig_p, new_p in load_history_paths():
+            matched = (bool(new_p) and norm_path(new_p) in targets) or (
+                status == "skipped" and bool(orig_p) and norm_path(orig_p) in targets
+            )
+            if matched:
+                keys.append((row_vid or "", orig_p or ""))
+                if row_vid:
+                    vids.append(row_vid)
+        if keys:
+            remove_history_by_keys(keys)
+    for vid in vids:
+        discovery.invalidate_thumbnail(vid)
+    return len(keys)
+
+
+def remove_history_for_path(path: str) -> bool:
+    """按现路径（含 skipped 的原路径）删 history 条目并清理缩略图。"""
+    return remove_history_for_paths([path]) > 0
 
 
 # ── Reconcile：history 与磁盘对账 ──

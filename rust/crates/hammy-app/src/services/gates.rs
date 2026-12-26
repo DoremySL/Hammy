@@ -40,21 +40,29 @@ impl Drop for GpuTaskGuard {
     }
 }
 
+fn try_lock_recover(lock: &'static Mutex<()>) -> Option<std::sync::MutexGuard<'static, ()>> {
+    match lock.try_lock() {
+        Ok(g) => Some(g),
+        Err(std::sync::TryLockError::Poisoned(p)) => Some(p.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    }
+}
+
 /// 非阻塞获取安装锁（`acquire(blocking=False)`）；None = 已被占用。
 pub fn try_install_lock() -> Option<std::sync::MutexGuard<'static, ()>> {
-    gates().install_lock.try_lock().ok()
+    try_lock_recover(&gates().install_lock)
 }
 
 /// 非阻塞获取安装锁并重置取消标志；Drop 时自动重置取消标志。
 pub fn acquire_install_guard() -> Option<InstallGuard> {
-    let g = gates().install_lock.try_lock().ok()?;
+    let g = try_lock_recover(&gates().install_lock)?;
     install_stop().reset();
     Some(InstallGuard(g))
 }
 
 /// 安装锁是否被占用（Python `_install_lock.locked()`）。
 pub fn install_running() -> bool {
-    gates().install_lock.try_lock().is_err()
+    try_lock_recover(&gates().install_lock).is_none()
 }
 
 pub fn install_stop() -> &'static Arc<AtomicCancel> {
@@ -63,19 +71,19 @@ pub fn install_stop() -> &'static Arc<AtomicCancel> {
 
 /// 非阻塞获取 GPU 任务锁；None = 已被占用。
 pub fn try_gpu_task_lock() -> Option<std::sync::MutexGuard<'static, ()>> {
-    gates().gpu_task_lock.try_lock().ok()
+    try_lock_recover(&gates().gpu_task_lock)
 }
 
 /// 非阻塞获取 GPU 任务锁并重置取消标志；Drop 时自动重置取消标志。
 pub fn acquire_gpu_guard() -> Option<GpuTaskGuard> {
-    let g = gates().gpu_task_lock.try_lock().ok()?;
+    let g = try_lock_recover(&gates().gpu_task_lock)?;
     gpu_stop().reset();
     Some(GpuTaskGuard(g))
 }
 
 /// GPU 任务锁是否被占用（Python `_gpu_task_lock.locked()`）。
 pub fn gpu_task_running() -> bool {
-    gates().gpu_task_lock.try_lock().is_err()
+    try_lock_recover(&gates().gpu_task_lock).is_none()
 }
 
 pub fn gpu_stop() -> &'static Arc<AtomicCancel> {

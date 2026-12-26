@@ -5,6 +5,7 @@ use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
+use rusqlite::OptionalExtension;
 use serde_json::{json, Value};
 
 use crate::services::sqlite_util::{with_db, with_db_tx, WORKSPACE_SCHEMA};
@@ -192,24 +193,28 @@ fn _check_term_conflict(
     exclude_id: Option<i64>,
 ) -> rusqlite::Result<Option<String>> {
     let kw_low = kw.to_lowercase();
-    let hit = conn.query_row(
-        "SELECT id FROM term_items WHERE lower(keyword) = ?1 AND (?2 IS NULL OR id != ?2) LIMIT 1",
-        rusqlite::params![kw_low, exclude_id],
-        |r| r.get::<_, i64>(0),
-    );
-    if hit.is_ok() {
+    let hit = conn
+        .query_row(
+            "SELECT id FROM term_items WHERE lower(keyword) = ?1 AND (?2 IS NULL OR id != ?2) LIMIT 1",
+            rusqlite::params![kw_low, exclude_id],
+            |r| r.get::<_, i64>(0),
+        )
+        .optional()?;
+    if hit.is_some() {
         return Ok(Some(format!("词条已存在: {kw}")));
     }
     if TAGGER_GROUPS.contains(&grp) && !rel.is_empty() {
         let rel_low = rel.to_lowercase();
-        let hit = conn.query_row(
-            "SELECT id FROM term_items
-             WHERE group_name IN ('Hammy-tagger', 'Hammy-tagger-G')
-             AND lower(related) = ?1 AND (?2 IS NULL OR id != ?2) LIMIT 1",
-            rusqlite::params![rel_low, exclude_id],
-            |r| r.get::<_, i64>(0),
-        );
-        if hit.is_ok() {
+        let hit = conn
+            .query_row(
+                "SELECT id FROM term_items
+                 WHERE group_name IN ('Hammy-tagger', 'Hammy-tagger-G')
+                 AND lower(related) = ?1 AND (?2 IS NULL OR id != ?2) LIMIT 1",
+                rusqlite::params![rel_low, exclude_id],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()?;
+        if hit.is_some() {
             return Ok(Some(format!("该英文名在 tagger 分组已存在: {rel}")));
         }
     }
@@ -393,12 +398,12 @@ pub fn update_term(term_id: &Value, item: &Value) -> io::Result<Value> {
         return Ok(json!({"ok": false, "error": "关键词不能为空"}));
     };
     let res = with_db_tx(&workspace_db_file(), WORKSPACE_SCHEMA, false, |tx| {
-        let exists = tx.query_row(
-            "SELECT 1 FROM term_items WHERE id = ?1",
-            [tid],
-            |r| r.get::<_, i64>(0),
-        );
-        if exists.is_err() {
+        let exists = tx
+            .query_row("SELECT 1 FROM term_items WHERE id = ?1", [tid], |r| {
+                r.get::<_, i64>(0)
+            })
+            .optional()?;
+        if exists.is_none() {
             return Ok(json!({"ok": false, "error": "词条不存在"}));
         }
         if let Some(err) = _check_term_conflict(tx, &kw, &rel, &grp, Some(tid))? {

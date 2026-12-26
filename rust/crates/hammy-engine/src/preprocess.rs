@@ -239,7 +239,13 @@ pub fn preprocess_frames(frames: Vec<RawFrame>, max_side: Option<u32>) -> Vec<Fr
                     })
                 })
                 .collect();
-            handles.into_iter().filter_map(|h| h.join().ok()).collect()
+            handles
+                .into_iter()
+                .map(|h| match h.join() {
+                    Ok(v) => v,
+                    Err(e) => std::panic::resume_unwind(e),
+                })
+                .collect()
         });
         items.extend(outs.into_iter().flatten());
     }

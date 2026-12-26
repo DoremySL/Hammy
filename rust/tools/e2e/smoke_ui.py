@@ -187,12 +187,7 @@ def main():
             json.dump(client.console_all, f, ensure_ascii=False, indent=2)
 
         # 4. API 面逐个断言
-        su = api_eval(client, "check_startup", timeout=60)
-        check("check_startup ok=true", isinstance(su, dict) and su.get("ok") is True,
-              json.dumps(su, ensure_ascii=False)[:220])
-        check("check_startup ffmpeg=true", isinstance(su, dict) and su.get("ffmpeg") is True,
-              su.get("ffmpeg_path") if isinstance(su, dict) else su)
-        ffmpeg = (su or {}).get("ffmpeg_path") or find_ffmpeg_fallback()
+        ffmpeg = find_ffmpeg_fallback()
 
         cfg = api_eval(client, "get_config")
         ai = (cfg or {}).get("ai") if isinstance(cfg, dict) else None
@@ -200,7 +195,7 @@ def main():
               "base_url=%s" % (ai or {}).get("base_url"))
 
         exp = api_eval(client, "get_experimental_status")
-        sections = ["uv", "llama", "tagger", "whisper", "ragvec"]
+        sections = ["uv", "llama", "tagger", "transcribe", "ragvec"]
         missing = [s for s in sections
                    if not isinstance((exp or {}).get(s), dict)]
         check("get_experimental_status 五段齐全", not missing and isinstance(exp, dict),

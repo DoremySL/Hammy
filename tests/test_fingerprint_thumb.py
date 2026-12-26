@@ -12,12 +12,10 @@ from gui_app import discovery
 
 
 def _gray_raw(n):
-    """n 帧非平坦灰度 raw（92 字节占位差异、每帧不同）。"""
+    """n 帧非平坦灰度 raw（IQR > 4）。"""
     out = b""
     for k in range(n):
-        row = bytes([k % 251 + 1] * 9) + bytes([k % 249 + 2] * 8)
-        f = row + b"\x10" * (72 - 17)
-        out += f
+        out += bytes([k % 100 + 1, k % 100 + 80] * 36)
     return out
 
 
@@ -27,41 +25,46 @@ class TestFingerprintWindows(unittest.TestCase):
 
         def fake_run(cmd, timeout, stop):
             calls.append((list(cmd), timeout))
-            return 0, _gray_raw(30), b""
+            return 0, _gray_raw(20), b""
 
         return calls, fake_run
 
-    def test_short_video_full_decode(self):
+    def test_fast_point_mode(self):
         calls, fake_run = self._capture_run()
         with mock.patch.object(sim, "run_subprocess_with_cancel", fake_run):
-            frames = sim.fingerprint_windows("v.ts", 100.0, (0, 1, 2, 3, 4),
-                                             threading.Event())
-        self.assertEqual(len(calls), 1)
-        self.assertNotIn("-ss", calls[0][0])
-        self.assertEqual(list(frames.keys()), [0])
-        self.assertEqual(frames[0][0], (0.0, frames[0][0][1]))
+            frames = sim.fingerprint_windows("v.ts", 200.0, (1, 2),
+                                             threading.Event(), mode=sim.FAST)
+        self.assertEqual(len(calls), 2)
+        for (cmd, _), i in zip(calls, (1, 2)):
+            self.assertIn("-skip_loop_filter", cmd)
+            self.assertIn("-frames:v", cmd)
+            pos = round(sim.SAMPLE_POS[i] * 200.0, 2)
+            self.assertEqual(cmd[cmd.index("-ss") + 1], f"{pos:.3f}")
+            self.assertEqual(len(frames[i]), 1)
 
     def test_long_video_windows(self):
         calls, fake_run = self._capture_run()
         with mock.patch.object(sim, "run_subprocess_with_cancel", fake_run):
             frames = sim.fingerprint_windows("v.ts", 2000.0, (0, 1, 2, 3, 4),
-                                             threading.Event())
+                                             threading.Event(), mode=sim.NORMAL)
         self.assertEqual(len(calls), 5)
         for (cmd, _), i in zip(calls, range(5)):
-            pos = sim.WINDOW_POS[i] * 2000.0
+            pos, sec = sim._window_span(2000.0, i, sim.NORMAL)
+            self.assertIn("-skip_loop_filter", cmd)
             self.assertEqual(cmd[cmd.index("-ss") + 1], f"{pos:.3f}")
-            self.assertEqual(cmd[cmd.index("-t") + 1], "30.000")
+            self.assertEqual(cmd[cmd.index("-t") + 1], f"{sec:.3f}")
             self.assertLess(cmd.index("-ss"), cmd.index("-i"))
-            first = frames[i][0]
-            self.assertAlmostEqual(first[0], pos)
+            self.assertAlmostEqual(frames[i][0][0], pos)
 
-    def test_window_positions_snapped_to_integer_seconds(self):
-        # pos 取整秒，对齐 fps=1 采样栅格
+    def test_short_video_uses_window_not_full_decode(self):
         calls, fake_run = self._capture_run()
         with mock.patch.object(sim, "run_subprocess_with_cancel", fake_run):
-            sim.fingerprint_windows("v.mp4", 160.7, (2,), threading.Event())
+            sim.fingerprint_windows("v.mp4", 60.0, (2,),
+                                    threading.Event(), mode=sim.NORMAL)
         cmd = calls[0][0]
-        self.assertEqual(cmd[cmd.index("-ss") + 1], "80.000")
+        self.assertIn("-ss", cmd)
+        self.assertIn("-t", cmd)
+        self.assertEqual(cmd[cmd.index("-t") + 1], "20.000")
 
 
 class TestThumbSeekChain(unittest.TestCase):

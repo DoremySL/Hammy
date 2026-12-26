@@ -5,6 +5,7 @@ use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use rusqlite::OptionalExtension;
 use serde_json::{json, Map, Value};
 
 use hammy_engine::similarity::{AtomicCancel, CancelFlag};
@@ -1028,12 +1029,14 @@ pub fn get_transcribe_status() -> Value {
 /// 提交语音转录模块配置（Python `set_transcribe_config`：values 原地并入模块文件）。
 pub fn set_transcribe_config(values: &Value) -> Value {
     let patch = values.as_object().cloned().unwrap_or_default();
-    let _ = update_transcribe_config(|c| {
+    if let Err(e) = update_transcribe_config(|c| {
         for (k, v) in &patch {
             c.insert(k.clone(), v.clone());
         }
         Mutate::Modified
-    });
+    }) {
+        return json!({"ok": false, "error": format!("保存配置失败: {e}")});
+    }
     json!({"ok": true})
 }
 
@@ -1042,10 +1045,12 @@ pub fn set_transcribe_enabled(enabled: bool) -> Value {
     if !transcribe_dir().is_dir() {
         return json!({"ok": true, "enabled": enabled});
     }
-    let _ = update_transcribe_config(|c| {
+    if let Err(e) = update_transcribe_config(|c| {
         c.insert("enabled".to_string(), json!(enabled));
         Mutate::Modified
-    });
+    }) {
+        return json!({"ok": false, "error": format!("保存配置失败: {e}")});
+    }
     json!({"ok": true, "enabled": enabled})
 }
 
@@ -1320,7 +1325,8 @@ pub fn transcribe_videos(items: &[(String, String)]) -> Value {
     }
 
     // 保存 SRT 文件 + 索引
-    if let Err(e) = save_transcribe_srt(&mut results) {
+    let save_err = save_transcribe_srt(&mut results).err();
+    if let Some(ref e) = save_err {
         push_log(&format!("  转写结果落盘失败: {e}"), "err");
     }
     // Python 对位 `not r.get("error")`：error 为 null/缺失/空串/False 均算成功
@@ -1333,6 +1339,13 @@ pub fn transcribe_videos(items: &[(String, String)]) -> Value {
             _ => false,
         })
         .count();
+    if let Some(e) = save_err {
+        return json!({
+            "ok": false, "results": results, "ok_count": ok_count,
+            "total": total, "skipped": skipped, "skipped_ids": skipped_ids,
+            "error": format!("转写结果落盘失败: {e}")
+        });
+    }
     if !batch_ok {
         // 「已取消」归一为「已停止」
         let raw_err = batch_result.get("error").cloned().unwrap_or(Value::Null);
@@ -1501,7 +1514,8 @@ pub fn rename_transcript_vid(old_vid: &str, new_vid: &str) {
                 [old_vid],
                 |r| r.get::<_, i64>(0),
             )
-            .is_ok();
+            .optional()?
+            .is_some();
         if !exists {
             return Ok(());
         }
@@ -2391,6 +2405,7 @@ mod tests {
         HttpResponse {
             status: 200,
             headers: vec![("Content-Length".to_string(), body.len().to_string())],
+            final_url: None,
             reader: Box::new(std::io::Cursor::new(body.to_vec())),
         }
     }

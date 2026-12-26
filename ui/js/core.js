@@ -620,6 +620,9 @@ window.__ui = {
   transcribeModelDone(ev) {
     if (typeof window.__onTranscribeModelDone === 'function') window.__onTranscribeModelDone(ev);
   },
+  similarScanProgress(ev) {
+    if (typeof window.__onSimilarScanProgress === 'function') window.__onSimilarScanProgress(ev);
+  },
   onFileDone(entry) {
     if (entry.thumb_refresh) state.thumbCache.delete(entry.id);
     const idx = state.pending.findIndex(v => v.path === entry.original_path);

@@ -1,6 +1,8 @@
 """模型搜索与下载：HF-Mirror / ModelScope 双源 + 通用直连下载。"""
 from __future__ import annotations
 
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 import re
@@ -10,9 +12,10 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
+
+import httpx
 
 from batch_rename.utils import fmt_size
 from .installer import start_cancel_watcher
@@ -27,18 +30,29 @@ DOWNLOAD_CHUNK = 1024 * 256
 # 慢速连接看门狗：窗口内均速低于阈值则断开重连（末次尝试放行）
 MIN_SPEED = 64 * 1024                  # 字节/秒
 SPEED_WINDOW = 10                      # 秒
+PROGRESS_INTERVAL = 0.2                # 进度上报间隔(秒)
+SPEED_AVG_WINDOW = 2.5                 # 滑动均速窗口(秒)
+REL_SPEED_RATIO = 0.15                 # 相对均速下限比例
+REL_SPEED_CAP = 512 * 1024             # 相对看门狗绝对封顶(字节/秒)
 USER_AGENT = "video-rename-gui"
 
 # 单文件分片下载（多连接并行，仅大文件启用）
 CHUNK_MIN_SIZE = 200 * 1024 * 1024
-CHUNK_WORKERS = 4
-CHUNK_SEG_SIZE = 64 * 1024 * 1024
-CHUNK_MAX_SEGS = 256                   # 段数上限
-CHUNK_TIMEOUT = 30                     # 分片连接超时(秒)
+CHUNK_WORKERS = 6
+CHUNK_SEG_SIZE = 16 * 1024 * 1024
+CHUNK_MAX_SEGS = 512
+CHUNK_MIN_SPLIT = 4 * 1024 * 1024
+CHUNK_TIMEOUT = 30
+_META_FLUSH_INTERVAL = 2.0
+_CONTENT_RANGE_RE = re.compile(r"^\s*bytes\s+(\d+)-(\d+)/(\d+|\*)\s*$", re.IGNORECASE)
 
 
 class HttpError(Exception):
     """HTTP 请求/解析失败（重试后仍失败）。"""
+
+
+class _NonRetriableError(HttpError):
+    """不可重试 HTTP/校验错误，直接失败不降级单流。"""
 
 
 class DownloadCancelled(Exception):
@@ -117,10 +131,18 @@ def _headers(extra: Optional[Dict[str, str]] = None) -> Dict[str, str]:
     return h
 
 
+def _is_retriable_status(code: int) -> bool:
+    return not (400 <= code < 500 and code not in (408, 429))
+
+
 def _retriable(e: Exception) -> bool:
     """仅 4xx（除 408/429）不重试，其余一律重试。"""
-    if isinstance(e, urllib.error.HTTPError) and 400 <= e.code < 500:
-        return e.code in (408, 429)
+    if isinstance(e, _NonRetriableError):
+        return False
+    if isinstance(e, urllib.error.HTTPError):
+        return _is_retriable_status(e.code)
+    if isinstance(e, httpx.HTTPStatusError):
+        return _is_retriable_status(e.response.status_code)
     return True
 
 
@@ -371,13 +393,16 @@ def _delete_quiet(path: str) -> None:
         pass
 
 
-def _delete_sibling_parts(dest_path: str) -> None:
-    """清理 dest 的孤儿分片临时文件（合并中途崩溃的残留）。"""
-    parent = os.path.dirname(os.path.abspath(dest_path))
-    prefix = os.path.basename(dest_path) + ".part"
-    for name in os.listdir(parent):
-        if name.startswith(prefix):
-            _delete_quiet(os.path.join(parent, name))
+def _chunk_temp_paths(dest_path: str) -> Tuple[str, str]:
+    tmp_path = f"{dest_path}.downloading"
+    return tmp_path, f"{tmp_path}.meta"
+
+
+def _delete_chunk_temp(dest_path: str) -> None:
+    tmp_path, meta_path = _chunk_temp_paths(dest_path)
+    _delete_quiet(tmp_path)
+    _delete_quiet(meta_path)
+    _delete_quiet(f"{meta_path}.tmp")
 
 
 def _open_with_cancel(req: urllib.request.Request, timeout: int,
@@ -464,7 +489,7 @@ def _download_once(url: str, dest_path: str, filename: str,
         log_fn(f"  {'继续' if mode == 'ab' else '开始'}下载: {filename}"
                f"（共 {fmt_size(total) if total else '?'}）")
         downloaded = resumed
-        last_pct = -1.0
+        last_emit = 0.0
         last_report = 0
         stop_watch = None
         if cancel_event is not None:
@@ -495,11 +520,11 @@ def _download_once(url: str, dest_path: str, filename: str,
                         speed_n0 = downloaded
                     if progress_cb:
                         if total:
-                            pct = downloaded / total
-                            if pct - last_pct >= 0.01 or downloaded >= total:
-                                last_pct = pct
+                            if downloaded >= total or now - last_emit >= PROGRESS_INTERVAL:
+                                last_emit = now
                                 progress_cb({"type": "progress", "file": filename,
-                                             "done": downloaded, "total": total, "pct": pct})
+                                             "done": downloaded, "total": total,
+                                             "pct": downloaded / total})
                         elif downloaded - last_report >= 2 * 1024 * 1024:
                             last_report = downloaded
                             progress_cb({"type": "progress", "file": filename,
@@ -527,7 +552,7 @@ def _download_file(url: str, dest_path: str, filename: str, log_fn: Callable[[st
 
     fail_fast：只试一次且低速即失败，交给调用方换源重试；建连超时另用 FAIL_FAST_CONNECT_TIMEOUT。"""
     os.makedirs(os.path.dirname(os.path.abspath(dest_path)), exist_ok=True)
-    _delete_sibling_parts(dest_path)
+    _delete_chunk_temp(dest_path)
     if cancel_event and cancel_event.is_set():
         raise DownloadCancelled()
     exist_size = os.path.getsize(dest_path) if os.path.exists(dest_path) else 0
@@ -568,61 +593,336 @@ def _download_file(url: str, dest_path: str, filename: str, log_fn: Callable[[st
     raise HttpError(f"下载失败({attempts}次尝试后): {filename}\n原因: {last_err}")
 
 
-def _make_chunk_ranges(size: int) -> List[Tuple[int, int, int]]:
-    """把文件切成大小均等的段，返回 [(start, end, idx), ...]。"""
+def _parse_content_range(header: str) -> Optional[Tuple[int, int, Optional[int]]]:
+    m = _CONTENT_RANGE_RE.match(header or "")
+    if not m:
+        return None
+    start, end = int(m.group(1)), int(m.group(2))
+    if start > end:
+        return None
+    total = None if m.group(3) == "*" else int(m.group(3))
+    return start, end, total
+
+
+def _make_chunk_client(timeout: int, connect_timeout: int = 0) -> httpx.Client:
+    to = httpx.Timeout(timeout, connect=connect_timeout) if connect_timeout > 0 else httpx.Timeout(timeout)
+    return httpx.Client(
+        follow_redirects=True,
+        headers=_headers(),
+        limits=httpx.Limits(
+            max_connections=CHUNK_WORKERS + 2,
+            max_keepalive_connections=CHUNK_WORKERS + 2,
+        ),
+        timeout=to,
+    )
+
+
+def _send_with_cancel(client: httpx.Client, req: httpx.Request,
+                      cancel_event: Optional[threading.Event],
+                      abort: Optional[threading.Event] = None) -> Optional[httpx.Response]:
+    box: dict = {}
+    waiting = True
+    lock = threading.Lock()
+
+    def _do() -> None:
+        try:
+            resp = client.send(req, stream=True)
+        except Exception as e:  # noqa
+            box["err"] = e
+            return
+        with lock:
+            if waiting:
+                box["resp"] = resp
+                return
+        try:
+            resp.close()
+        except Exception:
+            pass
+
+    def _abandon() -> None:
+        nonlocal waiting
+        with lock:
+            waiting = False
+
+    t = threading.Thread(target=_do, daemon=True)
+    t.start()
+    while t.is_alive():
+        if cancel_event is not None and cancel_event.is_set():
+            _abandon()
+            raise DownloadCancelled()
+        if abort is not None and abort.is_set():
+            _abandon()
+            return None
+        t.join(timeout=0.2)
+    if "err" in box:
+        raise box["err"]
+    return box["resp"]
+
+
+def _probe_chunk_source(client: httpx.Client, url: str, expected_size: int,
+                        cancel_event: Optional[threading.Event],
+                        filename: str, retries: int = DEFAULT_RETRIES) -> Tuple[str, str]:
+    """首段 Range 探测：验证 206、缓存重定向后直链与 ETag。"""
+    last_err: Optional[Exception] = None
+    for attempt in range(1, retries + 1):
+        if cancel_event and cancel_event.is_set():
+            raise DownloadCancelled()
+        req = client.build_request("GET", url, headers={"Range": "bytes=0-0"})
+        try:
+            resp = _send_with_cancel(client, req, cancel_event)
+            if resp is None:
+                raise DownloadCancelled()
+            try:
+                status = resp.status_code
+                if status == 200:
+                    raise ChunkedFallback()
+                if status == 416:
+                    raise _NonRetriableError(
+                        f"分片探测失败: {filename}（416，文件树大小与服务器不符）")
+                if not _is_retriable_status(status):
+                    raise _NonRetriableError(f"下载失败: {filename}（HTTP {status}）")
+                if status != 206:
+                    if status in (408, 429) or status >= 500:
+                        raise HttpError(f"HTTP {status}")
+                    raise ChunkedFallback()
+                cr = _parse_content_range(resp.headers.get("content-range", ""))
+                if cr is not None and cr[2] is not None and cr[2] != expected_size:
+                    raise _NonRetriableError(
+                        f"分片探测失败: {filename}（远端大小 {cr[2]}，预期 {expected_size}）")
+                if cr is None or cr[0] != 0:
+                    raise ChunkedFallback()
+                resp.read()
+                direct_url = str(resp.url)
+                etag = resp.headers.get("etag") or resp.headers.get("last-modified") or ""
+                return direct_url, etag
+            finally:
+                resp.close()
+        except (DownloadCancelled, ChunkedFallback, _NonRetriableError):
+            raise
+        except Exception as e:  # noqa
+            if cancel_event and cancel_event.is_set():
+                raise DownloadCancelled()
+            if not _retriable(e):
+                raise _NonRetriableError(f"下载失败: {filename}\n原因: {e}") from e
+            last_err = e
+        if attempt < retries:
+            _backoff(cancel_event, attempt)
+    raise HttpError(f"分片探测失败: {filename}（{last_err}）")
+
+
+class _Segment:
+    __slots__ = ("start", "end", "done", "committed", "retries", "state", "speed")
+
+    def __init__(self, start: int, end: int, done: int = 0) -> None:
+        self.start = start
+        self.end = end
+        self.done = done
+        self.committed = done
+        self.retries = 0
+        self.state = "done" if done >= end - start else "pending"
+        self.speed = 0.0
+
+
+class _SegmentScheduler:
+    """段队列、动态窃取切分与写入区间锁。"""
+
+    def __init__(self, segs: List[_Segment], split_min: int) -> None:
+        self._lock = threading.Lock()
+        self._segs = segs
+        self._split_min = split_min
+
+    def acquire(self) -> Optional[_Segment]:
+        with self._lock:
+            pending = [s for s in self._segs if s.state == "pending"]
+            if pending:
+                seg = min(pending, key=lambda s: s.start)
+                seg.state = "active"
+                seg.speed = 0.0
+                return seg
+            best: Optional[_Segment] = None
+            best_rem = 0
+            for s in self._segs:
+                if s.state != "active":
+                    continue
+                rem = s.end - (s.start + s.done)
+                if rem > best_rem:
+                    best_rem = rem
+                    best = s
+            if best is not None and best_rem >= self._split_min * 2:
+                mid = best.start + best.done + best_rem // 2
+                old_end = best.end
+                best.end = mid
+                new_seg = _Segment(mid, old_end, 0)
+                new_seg.state = "active"
+                self._segs.append(new_seg)
+                return new_seg
+            return None
+
+    def current_end(self, seg: _Segment) -> int:
+        with self._lock:
+            return seg.end
+
+    def request_offset(self, seg: _Segment) -> Tuple[int, int]:
+        with self._lock:
+            return seg.start + seg.done, seg.end
+
+    def claim_write(self, seg: _Segment, n: int, speed: float) -> Tuple[int, int]:
+        with self._lock:
+            pos = seg.start + seg.done
+            avail = max(0, seg.end - pos)
+            take = min(n, avail)
+            seg.done += take
+            if speed > 0:
+                seg.speed = speed
+            return pos, take
+
+    def commit_write(self, seg: _Segment, n: int) -> None:
+        with self._lock:
+            seg.committed += n
+
+    def rollback_claim(self, seg: _Segment, n: int) -> None:
+        with self._lock:
+            seg.done = max(seg.committed, seg.done - n)
+
+    def other_avg_speed(self, seg: _Segment) -> float:
+        with self._lock:
+            speeds = [s.speed for s in self._segs
+                      if s is not seg and s.state == "active" and s.speed > 0]
+            return sum(speeds) / len(speeds) if speeds else 0.0
+
+    def is_seg_done(self, seg: _Segment) -> bool:
+        with self._lock:
+            return seg.start + seg.done >= seg.end
+
+    def finish(self, seg: _Segment) -> None:
+        with self._lock:
+            seg.state = "done"
+            seg.speed = 0.0
+
+    def requeue(self, seg: _Segment, max_retries: int) -> Tuple[bool, int]:
+        with self._lock:
+            seg.speed = 0.0
+            if seg.start + seg.done >= seg.end:
+                seg.state = "done"
+                return True, seg.retries
+            seg.retries += 1
+            if seg.retries >= max_retries:
+                return False, seg.retries
+            seg.state = "pending"
+            return True, seg.retries
+
+    def snapshot(self) -> List[List[int]]:
+        with self._lock:
+            return [[s.start, s.end, s.committed]
+                    for s in sorted(self._segs, key=lambda x: x.start)]
+
+    def total_done(self) -> int:
+        with self._lock:
+            return sum(s.committed for s in self._segs)
+
+    def all_done(self) -> bool:
+        with self._lock:
+            return all(s.committed == s.end - s.start for s in self._segs)
+
+    def prefix_done_end(self) -> int:
+        with self._lock:
+            prefix = 0
+            for s in sorted(self._segs, key=lambda x: x.start):
+                if s.start != prefix:
+                    break
+                prefix += s.committed
+                if s.committed < s.end - s.start:
+                    break
+            return prefix
+
+
+def _init_chunk_segments(size: int) -> List[_Segment]:
     segs = min((size + CHUNK_SEG_SIZE - 1) // CHUNK_SEG_SIZE, CHUNK_MAX_SEGS)
     seg_len = (size + segs - 1) // segs
-    ranges = []
+    out = []
     for i in range(segs):
         s = i * seg_len
         e = min(s + seg_len, size)
         if e > s:
-            ranges.append((s, e, i))
-    return ranges
+            out.append(_Segment(s, e, 0))
+    return out
 
 
-class _ChunkProgress:
-    """分片进度累加器：锁内累加并判定是否到达上报阈值，回调由调用方在锁外执行。"""
+def _load_chunk_meta(meta_path: str, tmp_path: str, expected_size: int,
+                     etag: str) -> Optional[List[_Segment]]:
+    if not (os.path.exists(meta_path) and os.path.exists(tmp_path)):
+        return None
+    try:
+        if os.path.getsize(tmp_path) != expected_size:
+            return None
+        with open(meta_path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        return None
+    if data.get("size") != expected_size:
+        return None
+    if etag and data.get("etag") and data.get("etag") != etag:
+        return None
+    raw_segs = data.get("segments")
+    if not isinstance(raw_segs, list) or not raw_segs:
+        return None
+    segs: List[_Segment] = []
+    cursor = 0
+    for item in raw_segs:
+        if not isinstance(item, list) or len(item) != 3:
+            return None
+        s, e, d = item
+        if not all(isinstance(v, int) for v in (s, e, d)):
+            return None
+        if s != cursor or e <= s or d < 0 or d > e - s:
+            return None
+        segs.append(_Segment(s, e, d))
+        cursor = e
+    return segs if cursor == expected_size else None
+
+
+def _save_chunk_meta(meta_path: str, expected_size: int, etag: str,
+                     segs: List[List[int]]) -> None:
+    tmp = f"{meta_path}.tmp"
+    payload = {"size": expected_size, "etag": etag, "segments": segs}
+    try:
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh)
+        os.replace(tmp, meta_path)
+    except OSError:
+        _delete_quiet(tmp)
+
+
+class _ProgressTracker:
+    """线程安全进度节流与滑动窗口速度累加器。"""
 
     def __init__(self, total: int, initial: int = 0) -> None:
         self._lock = threading.Lock()
-        self._last_pct = -1.0
+        self._last_emit: Optional[float] = None
+        self._samples: deque[Tuple[float, int]] = deque()
         self.total = total
         self.done = initial
 
-    def add(self, n: int) -> bool:
+    def add(self, n: int) -> Optional[Tuple[int, Optional[float]]]:
+        now = time.monotonic()
         with self._lock:
-            self.done += n
-            pct = self.done / self.total
-            report = pct - self._last_pct >= 0.01 or self.done >= self.total
-            if report:
-                self._last_pct = pct
-            return report
-
-
-def _delete_parts(part_paths: List[str]) -> None:
-    for p in part_paths:
-        _delete_quiet(p)
-
-
-def _merge_prefix_into_dest(dest_path: str, ranges: List[Tuple[int, int, int]],
-                            part_paths: List[str]) -> None:
-    """把从头连续的前缀段合并进 dest（末段允许不完整），供单流从断点续传。"""
-    n = 0
-    for (s, e, i) in ranges:
-        seg = e - s
-        actual = os.path.getsize(part_paths[i]) if os.path.exists(part_paths[i]) else 0
-        if actual == 0 or actual > seg:
-            break
-        n += 1
-        if actual < seg:
-            break
-    if n == 0:
-        return
-    with open(dest_path, "wb") as out:
-        for i in range(n):
-            with open(part_paths[i], "rb") as pin:
-                shutil.copyfileobj(pin, out)
+            self.done = min(self.total, self.done + n)
+            self._samples.append((now, self.done))
+            cutoff = now - SPEED_AVG_WINDOW
+            while len(self._samples) > 2 and self._samples[0][0] < cutoff:
+                self._samples.popleft()
+            if (self._last_emit is not None
+                    and self.done < self.total
+                    and now - self._last_emit < PROGRESS_INTERVAL):
+                return None
+            self._last_emit = now
+            speed: Optional[float] = None
+            if len(self._samples) >= 2:
+                t0, n0 = self._samples[0]
+                dt = now - t0
+                if dt > 0:
+                    speed = max(0.0, (self.done - n0) / dt)
+            return self.done, speed
 
 
 def _download_file_chunked(url: str, dest_path: str, filename: str,
@@ -630,154 +930,244 @@ def _download_file_chunked(url: str, dest_path: str, filename: str,
                            progress_cb: Optional[Callable[[Dict[str, Any]], None]],
                            cancel_event: Optional[threading.Event],
                            expected_size: int = 0,
-                           timeout: int = CHUNK_TIMEOUT) -> None:
-    """单文件多连接分片下载：段级断点续传 + 慢速断开重连 + 失败降级单流。"""
+                           timeout: int = CHUNK_TIMEOUT,
+                           fail_fast: bool = False) -> None:
+    """单文件多连接分片下载：连接复用、首段探测、偏移直写、动态切分与单段重试。"""
     os.makedirs(os.path.dirname(os.path.abspath(dest_path)), exist_ok=True)
-    ranges = _make_chunk_ranges(expected_size)
-    part_paths = [f"{dest_path}.part{i}" for (_s, _e, i) in ranges]
-    log_fn(f"  分片下载: {filename}（{fmt_size(expected_size)}，"
-           f"{len(ranges)} 段/{CHUNK_WORKERS} 连接）")
+    tmp_path, meta_path = _chunk_temp_paths(dest_path)
+    split_min = min(CHUNK_MIN_SPLIT, max(1, CHUNK_SEG_SIZE // 2))
+    n_workers = min(CHUNK_WORKERS, max(1, (expected_size + split_min - 1) // split_min))
+    seg_retries = 2 if fail_fast else DEFAULT_RETRIES
 
-    def worker(start: int, end: int, idx: int) -> None:
-        part_path = part_paths[idx]
-        seg_bytes = end - start
-        last_err: Optional[Exception] = None
-        for attempt in range(1, DEFAULT_RETRIES + 1):
-            if cancel_event and cancel_event.is_set():
-                raise DownloadCancelled()
-            if abort.is_set():
+    abort = threading.Event()
+    url_lock = threading.Lock()
+    meta_lock = threading.Lock()
+    last_meta_flush = [0.0]
+    first_err: List[BaseException] = []
+    err_lock = threading.Lock()
+
+    def record_fatal(exc: BaseException) -> None:
+        with err_lock:
+            if not first_err:
+                first_err.append(exc)
+        abort.set()
+
+    def flush_meta(scheduler: _SegmentScheduler, etag_ref: List[str], force: bool = False) -> None:
+        now = time.monotonic()
+        with meta_lock:
+            if not force and now - last_meta_flush[0] < _META_FLUSH_INTERVAL:
                 return
-            existing = os.path.getsize(part_path) if os.path.exists(part_path) else 0
-            if existing > seg_bytes:
-                _delete_quiet(part_path)
-                existing = 0
-            if existing >= seg_bytes:
-                return
-            try:
-                written = existing
-                headers = _headers()
-                headers["Range"] = f"bytes={start + existing}-{end - 1}"
-                req = urllib.request.Request(url, headers=headers)
-                try:
-                    resp = _open_with_cancel(req, timeout, cancel_event, abort)
-                except urllib.error.HTTPError as e:
-                    if e.code == 416:
-                        raise HttpError(f"分片下载失败: {filename}"
-                                        f"（段 {idx} 返回 416，文件树大小与服务器不符）") from e
-                    raise e
-                if resp is None:
-                    return
-                with resp:
-                    if resp.status == 200:
-                        raise ChunkedFallback()
-                    closer = getattr(resp, "close", None)
-                    stop_watch = (start_cancel_watcher(cancel_event, closer, abort)
-                                  if closer else None)
-                    speed_t0: Optional[float] = None
-                    speed_n0 = written
+            last_meta_flush[0] = now
+            _save_chunk_meta(meta_path, expected_size, etag_ref[0], scheduler.snapshot())
+
+    scheduler: Optional[_SegmentScheduler] = None
+    etag_ref = [""]
+    try:
+        with _make_chunk_client(timeout, FAIL_FAST_CONNECT_TIMEOUT if fail_fast else 0) as client:
+            direct_url, etag = _probe_chunk_source(
+                client, url, expected_size, cancel_event, filename,
+                retries=1 if fail_fast else DEFAULT_RETRIES)
+            etag_ref[0] = etag
+            url_ref = [direct_url]
+            refreshed = [False]
+
+            segs = _load_chunk_meta(meta_path, tmp_path, expected_size, etag)
+            if segs is None:
+                with open(tmp_path, "wb") as fh:
+                    fh.truncate(expected_size)
+                segs = _init_chunk_segments(expected_size)
+                _save_chunk_meta(meta_path, expected_size, etag,
+                                 [[s.start, s.end, s.committed] for s in segs])
+
+            scheduler = _SegmentScheduler(segs, split_min)
+            tracker = _ProgressTracker(expected_size, scheduler.total_done())
+            log_fn(f"  分片下载: {filename}（{fmt_size(expected_size)}，"
+                   f"{len(segs)} 段/{n_workers} 连接）")
+
+            def refresh_url(failed_url: str) -> str:
+                with url_lock:
+                    if url_ref[0] != failed_url:
+                        return url_ref[0]
+                    if refreshed[0]:
+                        raise _NonRetriableError(f"下载失败: {filename}（直链刷新后仍被拒绝）")
+                    refreshed[0] = True
+                    new_url, new_etag = _probe_chunk_source(
+                        client, url, expected_size, cancel_event, filename)
+                    if etag_ref[0] and new_etag and new_etag != etag_ref[0]:
+                        raise _NonRetriableError(f"分片校验失败: {filename}（远端文件已变更）")
+                    if not etag_ref[0]:
+                        etag_ref[0] = new_etag
+                    url_ref[0] = new_url
+                    return new_url
+
+            def worker() -> None:
+                while not abort.is_set():
+                    if cancel_event and cancel_event.is_set():
+                        record_fatal(DownloadCancelled())
+                        return
+                    seg = scheduler.acquire()
+                    if seg is None:
+                        return
+                    req_url = url_ref[0]
+                    req_start, req_end = scheduler.request_offset(seg)
+                    if req_start >= req_end:
+                        scheduler.finish(seg)
+                        continue
                     try:
-                        with open(part_path, "ab") as fp:
-                            while written < seg_bytes:
-                                if abort.is_set():
-                                    return
-                                if cancel_event and cancel_event.is_set():
-                                    raise DownloadCancelled()
-                                chunk = resp.read(min(DOWNLOAD_CHUNK, seg_bytes - written))
-                                if not chunk:
-                                    raise _SegmentIncomplete("连接提前关闭")
-                                fp.write(chunk)
-                                written += len(chunk)
-                                now = time.monotonic()
-                                if speed_t0 is None:
-                                    speed_t0 = now
-                                elif now - speed_t0 >= SPEED_WINDOW:
-                                    speed = (written - speed_n0) / (now - speed_t0)
-                                    if (speed < MIN_SPEED and attempt < DEFAULT_RETRIES
-                                            and written < seg_bytes):
-                                        raise _SegmentIncomplete(
-                                            f"速度过低 {fmt_size(int(speed))}/s")
-                                    speed_t0 = now
-                                    speed_n0 = written
-                                if progress.add(len(chunk)) and progress_cb:
-                                    progress_cb({"type": "progress", "file": filename,
-                                                 "done": progress.done,
-                                                 "total": expected_size,
-                                                 "pct": progress.done / expected_size})
-                    finally:
-                        if stop_watch is not None:
-                            stop_watch()
-                return
-            except (DownloadCancelled, ChunkedFallback, HttpError):
-                raise
-            except Exception as e:  # noqa
-                if cancel_event and cancel_event.is_set():
-                    raise DownloadCancelled()
-                if not _retriable(e):
-                    raise
-                last_err = e
-            if attempt < DEFAULT_RETRIES:
-                _backoff(cancel_event, attempt)
-        raise HttpError(f"分片下载失败: {filename}（段 {idx}: {last_err}）")
+                        req = client.build_request(
+                            "GET", req_url,
+                            headers={"Range": f"bytes={req_start}-{req_end - 1}"},
+                        )
+                        resp = _send_with_cancel(client, req, cancel_event, abort)
+                        if resp is None:
+                            return
+                        stop_watch = None
+                        try:
+                            status = resp.status_code
+                            if status == 200:
+                                raise ChunkedFallback()
+                            if status in (401, 403) and req_url != url:
+                                refresh_url(req_url)
+                                with scheduler._lock:
+                                    seg.state = "pending"
+                                continue
+                            if status == 416:
+                                raise _NonRetriableError(
+                                    f"分片下载失败: {filename}（416，文件树大小与服务器不符）")
+                            if not _is_retriable_status(status):
+                                raise _NonRetriableError(
+                                    f"下载失败: {filename}（HTTP {status}）")
+                            if status != 206:
+                                raise HttpError(f"HTTP {status}")
+                            cr = _parse_content_range(resp.headers.get("content-range", ""))
+                            if cr is not None and cr[2] is not None and cr[2] != expected_size:
+                                raise _NonRetriableError(
+                                    f"分片校验失败: {filename}（远端大小 {cr[2]}，预期 {expected_size}）")
+                            if cr is None or cr[0] != req_start:
+                                raise ChunkedFallback()
 
-    outer_tries = 2
-    last_err: Optional[Exception] = None
-    for outer in range(1, outer_tries + 1):
-        abort = threading.Event()
-        progress = _ChunkProgress(
-            expected_size,
-            sum(os.path.getsize(p) if os.path.exists(p) else 0 for p in part_paths))
-        try:
-            with ThreadPoolExecutor(max_workers=CHUNK_WORKERS) as ex:
-                futures = [ex.submit(worker, s, e, i) for (s, e, i) in ranges]
-                try:
-                    for fu in as_completed(futures):
-                        fu.result()
-                except Exception:
-                    abort.set()
-                    raise
-            for (s, e, i) in ranges:
-                actual = os.path.getsize(part_paths[i]) if os.path.exists(part_paths[i]) else -1
-                if actual != e - s:
-                    raise HttpError(f"分片校验失败: {filename}"
-                                    f"（段 {i} 本地 {actual}，预期 {e - s}）")
-            tmp_merge = f"{dest_path}.merging"
-            try:
-                with open(tmp_merge, "wb") as out:
-                    for (s, e, i) in ranges:
+                            stop_watch = start_cancel_watcher(cancel_event, resp.close, abort)
+                            speed_t0: Optional[float] = None
+                            speed_n0 = 0
+                            seg_bytes_read = 0
+                            seg_speed = 0.0
+                            with open(tmp_path, "r+b") as fp:
+                                for chunk in resp.iter_bytes(DOWNLOAD_CHUNK):
+                                    if abort.is_set():
+                                        return
+                                    if cancel_event and cancel_event.is_set():
+                                        raise DownloadCancelled()
+                                    if not chunk:
+                                        continue
+                                    pos, take = scheduler.claim_write(seg, len(chunk), seg_speed)
+                                    if take == 0:
+                                        break
+                                    try:
+                                        fp.seek(pos)
+                                        fp.write(chunk[:take])
+                                    except OSError:
+                                        scheduler.rollback_claim(seg, take)
+                                        raise
+                                    scheduler.commit_write(seg, take)
+                                    seg_bytes_read += take
+                                    snap = tracker.add(take)
+                                    if snap is not None and progress_cb:
+                                        done_val, spd_val = snap
+                                        ev: Dict[str, Any] = {
+                                            "type": "progress", "file": filename,
+                                            "done": done_val, "total": expected_size,
+                                            "pct": done_val / expected_size,
+                                        }
+                                        if spd_val is not None:
+                                            ev["speed"] = spd_val
+                                        progress_cb(ev)
+                                    flush_meta(scheduler, etag_ref)
+                                    if scheduler.is_seg_done(seg):
+                                        break
+                                    now = time.monotonic()
+                                    if speed_t0 is None:
+                                        speed_t0 = now
+                                    elif now - speed_t0 >= SPEED_WINDOW:
+                                        seg_speed = (seg_bytes_read - speed_n0) / (now - speed_t0)
+                                        speed_t0 = now
+                                        speed_n0 = seg_bytes_read
+                                        if fail_fast or seg.retries + 1 < seg_retries:
+                                            avg_other = scheduler.other_avg_speed(seg)
+                                            rel_limit = min(REL_SPEED_CAP, avg_other * REL_SPEED_RATIO)
+                                            if (seg_speed < MIN_SPEED
+                                                    or (avg_other > 0 and seg_speed < rel_limit)):
+                                                raise _SegmentIncomplete(
+                                                    f"速度过低 {fmt_size(int(seg_speed))}/s")
+                            if not scheduler.is_seg_done(seg):
+                                raise _SegmentIncomplete("连接提前关闭")
+                            scheduler.finish(seg)
+                            flush_meta(scheduler, etag_ref, force=True)
+                        finally:
+                            if stop_watch is not None:
+                                stop_watch()
+                            resp.close()
+                    except (DownloadCancelled, ChunkedFallback, _NonRetriableError) as e:
+                        record_fatal(e)
+                        return
+                    except Exception as e:  # noqa
                         if cancel_event and cancel_event.is_set():
-                            raise DownloadCancelled()
-                        with open(part_paths[i], "rb") as pin:
-                            shutil.copyfileobj(pin, out)
-                if os.path.getsize(tmp_merge) != expected_size:
-                    raise HttpError(f"分片校验失败: {filename}"
-                                    f"（本地 {os.path.getsize(tmp_merge)}，预期 {expected_size}）")
-                os.replace(tmp_merge, dest_path)
-            except Exception:
-                _delete_quiet(tmp_merge)
-                raise
-            _delete_parts(part_paths)
+                            record_fatal(DownloadCancelled())
+                            return
+                        if abort.is_set():
+                            return
+                        if not _retriable(e):
+                            record_fatal(_NonRetriableError(f"下载失败: {filename}\n原因: {e}"))
+                            return
+                        ok_retry, retries = scheduler.requeue(seg, seg_retries)
+                        flush_meta(scheduler, etag_ref, force=True)
+                        if not ok_retry:
+                            record_fatal(HttpError(
+                                f"分片下载失败: {filename}（段 {seg.start}-{seg.end}: {e}）"))
+                            return
+                        _backoff(cancel_event, retries)
+
+            with ThreadPoolExecutor(max_workers=n_workers) as ex:
+                futs = [ex.submit(worker) for _ in range(n_workers)]
+                for fu in futs:
+                    fu.result()
+
+            if first_err:
+                raise first_err[0]
+            if not scheduler.all_done() or os.path.getsize(tmp_path) != expected_size:
+                raise HttpError(f"分片校验失败: {filename}")
+            os.replace(tmp_path, dest_path)
+            _delete_quiet(meta_path)
+            _delete_quiet(f"{meta_path}.tmp")
             if progress_cb:
                 progress_cb({"type": "file_done", "file": filename, "size": expected_size})
             log_fn(f"  分片下载完成: {filename}（{fmt_size(expected_size)}）")
             return
-        except (ChunkedFallback, DownloadCancelled):
-            _delete_parts(part_paths)
+    except (DownloadCancelled, ChunkedFallback):
+        _delete_chunk_temp(dest_path)
+        raise
+    except _NonRetriableError:
+        _delete_chunk_temp(dest_path)
+        raise
+    except Exception as e:
+        if scheduler is not None:
+            flush_meta(scheduler, etag_ref, force=True)
+        if fail_fast:
             raise
-        except Exception as e:
-            last_err = e
-            if not _retriable(e):
-                break
-            if outer < outer_tries:
-                log_fn(f"  分片失败，保留进度重试（{outer}/{outer_tries - 1}）: {e}")
-                _backoff(cancel_event, outer)
+        last_err = e
 
     log_fn(f"  分片多次失败（{last_err}），降级单流: {filename}")
-    try:
-        _merge_prefix_into_dest(dest_path, ranges, part_paths)
-        _download_file(url, dest_path, filename, log_fn, progress_cb, cancel_event,
-                       expected_size=expected_size, timeout=timeout)
-    finally:
-        _delete_parts(part_paths)
+    if scheduler is not None and os.path.exists(tmp_path):
+        prefix = scheduler.prefix_done_end()
+        if prefix > 0:
+            try:
+                with open(tmp_path, "r+b") as fh:
+                    fh.truncate(prefix)
+                os.replace(tmp_path, dest_path)
+            except OSError:
+                pass
+    _delete_chunk_temp(dest_path)
+    _download_file(url, dest_path, filename, log_fn, progress_cb, cancel_event,
+                   expected_size=expected_size, timeout=timeout)
 
 
 def _fetch_sizes(source: str, repo_id: str, revision: str,
@@ -811,14 +1201,8 @@ def _download_entries(entries: List[Dict[str, Any]], cleanup_dir: str,
                       progress_cb: Optional[Callable[[Dict[str, Any]], None]],
                       cancel_event: Optional[threading.Event],
                       cleanup_on_cancel: bool,
-                      concurrent: bool = False,
                       fail_fast: bool = False) -> Dict[str, Any]:
-    """逐条目下载，entries = [{url, dest, display, size}]。
-
-    concurrent=False：逐个下载（大文件分片多连接），进度带 idx/count；
-    concurrent=True：全部错峰并发单流，进度为总字节口径；取消只清理未完成文件。
-    fail_fast：每个文件只试一次、失败即计入 failed，由调用方换源重试。
-    """
+    """逐条目下载，entries = [{url, dest, display, size}]。"""
     partial_files: set = set()
 
     def _on_cancel() -> None:
@@ -837,137 +1221,84 @@ def _download_entries(entries: List[Dict[str, Any]], cleanup_dir: str,
                else "已取消，无未完成的文件")
 
     ok, failed, cancelled = 0, [], False
+    count = len(entries)
+    batch_total = sum(max(0, e["size"]) for e in entries)
+    batch_done = 0
+    speed_t0, speed_n0 = 0.0, 0
 
-    if not concurrent:
-        count = len(entries)
-        batch_total = sum(max(0, e["size"]) for e in entries)
-        batch_done = 0
+    def _batch_ev(ev: Dict[str, Any], done: int) -> Dict[str, Any]:
+        return {**ev, "batch_done": done, "batch_total": batch_total,
+                "batch_pct": done / batch_total if batch_total else 0.0}
+
+    for idx, ent in enumerate(entries, 1):
+        if cancel_event and cancel_event.is_set():
+            cancelled = True
+            _on_cancel()
+            break
+        url, dest, display, exp = ent["url"], ent["dest"], ent["display"], ent["size"]
+        base = batch_done
+        cb_lock = threading.Lock()
         speed_t0, speed_n0 = 0.0, 0
+        last_done = 0
 
-        def _batch_ev(ev: Dict[str, Any], done: int) -> Dict[str, Any]:
-            return {**ev, "batch_done": done, "batch_total": batch_total,
-                    "batch_pct": done / batch_total if batch_total else 0.0}
-
-        for idx, ent in enumerate(entries, 1):
-            if cancel_event and cancel_event.is_set():
-                cancelled = True
-                _on_cancel()
-                break
-            url, dest, display, exp = ent["url"], ent["dest"], ent["display"], ent["size"]
-            base = batch_done
-            speed_t0, speed_n0 = 0.0, 0
-
-            def file_cb(ev: Dict[str, Any], idx: int = idx, display: str = display,
-                        base: int = base, exp: int = exp) -> None:
-                nonlocal speed_t0, speed_n0
-                if not progress_cb:
-                    return
-                typ = ev.get("type")
-                done = base + (int(ev.get("done") or 0) if typ == "progress"
-                               else int(ev.get("size") or exp))
-                out = _batch_ev({**ev, "file": display, "idx": idx, "count": count}, done)
+        def file_cb(ev: Dict[str, Any], idx: int = idx, display: str = display,
+                    base: int = base, exp: int = exp) -> None:
+            nonlocal speed_t0, speed_n0, last_done
+            if not progress_cb:
+                return
+            typ = ev.get("type")
+            with cb_lock:
+                cur = (int(ev.get("done") or 0) if typ == "progress"
+                       else int(ev.get("size") or exp))
                 if typ == "progress":
+                    cur = max(last_done, cur)
+                    last_done = cur
+                out = _batch_ev({**ev, "file": display, "idx": idx, "count": count},
+                                base + cur)
+                if typ == "progress" and "speed" not in out:
                     now = time.monotonic()
                     dt = now - speed_t0
                     if speed_t0 and dt > 0:
-                        out["speed"] = (int(ev.get("done") or 0) - speed_n0) / dt
-                    speed_t0, speed_n0 = now, int(ev.get("done") or 0)
+                        out["speed"] = max(0.0, (cur - speed_n0) / dt)
+                    speed_t0, speed_n0 = now, cur
                 progress_cb(out)
 
-            if progress_cb:
-                progress_cb(_batch_ev({"type": "file_start", "file": display, "idx": idx,
-                                       "count": count}, base))
-            partial_files.add(dest)
-            try:
-                if exp >= CHUNK_MIN_SIZE and not os.path.exists(dest):
-                    try:
-                        _download_file_chunked(url, dest, display, log_fn, file_cb,
-                                               cancel_event, expected_size=exp)
-                    except ChunkedFallback:
-                        log_fn(f"  分片不可用，回退单流: {display}")
-                        _download_file(url, dest, display, log_fn, file_cb, cancel_event,
-                                       expected_size=exp)
-                else:
+        if progress_cb:
+            progress_cb(_batch_ev({"type": "file_start", "file": display, "idx": idx,
+                                   "count": count}, base))
+        partial_files.add(dest)
+        try:
+            if exp >= CHUNK_MIN_SIZE and not os.path.exists(dest):
+                try:
+                    _download_file_chunked(url, dest, display, log_fn, file_cb,
+                                           cancel_event, expected_size=exp,
+                                           fail_fast=fail_fast)
+                except ChunkedFallback:
+                    log_fn(f"  分片不可用，回退单流: {display}")
                     _download_file(url, dest, display, log_fn, file_cb, cancel_event,
                                    expected_size=exp, fail_fast=fail_fast)
-                ok += 1
-                batch_done += exp
-                partial_files.discard(dest)
-            except DownloadCancelled:
-                cancelled = True
-                _on_cancel()
-                break
-            except Exception as e:
-                failed.append({"file": display, "error": str(e)[:200]})
-                log_fn(f"  失败: {display} — {str(e)[:200]}")
-                partial_files.discard(dest)
-    else:
-        total = sum(e["size"] for e in entries)
-
-        agg_lock = threading.Lock()
-        dones: Dict[str, int] = {}
-        last = [0.0]
-
-        def file_cb(ev: Dict[str, Any], display: str) -> None:
-            typ = ev.get("type")
-            if typ not in ("progress", "file_done", "file_skip"):
-                return
-            emit = None
-            with agg_lock:
-                dones[display] = int(ev.get("done" if typ == "progress" else "size") or 0)
-                if total:
-                    pct = min(1.0, sum(dones.values()) / total)
-                    if pct - last[0] >= 0.005 or pct >= 1.0:
-                        last[0] = pct
-                        emit = {"type": "progress", "file": display,
-                                "done": sum(dones.values()), "total": total,
-                                "pct": pct}
-            if emit and progress_cb:
-                progress_cb(emit)
-
-        def run_entry(ent: Dict[str, Any], delay: int = 0) -> None:
-            def cb(ev: Dict[str, Any]) -> None:
-                file_cb(ev, ent["display"])
-
-            def quiet_log(msg: str) -> None:
-                if not any(msg.startswith(p) for p in
-                           ("  开始下载", "  继续下载", "  下载完成")):
-                    log_fn(msg)
-
-            if delay:
-                _backoff(cancel_event, delay)
-            if cancel_event and cancel_event.is_set():
-                raise DownloadCancelled()
-            _download_file(ent["url"], ent["dest"], ent["display"], quiet_log, cb,
-                           cancel_event, expected_size=ent["size"], fail_fast=fail_fast)
-
-        if entries:
-            for ent in entries:
-                partial_files.add(ent["dest"])
-            with ThreadPoolExecutor(max_workers=len(entries)) as ex:
-                futs = [(ent, ex.submit(run_entry, ent, idx))
-                        for idx, ent in enumerate(entries)]
-                for ent, fu in futs:
-                    try:
-                        fu.result()
-                        ok += 1
-                        partial_files.discard(ent["dest"])
-                    except DownloadCancelled:
-                        cancelled = True
-                    except Exception as e:  # noqa: BLE001
-                        failed.append({"file": ent["display"], "error": str(e)[:200]})
-                        log_fn(f"  失败: {ent['display']} — {str(e)[:200]}")
-        if cancelled:
+            else:
+                _download_file(url, dest, display, log_fn, file_cb, cancel_event,
+                               expected_size=exp, fail_fast=fail_fast)
+            ok += 1
+            batch_done += exp
+            partial_files.discard(dest)
+        except DownloadCancelled:
+            cancelled = True
             _on_cancel()
+            break
+        except Exception as e:
+            err_msg = str(e)[:200]
+            failed.append({"file": display, "error": err_msg})
+            log_fn(f"  失败: {display} — {err_msg}")
+            partial_files.discard(dest)
+            if fail_fast:
+                for rem in entries[idx:]:
+                    failed.append({"file": rem["display"], "error": err_msg})
+                break
 
-    if concurrent and not failed and not cancelled:
-        parts = "、".join(f"{e['display']} {fmt_size(e['size'])}"
-                          for e in entries if e["size"])
-        detail = f"（{parts}）" if parts else ""
-        log_fn(f"下载完成{detail}  |  保存于 {os.path.abspath(cleanup_dir)}")
-    elif not concurrent:
-        log_fn(f"完成：成功 {ok} / 失败 {len(failed)}" + (" / 已取消" if cancelled else "")
-               + f"  |  保存于 {os.path.abspath(cleanup_dir)}")
+    log_fn(f"完成：成功 {ok} / 失败 {len(failed)}" + (" / 已取消" if cancelled else "")
+           + f"  |  保存于 {os.path.abspath(cleanup_dir)}")
     return {"ok": not failed and not cancelled, "downloaded": ok,
             "failed": failed, "cancelled": cancelled, "dir": os.path.abspath(cleanup_dir)}
 
@@ -1021,16 +1352,12 @@ def download_files(source: str, repo_id: str, filenames: List[str], dest_root: s
     return r
 
 
-def download_urls_parallel(items: List[Dict[str, Any]], dest_root: str,
-                           log_fn: Optional[Callable[[str], None]] = None,
-                           progress_cb: Optional[Callable[[Dict[str, Any]], None]] = None,
-                           cancel_event: Optional[threading.Event] = None,
-                           fail_fast: bool = False) -> Dict[str, Any]:
-    """直连 URL 并发下载：所有文件同时单流下载，共用一份总进度。
-
-    items = [{"url", "filename", "size", "label"?}]；
-    fail_fast：每个文件只试一次且低速即失败，由调用方换源重试。
-    """
+def download_urls(items: List[Dict[str, Any]], dest_root: str,
+                  log_fn: Optional[Callable[[str], None]] = None,
+                  progress_cb: Optional[Callable[[Dict[str, Any]], None]] = None,
+                  cancel_event: Optional[threading.Event] = None,
+                  fail_fast: bool = False) -> Dict[str, Any]:
+    """直连 URL 顺序下载（大文件分片），共用一份总进度。"""
     log_fn = log_fn or (lambda s: None)
     os.makedirs(dest_root, exist_ok=True)
     entries, pre_failed = [], []
@@ -1049,9 +1376,39 @@ def download_urls_parallel(items: List[Dict[str, Any]], dest_root: str,
     if err:
         return {"ok": False, "error": err, "downloaded": 0, "failed": pre_failed,
                 "cancelled": False, "dir": os.path.abspath(dest_root)}
+
+    wrapped_cb = None
+    if progress_cb is not None:
+        def wrapped_cb(ev: Dict[str, Any]) -> None:
+            typ = ev.get("type")
+            if typ not in ("progress", "file_done", "file_skip"):
+                return
+            bt = ev.get("batch_total") or 0
+            if bt:
+                done = int(ev.get("batch_done") or 0)
+                out: Dict[str, Any] = {
+                    "type": "progress",
+                    "file": ev.get("file", ""),
+                    "done": done,
+                    "total": bt,
+                    "pct": ev.get("batch_pct", done / bt),
+                }
+            else:
+                done = int(ev.get("done" if typ == "progress" else "size") or 0)
+                out = {
+                    "type": "progress",
+                    "file": ev.get("file", ""),
+                    "done": done,
+                    "total": ev.get("total"),
+                    "pct": ev.get("pct"),
+                }
+            if "speed" in ev:
+                out["speed"] = ev["speed"]
+            progress_cb(out)
+
     log_fn(f"正在下载 {len(entries)} 个文件")
-    r = _download_entries(entries, dest_root, log_fn, progress_cb,
-                          cancel_event, cleanup_on_cancel=False, concurrent=True,
+    r = _download_entries(entries, dest_root, log_fn, wrapped_cb,
+                          cancel_event, cleanup_on_cancel=False,
                           fail_fast=fail_fast)
     if pre_failed:
         r["failed"] = pre_failed + r["failed"]

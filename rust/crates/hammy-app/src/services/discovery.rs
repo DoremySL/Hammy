@@ -19,7 +19,7 @@ use hammy_engine::collector::{is_mpeg_ts, is_video_file, py_norm_input};
 use hammy_engine::dedup::DUPLICATES_DIR;
 use hammy_engine::env::{VIDEO_EXTS_AMBIGUOUS, VIDEO_EXTS_CERTAIN};
 use hammy_engine::format_fix::CONVERT_EXTS;
-use hammy_engine::subprocess::{AtomicCancel, SubprocessRunner};
+use hammy_engine::subprocess::{AtomicCancel, CancelFlag, SubprocessRunner};
 use hammy_engine::utils::{
     force_rmtree, is_junction, normcase_normpath, parse_hms_seconds, path_exists, path_stat,
     safe_float, safe_int, to_long_path,
@@ -46,12 +46,13 @@ fn _norm(p: &str) -> String {
 /// `(int(st.st_mtime), st.st_size)` 对位。
 /// mtime 取整秒（as_secs；Python `int(st_mtime)` 对正数同为截断）。
 fn md_mtime_size(md: &fs::Metadata) -> (i64, u64) {
-    let mtime = md
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
+    let mtime = match md.modified() {
+        Ok(t) => match t.duration_since(UNIX_EPOCH) {
+            Ok(d) => d.as_secs() as i64,
+            Err(e) => -(e.duration().as_secs() as i64),
+        },
+        Err(_) => 0,
+    };
     (mtime, md.len())
 }
 
@@ -211,6 +212,20 @@ fn _collect_videos() -> (Vec<VideoItem>, Vec<VideoItem>, Vec<VideoItem>) {
 /// Python 对位 `collect_all`：合并扫描 manifest 中所有根 + 零散文件。
 pub fn collect_all() -> Vec<String> {
     _collect_videos().0.into_iter().map(|v| v.path).collect()
+}
+
+/// 合并扫描所有根 + 零散文件，返回 (路径列表, 路径->文件大小映射)。
+pub fn collect_with_sizes() -> (Vec<String>, HashMap<String, u64>) {
+    let items = _collect_videos().0;
+    let mut paths = Vec::with_capacity(items.len());
+    let mut sizes = HashMap::new();
+    for v in items {
+        if v.size > 0 {
+            sizes.insert(v.path.clone(), v.size);
+        }
+        paths.push(v.path);
+    }
+    (paths, sizes)
 }
 
 /// 单次 read_dir 列出目录：返回 (文件 [(路径, 元数据)], 子目录)，均排序。
@@ -491,8 +506,11 @@ fn run_capture(cmd: &[String], timeout: f64) -> Result<(Option<i32>, Option<Vec<
 
 // ═══ 探针缓存（SQLite cache.db probe_cache 表） ═════════════════
 
-/// 探针元数据子集：先读缓存（mtime+size 校验），未命中真探针并写回。
-pub fn probe_video(path: &str) -> Value {
+/// 探针元数据子集（支持取消）：先读缓存（mtime+size 校验），未命中真探针并写回。
+pub fn probe_video_cancellable(path: &str, cancel: &dyn CancelFlag) -> Value {
+    if cancel.is_cancelled() {
+        return json!({});
+    }
     let key = _norm(path);
     let (mtime, size) = stat_mtime_size(Path::new(path));
     let db = cache_db_file();
@@ -508,8 +526,8 @@ pub fn probe_video(path: &str) -> Value {
             };
             let rm: i64 = r.get(0)?;
             let rs: u64 = r.get::<_, i64>(1)?.max(0) as u64;
-            let dur: i64 = r.get(2)?;
-            if rm == mtime && rs == size && dur != 0 {
+            let dur: f64 = r.get(2)?;
+            if rm == mtime && rs == size && dur != 0.0 {
                 let mut out = Map::new();
                 out.insert("duration".to_string(), json!(dur));
                 out.insert("size".to_string(), json!(rs));
@@ -526,9 +544,9 @@ pub fn probe_video(path: &str) -> Value {
         }
     }
 
-    let info = _ffprobe_video(path);
+    let info = _ffprobe_video(path, cancel);
     if matches!(&info, Value::Object(o) if !o.is_empty()) {
-        let dur = safe_int(info.get("duration").unwrap_or(&Value::Null), 0);
+        let dur = safe_float(info.get("duration").unwrap_or(&Value::Null), 0.0);
         let res = info
             .get("resolution")
             .and_then(Value::as_str)
@@ -560,6 +578,12 @@ pub fn probe_video(path: &str) -> Value {
         });
     }
     info
+}
+
+/// 探针元数据子集：先读缓存（mtime+size 校验），未命中真探针并写回。
+pub fn probe_video(path: &str) -> Value {
+    let cancel = AtomicCancel::new();
+    probe_video_cancellable(path, &cancel)
 }
 
 /// 剔除不在 keep 集合中的 probe_cache 条目。
@@ -605,9 +629,14 @@ pub fn clear_probe_cache() {
 /// Python 对位 `_ffprobe_video`：ffprobe 获取视频元数据子集。
 /// 信号量限并发；超时/spawn 失败/解析失败 → `{}`（Python 外层 `except Exception`
 /// 对位）。
-fn _ffprobe_video(path: &str) -> Value {
+fn _ffprobe_video(path: &str, cancel: &dyn CancelFlag) -> Value {
+    if cancel.is_cancelled() {
+        return json!({});
+    }
     let _permit = FFMPEG_SEMAPHORE.acquire();
-    // 命令 argv 与 Python 逐参数一致（discovery.py:238-241）
+    if cancel.is_cancelled() {
+        return json!({});
+    }
     let cmd = vec![
         ffprobe_exe(),
         "-v".to_string(),
@@ -618,10 +647,9 @@ fn _ffprobe_video(path: &str) -> Value {
         "-show_streams".to_string(),
         to_long_path(path).to_string_lossy().into_owned(),
     ];
-    match run_capture(&cmd, PROBE_TIMEOUT) {
-        // Python: result.returncode != 0 → {}（坏文件不落缓存）
-        Ok((Some(0), Some(stdout))) => _parse_ffprobe_stdout(&stdout),
-        _ => json!({}), // 超时/spawn 失败/非零退出码
+    match runner().run(&cmd, PROBE_TIMEOUT, cancel) {
+        Ok((Some(0), Some(stdout), _)) => _parse_ffprobe_stdout(&stdout),
+        _ => json!({}),
     }
 }
 
@@ -671,13 +699,13 @@ fn _parse_ffprobe_stdout(stdout: &[u8]) -> Value {
     // 特例：±inf → int(inf) 抛 OverflowError，**不在**内层 except (TypeError,
     // ValueError) 捕获集内 → 传播到外层 except Exception → 整体返回 {}
     let duration = match fmt.get("duration") {
-        None => 0i64,
+        None => 0.0f64,
         Some(v) => {
             let f = safe_float(v, 0.0);
             if f.is_infinite() {
                 return json!({});
             }
-            f.trunc() as i64
+            f
         }
     };
     // size = int(fmt.get("size", 0))：int 直转（字符串整数可解析，"12.5" 抛异常 → 0）
@@ -1562,7 +1590,7 @@ mod tests {
 
         let info = probe_video(&vstr);
         assert_eq!(m.call_count(), 1);
-        assert_eq!(info["duration"], json!(12));
+        assert_eq!(info["duration"], json!(12.5));
         assert_eq!(info["size"], json!(5));
         assert_eq!(info["resolution"], json!("1920x1080"));
         assert_eq!(info["codec"], json!("h264"));
@@ -1576,7 +1604,7 @@ mod tests {
         set_mtime(&v, 1_700_500_000);
         let _ = probe_video(&vstr);
         assert_eq!(m.call_count(), 2);
-        assert_eq!(probe_video(&vstr)["duration"], json!(12));
+        assert_eq!(probe_video(&vstr)["duration"], json!(12.5));
         assert_eq!(m.call_count(), 2);
 
         fs::write(&v, b"0123456789").unwrap();
@@ -1601,7 +1629,7 @@ mod tests {
         let i2 = probe_video(&v2);
         assert_eq!(m.call_count(), 2);
         assert_eq!(i2["size"], json!(1000));
-        assert_eq!(i2["duration"], json!(9));
+        assert_eq!(i2["duration"], json!(9.9));
         let db = cache_db_file();
         assert!(db.exists());
 
@@ -1661,7 +1689,7 @@ mod tests {
         let m = install_probe_mock(vec![Ok(Some(FFPROBE_NO_AUDIO.to_vec()))]);
         let info = probe_video(&vstr);
         assert_eq!(m.call_count(), 1);
-        assert_eq!(info["duration"], json!(3));
+        assert_eq!(info["duration"], json!(3.0));
         assert_eq!(info["size"], json!(77));
         assert_eq!(info["resolution"], json!("640x360"));
         assert_eq!(info["codec"], json!("h264"));

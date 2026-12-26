@@ -754,10 +754,17 @@ impl AIWorker {
     }
 
     fn process_task(&self, ctx: Arc<TaskContext>) {
+        struct ReleaseGuard<'a>(&'a TaskContext);
+        impl Drop for ReleaseGuard<'_> {
+            fn drop(&mut self) {
+                self.0.release();
+            }
+        }
+        let release_guard = ReleaseGuard(&ctx);
+
         // 停止时已出队的任务不处理，计入 cancelled（保证计数可核对）
         if self.stop.is_cancelled() {
             self.stats.inc_cancelled();
-            ctx.release();
             return;
         }
 
@@ -836,7 +843,7 @@ impl AIWorker {
                 )),
             }
         };
-        ctx.release();
+        drop(release_guard);
         if let Some(display_msg) = display_msg {
             let (current, total) = self.stats.inc_done();
             if !display_msg.is_empty() {

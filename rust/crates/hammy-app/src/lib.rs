@@ -209,10 +209,9 @@ fn dispatch(
         // ── 去重 / 格式修复（SourcesMixin 对位） ──
         "find_duplicates" => {
             let done = services::discovery::processed_paths();
-            let groups = hammy_engine::dedup::find_duplicates(
-                &services::discovery::collect_all(),
-                Some(&done),
-            );
+            let (paths, sizes) = services::discovery::collect_with_sizes();
+            let groups =
+                hammy_engine::dedup::find_duplicates_with_sizes(&paths, Some(&done), Some(&sizes));
             let mut out: Vec<Value> = Vec::new();
             let mut total_remove = 0usize;
             for g in groups {
@@ -244,14 +243,13 @@ fn dispatch(
                 return Ok(json!({"error": "没有需要移除的文件"}));
             }
             let (moved, errors) = hammy_engine::dedup::move_to_duplicates(&remove_paths);
-            let mut hist_removed = 0usize;
-            for p in &moved {
-                match services::workspace_service::remove_history_for_path(p) {
-                    Ok(true) => hist_removed += 1,
-                    Ok(false) => {}
-                    Err(e) => eprintln!("[sources] 清理 history 失败 ({p}): {e}"),
+            let hist_removed = match services::workspace_service::remove_history_for_paths(&moved) {
+                Ok(n) => n,
+                Err(e) => {
+                    eprintln!("[sources] 清理 history 失败: {e}");
+                    0
                 }
-            }
+            };
             let mut result = services::discovery::scan_all();
             result["dedup_moved"] = json!(moved.len());
             result["dedup_failed"] = json!(errors.len());
@@ -1088,20 +1086,25 @@ pub fn push_ui(app: &AppHandle, method: &str, args: &[Value]) {
     }
 }
 
-/// 前端 `ui` 监听就绪：取出积压队列并在锁外补发。
+/// 前端 `ui` 监听就绪：循环排空积压队列后再置 ready，保证严格先入先出。
 pub fn mark_ui_ready(app: &AppHandle) {
-    let pending: Vec<Value> = {
-        let mut st = ui_push_state().lock().unwrap_or_else(|e| e.into_inner());
-        st.ready = true;
-        st.queue.drain(..).map(|(_, p)| p).collect()
-    };
-    for payload in pending {
-        let method = payload
-            .get("method")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
-        emit_ui(app, payload, &method);
+    loop {
+        let pending: Vec<Value> = {
+            let mut st = ui_push_state().lock().unwrap_or_else(|e| e.into_inner());
+            if st.queue.is_empty() {
+                st.ready = true;
+                break;
+            }
+            st.queue.drain(..).map(|(_, p)| p).collect()
+        };
+        for payload in pending {
+            let method = payload
+                .get("method")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            emit_ui(app, payload, &method);
+        }
     }
 }
 

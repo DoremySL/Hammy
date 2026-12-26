@@ -14,6 +14,8 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+import httpx
+
 from gui_app import models_downloader as md
 
 
@@ -354,76 +356,167 @@ class TestChunkedDownload(unittest.TestCase):
         self.logs = []
         self.events = []
         self.data = bytes(range(256)) * 8
-        for name, val in (("CHUNK_MIN_SIZE", 1024), ("CHUNK_SEG_SIZE", 512), ("CHUNK_WORKERS", 3)):
+        for name, val in (
+            ("CHUNK_MIN_SIZE", 1024),
+            ("CHUNK_SEG_SIZE", 512),
+            ("CHUNK_MIN_SPLIT", 128),
+            ("CHUNK_WORKERS", 3),
+            ("PROGRESS_INTERVAL", 0.0),
+        ):
             p = mock.patch.object(md, name, val)
             p.start()
             self.addCleanup(p.stop)
 
-    def _server(self, breaker=None):
+    def _mock_client(self, handler):
+        transport = httpx.MockTransport(handler)
+        return mock.patch.object(
+            md, "_make_chunk_client",
+            side_effect=lambda timeout, connect_timeout=0: httpx.Client(
+                transport=transport, follow_redirects=True, headers=md._headers()),
+        )
+
+    def _range_handler(self, etag='"v1"', breaker=None, ignore_range=False):
         calls = []
 
-        def _open(req, timeout=None):
-            m = re.match(r"bytes=(\d+)-(\d+)", req.headers.get("Range") or "")
-            if m:
-                s, e = int(m.group(1)), int(m.group(2))
-                body, status = self.data[s:e + 1], 206
-            else:
-                s, e, body, status = 0, len(self.data) - 1, self.data, 200
-            calls.append((s, e))
-            if breaker and breaker(s):
+        def handler(request: httpx.Request) -> httpx.Response:
+            rng = request.headers.get("range")
+            if ignore_range or not rng:
+                calls.append(("full", str(request.url)))
+                return httpx.Response(200, content=self.data,
+                                      headers={"Content-Length": str(self.SIZE)})
+            m = re.match(r"bytes=(\d+)-(\d+)", rng)
+            s, e = int(m.group(1)), int(m.group(2))
+            calls.append(((s, e), str(request.url)))
+            body = self.data[s:e + 1]
+            if breaker and breaker(s, e):
                 body = body[:len(body) // 2]
-            return _resp(status, body, cl=len(body))
+            return httpx.Response(
+                206,
+                content=body,
+                headers={
+                    "Content-Range": f"bytes {s}-{e}/{self.SIZE}",
+                    "Content-Length": str(len(body)),
+                    "ETag": etag,
+                },
+            )
 
-        _open.calls = calls
-        return _open
+        handler.calls = calls
+        return handler
 
-    def _chunked(self, side_effect, cancel=None):
-        with mock.patch("urllib.request.urlopen", side_effect=side_effect), \
+    def _temps(self):
+        return [p for p in self.dest.parent.iterdir()
+                if ".downloading" in p.name or ".part" in p.name]
+
+    def _chunked(self, handler, cancel=None):
+        with self._mock_client(handler), \
              mock.patch("gui_app.models_downloader.time.sleep"):
             md._download_file_chunked(
-                "http://x/model.gguf", str(self.dest), "model.gguf",
+                "http://origin/model.gguf", str(self.dest), "model.gguf",
                 self.logs.append, self.events.append, cancel,
                 expected_size=self.SIZE)
 
-    def _parts(self):
-        return sorted(self.dest.parent.glob("*.part*"))
-
-    def test_full_merge(self):
-        server = self._server()
-        self._chunked(server)
+    def test_full_single_file_download_and_monotonic_progress(self):
+        h = self._range_handler()
+        self._chunked(h)
         self.assertEqual(self.dest.read_bytes(), self.data)
-        self.assertEqual(self._parts(), [])
-        self.assertEqual(len(server.calls), 4)
+        self.assertEqual(self._temps(), [])
         self.assertEqual(self.events[-1]["type"], "file_done")
+        progs = [e["done"] for e in self.events if e["type"] == "progress"]
+        self.assertEqual(progs, sorted(progs))
+        self.assertEqual(progs[-1], self.SIZE)
 
-    def test_resume_and_oversized_part_reset(self):
-        Path(str(self.dest) + ".part0").write_bytes(self.data[:256])
-        Path(str(self.dest) + ".part1").write_bytes(self.data[512:1024])
-        Path(str(self.dest) + ".part2").write_bytes(b"X" * 999)
-        server = self._server()
-        self._chunked(server)
+    def test_resume_from_meta_and_etag_reset(self):
+        tmp, meta = md._chunk_temp_paths(str(self.dest))
+        with open(tmp, "wb") as fh:
+            fh.write(self.data[:768] + b"\x00" * (self.SIZE - 768))
+        md._save_chunk_meta(meta, self.SIZE, '"v1"',
+                            [[0, 512, 512], [512, 1024, 256], [1024, 1536, 0], [1536, 2048, 0]])
+        h = self._range_handler(etag='"v1"')
+        self._chunked(h)
         self.assertEqual(self.dest.read_bytes(), self.data)
-        self.assertIn((256, 511), server.calls)
-        self.assertNotIn((512, 1023), server.calls)
-        self.assertIn((1024, 1535), server.calls)
+        rngs = [r for r, _ in h.calls if r != (0, 0)]
+        self.assertIn((768, 1023), rngs)
+        self.assertNotIn((0, 511), rngs)
 
-    def test_interrupted_segment_retries_from_offset(self):
-        broken = set()
-
-        def breaker(s):
-            if s == 1024 and s not in broken:
-                broken.add(s)
-                return True
-            return False
-
-        server = self._server(breaker)
-        self._chunked(server)
+        # ETag 变更时丢弃旧进度重下
+        self.dest.unlink()
+        with open(tmp, "wb") as fh:
+            fh.write(b"\xff" * self.SIZE)
+        md._save_chunk_meta(meta, self.SIZE, '"old"',
+                            [[0, 512, 512], [512, 1024, 512], [1024, 1536, 0], [1536, 2048, 0]])
+        h2 = self._range_handler(etag='"new"')
+        self._chunked(h2)
         self.assertEqual(self.dest.read_bytes(), self.data)
-        self.assertIn((1024, 1535), server.calls)
-        self.assertIn((1280, 1535), server.calls)
+        rngs2 = [r for r, _ in h2.calls if r != (0, 0)]
+        self.assertIn((0, 511), rngs2)
 
-    def test_download_files_range_ignored_falls_back(self):
-        with mock.patch("urllib.request.urlopen",
+    def test_fail_fast_raises_and_preserves_meta(self):
+        tmp, meta = md._chunk_temp_paths(str(self.dest))
+        calls = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            rng = request.headers.get("range", "")
+            calls.append(rng)
+            if rng == "bytes=0-0":
+                return httpx.Response(
+                    206, content=self.data[:1],
+                    headers={"Content-Range": f"bytes 0-0/{self.SIZE}", "ETag": '"v1"'},
+                )
+            return httpx.Response(503)
+
+        with self._mock_client(handler), \
+             mock.patch.object(md, "_download_file") as single_mock, \
+             mock.patch("gui_app.models_downloader.time.sleep"):
+            with self.assertRaises(md.HttpError):
+                md._download_file_chunked("http://origin/f.zip", str(self.dest), "f.zip",
+                                          lambda _s: None, None, None,
+                                          expected_size=self.SIZE, fail_fast=True)
+        single_mock.assert_not_called()
+        self.assertTrue(os.path.exists(tmp))
+        self.assertTrue(os.path.exists(meta))
+
+    def test_load_chunk_meta_resumes_when_saved_etag_empty(self):
+        tmp, meta = md._chunk_temp_paths(str(self.dest))
+        with open(tmp, "wb") as fh:
+            fh.write(b"\x00" * self.SIZE)
+        md._save_chunk_meta(meta, self.SIZE, "", [[0, 1024, 512], [1024, self.SIZE, 0]])
+        segs = md._load_chunk_meta(meta, tmp, self.SIZE, '"v1"')
+        self.assertIsNotNone(segs)
+        self.assertEqual(segs[0].committed, 512)
+        md._save_chunk_meta(meta, self.SIZE, '"v2"', [[0, 1024, 512], [1024, self.SIZE, 0]])
+        self.assertIsNone(md._load_chunk_meta(meta, tmp, self.SIZE, '"v1"'))
+
+    def test_redirect_cached_and_403_refreshes_url(self):
+        calls = []
+        cdn_ver = [1]
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            u = str(request.url)
+            rng = request.headers.get("range", "")
+            calls.append((u, rng))
+            if u == "http://origin/model.gguf":
+                return httpx.Response(302, headers={"Location": f"http://cdn/v{cdn_ver[0]}/model.gguf"})
+            if u == "http://cdn/v1/model.gguf" and rng != "bytes=0-0":
+                cdn_ver[0] = 2
+                return httpx.Response(403)
+            m = re.match(r"bytes=(\d+)-(\d+)", rng)
+            s, e = int(m.group(1)), int(m.group(2))
+            body = self.data[s:e + 1]
+            return httpx.Response(
+                206, content=body,
+                headers={"Content-Range": f"bytes {s}-{e}/{self.SIZE}", "ETag": '"v1"'},
+            )
+
+        self._chunked(handler)
+        self.assertEqual(self.dest.read_bytes(), self.data)
+        origin_hits = [c for c in calls if c[0] == "http://origin/model.gguf"]
+        self.assertEqual(len(origin_hits), 2)  # 初次探测 + 403 后刷新一次
+        self.assertTrue(any(c[0] == "http://cdn/v2/model.gguf" for c in calls))
+
+    def test_range_ignored_falls_back_on_probe_only(self):
+        h = self._range_handler(ignore_range=True)
+        with self._mock_client(h), \
+             mock.patch("urllib.request.urlopen",
                         side_effect=lambda req, timeout=None: _resp(200, self.data, cl=self.SIZE)), \
              mock.patch("gui_app.models_downloader.time.sleep"), \
              mock.patch("gui_app.models_downloader._fetch_sizes",
@@ -431,129 +524,133 @@ class TestChunkedDownload(unittest.TestCase):
             r = md.download_files("hf", "unsloth/Qwen-GGUF", ["model.gguf"],
                                   str(self.dest.parent), log_fn=self.logs.append)
         self.assertTrue(r["ok"])
+        self.assertEqual(len(h.calls), 1)
         self.assertEqual((self.dest.parent / "unsloth" / "Qwen-GGUF" / "model.gguf").read_bytes(),
                          self.data)
 
-    def test_failure_degrades_with_prefix_merged_and_4xx_no_retry(self):
-        Path(str(self.dest) + ".part0").write_bytes(self.data[:512])
-        with mock.patch("urllib.request.urlopen", side_effect=OSError("reset")), \
+    def test_non_retriable_404_and_416_no_fallback(self):
+        for code in (404, 416):
+            def handler(_req, c=code):
+                return httpx.Response(c)
+            with self._mock_client(handler), \
+                 mock.patch.object(md, "_download_file") as df, \
+                 mock.patch("gui_app.models_downloader.time.sleep"):
+                with self.assertRaises(md.HttpError):
+                    md._download_file_chunked(
+                        "http://origin/model.gguf", str(self.dest), "model.gguf",
+                        self.logs.append, self.events.append, None, expected_size=self.SIZE)
+            df.assert_not_called()
+
+    def test_interrupted_segment_retries_from_offset(self):
+        broken = set()
+
+        def breaker(s, _e):
+            if s == 1024 and s not in broken:
+                broken.add(s)
+                return True
+            return False
+
+        h = self._range_handler(breaker=breaker)
+        self._chunked(h)
+        self.assertEqual(self.dest.read_bytes(), self.data)
+        rngs = [r for r, _ in h.calls if r != (0, 0)]
+        self.assertIn((1280, 1535), rngs)
+
+    def test_dynamic_split_steals_slow_segment(self):
+        gate = threading.Event()
+        first_part_done = threading.Event()
+
+        class SlowStream(httpx.SyncByteStream):
+            def __init__(self, data, s, e):
+                self._data = data[s:e + 1]
+                self._s = s
+
+            def __iter__(self):
+                if self._s == 0:
+                    yield self._data[:256]
+                    first_part_done.set()
+                    gate.wait(5)
+                    yield self._data[256:]
+                else:
+                    yield self._data
+                    if self._s > 0:
+                        gate.set()
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            rng = request.headers.get("range", "")
+            m = re.match(r"bytes=(\d+)-(\d+)", rng)
+            s, e = int(m.group(1)), int(m.group(2))
+            if rng == "bytes=0-0":
+                return httpx.Response(206, content=self.data[:1],
+                                      headers={"Content-Range": f"bytes 0-0/{self.SIZE}", "ETag": '"v1"'})
+            return httpx.Response(
+                206,
+                stream=SlowStream(self.data, s, e),
+                headers={"Content-Range": f"bytes {s}-{e}/{self.SIZE}", "ETag": '"v1"'},
+            )
+
+        with mock.patch.object(md, "CHUNK_SEG_SIZE", self.SIZE), \
+             mock.patch.object(md, "CHUNK_MIN_SPLIT", 256), \
+             mock.patch.object(md, "CHUNK_WORKERS", 2), \
+             mock.patch.object(md, "DOWNLOAD_CHUNK", 256):
+            self._chunked(handler)
+        self.assertTrue(first_part_done.is_set())
+        self.assertTrue(gate.is_set())
+        self.assertEqual(self.dest.read_bytes(), self.data)
+
+    def test_retriable_failure_degrades_with_prefix_handoff(self):
+        tmp, meta = md._chunk_temp_paths(str(self.dest))
+        with open(tmp, "wb") as fh:
+            fh.write(self.data[:512] + b"\x00" * (self.SIZE - 512))
+        md._save_chunk_meta(meta, self.SIZE, '"v1"',
+                            [[0, 512, 512], [512, 1024, 0], [1024, 1536, 0], [1536, 2048, 0]])
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.headers.get("range") == "bytes=0-0":
+                return httpx.Response(206, content=self.data[:1],
+                                      headers={"Content-Range": f"bytes 0-0/{self.SIZE}", "ETag": '"v1"'})
+            raise httpx.ConnectError("reset")
+
+        with self._mock_client(handler), \
              mock.patch("gui_app.models_downloader.time.sleep"), \
              mock.patch.object(md, "_download_file") as df:
             md._download_file_chunked(
-                "http://x/model.gguf", str(self.dest), "model.gguf",
+                "http://origin/model.gguf", str(self.dest), "model.gguf",
                 self.logs.append, self.events.append, None, expected_size=self.SIZE)
         df.assert_called_once()
         self.assertEqual(self.dest.read_bytes(), self.data[:512])
-        self.assertEqual(self._parts(), [])
+        self.assertEqual(self._temps(), [])
 
-        self.dest.unlink()
-        err = urllib.error.HTTPError("http://x", 404, "Not Found", {}, io.BytesIO(b""))
-        with mock.patch("urllib.request.urlopen", side_effect=err), \
-             mock.patch("gui_app.models_downloader.time.sleep"), \
-             mock.patch.object(md, "_download_file") as df:
-            md._download_file_chunked(
-                "http://x/model.gguf", str(self.dest), "model.gguf",
-                self.logs.append, self.events.append, None, expected_size=self.SIZE)
-        df.assert_called_once()
-        self.assertFalse(self.dest.exists())
-
-    def test_slow_connection_kicked_and_complete_segment_not_kicked(self):
-        clock = {"t": 0.0}
-        calls = []
-
-        def fake_monotonic():
-            clock["t"] += 10.0
-            return clock["t"]
-
-        def _open_step(step):
-            def _open(req, timeout=None):
-                m = re.match(r"bytes=(\d+)-(\d+)", req.headers.get("Range") or "")
-                s, e = (int(m.group(1)), int(m.group(2))) if m else (0, self.SIZE - 1)
-                calls.append(s)
-                return _SliceResp(self.data, s, e, step=step, status=206)
-            return _open
-
-        with mock.patch.object(md, "CHUNK_SEG_SIZE", self.SIZE), \
-             mock.patch.object(md, "CHUNK_WORKERS", 1), \
-             mock.patch("urllib.request.urlopen", side_effect=_open_step(1)), \
-             mock.patch("gui_app.models_downloader.time.sleep"), \
-             mock.patch("gui_app.models_downloader.time.monotonic", fake_monotonic):
-            md._download_file_chunked(
-                "http://x/model.gguf", str(self.dest), "model.gguf",
-                self.logs.append, self.events.append, None, expected_size=self.SIZE)
-        self.assertEqual((self.dest.read_bytes(), calls), (self.data, [0, 2, 4]))
-
-        calls.clear()
-        self.dest.unlink()
-        with mock.patch.object(md, "CHUNK_SEG_SIZE", self.SIZE), \
-             mock.patch.object(md, "CHUNK_WORKERS", 1), \
-             mock.patch("urllib.request.urlopen", side_effect=_open_step(1024)), \
-             mock.patch("gui_app.models_downloader.time.sleep") as sleep, \
-             mock.patch("gui_app.models_downloader.time.monotonic", fake_monotonic):
-            md._download_file_chunked(
-                "http://x/model.gguf", str(self.dest), "model.gguf",
-                self.logs.append, self.events.append, None, expected_size=self.SIZE)
-        self.assertEqual((self.dest.read_bytes(), calls), (self.data, [0]))
-        sleep.assert_not_called()
-
-    def test_cancel_cleans_parts(self):
+    def test_cancel_cleans_temp_and_unblocks_connect(self):
         ev = threading.Event()
-
-        def _read(_n):
-            if not ev.is_set():
-                ev.set()
-                return b"z" * 256
-            raise OSError("closed")
-
-        def _open(req, timeout=None):
-            r = mock.MagicMock()
-            r.status = 206
-            r.headers = {"Content-Length": "512"}
-            r.read.side_effect = _read
-            r.__enter__.return_value = r
-            r.__exit__.return_value = False
-            return r
-
-        with mock.patch("urllib.request.urlopen", side_effect=_open), \
-             mock.patch("gui_app.models_downloader.time.sleep"):
-            with self.assertRaises(md.DownloadCancelled):
-                md._download_file_chunked(
-                    "http://x/model.gguf", str(self.dest), "model.gguf",
-                    self.logs.append, self.events.append, ev, expected_size=self.SIZE)
-        self.assertEqual(self._parts(), [])
-        self.assertFalse(self.dest.exists())
-
-    def test_cancel_during_urlopen_returns_quickly(self):
-        blocker = threading.Event()
         started = threading.Event()
+        blocker = threading.Event()
 
-        def blocking_open(req, timeout=None):
-            started.set()
-            blocker.wait(timeout=10)
-            raise OSError("should be cancelled before urlopen returns")
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.headers.get("range") == "bytes=0-0":
+                started.set()
+                blocker.wait(10)
+            return httpx.Response(206, content=self.data[:1],
+                                  headers={"Content-Range": f"bytes 0-0/{self.SIZE}"})
 
-        ev = threading.Event()
-        result_box = {}
+        box = {}
 
         def run():
             try:
-                with mock.patch("urllib.request.urlopen", side_effect=blocking_open), \
-                     mock.patch("gui_app.models_downloader.time.sleep"):
-                    md._download_file_chunked(
-                        "http://x/model.gguf", str(self.dest), "model.gguf",
-                        self.logs.append, self.events.append, ev, expected_size=self.SIZE)
+                self._chunked(handler, cancel=ev)
             except BaseException as e:
-                result_box["e"] = e
+                box["e"] = e
 
         t = threading.Thread(target=run, daemon=True)
         t.start()
-        self.assertTrue(started.wait(timeout=3))
+        self.assertTrue(started.wait(3))
         t0 = time.time()
         ev.set()
-        t.join(timeout=3)
+        t.join(3)
         self.assertFalse(t.is_alive())
         self.assertLess(time.time() - t0, 1.5)
-        self.assertIsInstance(result_box.get("e"), md.DownloadCancelled)
+        self.assertIsInstance(box.get("e"), md.DownloadCancelled)
+        self.assertEqual(self._temps(), [])
         blocker.set()
 
     def test_small_file_uses_single_stream(self):
@@ -637,12 +734,13 @@ class TestDownloadUrls(unittest.TestCase):
         return [{"url": "u1", "filename": "a.zip", "size": 100, "label": "预编译"},
                 {"url": "u2", "filename": "b.zip", "size": 200, "label": "cudart"}]
 
-    def test_combined_progress_and_single_stream(self):
-        events, calls = [], []
+    def test_combined_progress_and_chunked(self):
+        events, single_calls, chunk_calls = [], [], []
+        big = md.CHUNK_MIN_SIZE
 
         def fake_df(url, dest, filename, log_fn, progress_cb=None, cancel_event=None,
-                    expected_size=0, timeout=30, **_):
-            calls.append(filename)
+                    expected_size=0, timeout=30, fail_fast=False, **_):
+            single_calls.append((filename, fail_fast))
             for done in (expected_size // 2, expected_size):
                 if progress_cb:
                     progress_cb({"type": "progress", "file": filename,
@@ -652,37 +750,63 @@ class TestDownloadUrls(unittest.TestCase):
             if progress_cb:
                 progress_cb({"type": "file_done", "file": filename, "size": expected_size})
 
+        def fake_chunk(url, dest, filename, log_fn, progress_cb=None, cancel_event=None,
+                       expected_size=0, timeout=30, fail_fast=False, **_):
+            chunk_calls.append((filename, fail_fast))
+            for done in (expected_size // 2, expected_size):
+                if progress_cb:
+                    progress_cb({"type": "progress", "file": filename,
+                                 "done": done, "total": expected_size,
+                                 "pct": done / expected_size})
+            Path(dest).write_bytes(b"x" * 16)
+            if progress_cb:
+                progress_cb({"type": "file_done", "file": filename, "size": expected_size})
+
+        items = [{"url": "u1", "filename": "small.zip", "size": 100, "label": "预编译"},
+                 {"url": "u2", "filename": "big.zip", "size": big, "label": "cudart"}]
         with mock.patch.object(md, "_download_file", side_effect=fake_df), \
-             mock.patch.object(md, "_download_file_chunked") as chunked, \
+             mock.patch.object(md, "_download_file_chunked", side_effect=fake_chunk), \
              mock.patch("gui_app.models_downloader.time.sleep"):
-            r = md.download_urls_parallel(self._items(), str(self.root),
-                                          progress_cb=events.append)
+            r = md.download_urls(items, str(self.root), progress_cb=events.append, fail_fast=True)
         self.assertTrue(r["ok"])
         self.assertEqual(r["downloaded"], 2)
-        chunked.assert_not_called()
+        self.assertEqual(single_calls, [("预编译", True)])
+        self.assertEqual(chunk_calls, [("cudart", True)])
         progress = [e for e in events if e["type"] == "progress"]
-        self.assertTrue(progress and all(p["total"] == 300 for p in progress))
+        total = 100 + big
+        self.assertTrue(progress and all(p["total"] == total for p in progress))
         self.assertEqual([p["done"] for p in progress], sorted(p["done"] for p in progress))
-        self.assertEqual(progress[-1]["done"], 300)
+        self.assertEqual(progress[-1]["done"], total)
+
+    def test_fail_fast_stops_remaining_files(self):
+        calls = []
+
+        def fake_df(url, dest, filename, *_a, **_k):
+            calls.append(filename)
+            raise md.HttpError("boom")
+
+        with mock.patch.object(md, "_download_file", side_effect=fake_df), \
+             mock.patch("gui_app.models_downloader.time.sleep"):
+            r = md.download_urls(self._items(), str(self.root), fail_fast=True)
+        self.assertFalse(r["ok"])
+        self.assertEqual(calls, ["预编译"])
+        self.assertEqual([f["file"] for f in r["failed"]], ["预编译", "cudart"])
 
     def test_cancel_keeps_completed_cleans_partial(self):
         ev = threading.Event()
-        a_done = threading.Event()
 
         def fake_df(url, dest, filename, log_fn, progress_cb=None, cancel_event=None,
                     expected_size=0, timeout=30, **_):
             if filename == "预编译":
                 Path(dest).write_bytes(b"x" * expected_size)
-                a_done.set()
                 return
-            a_done.wait(5)
             Path(dest).write_bytes(b"partial")
             ev.set()
             raise md.DownloadCancelled()
 
         with mock.patch.object(md, "_download_file", side_effect=fake_df), \
              mock.patch("gui_app.models_downloader.time.sleep"):
-            r = md.download_urls_parallel(self._items(), str(self.root), cancel_event=ev)
+            r = md.download_urls(self._items(), str(self.root), cancel_event=ev)
         self.assertFalse(r["ok"])
         self.assertTrue(r["cancelled"])
         self.assertTrue((self.root / "a.zip").exists())
@@ -713,7 +837,7 @@ class TestDownloadUrls(unittest.TestCase):
                 return False
 
         def _run():
-            result["r"] = md.download_urls_parallel(
+            result["r"] = md.download_urls(
                 [{"url": "http://x/pkg.zip", "filename": "pkg.zip", "size": 100, "label": "预编译"}],
                 str(self.root), cancel_event=ev)
 
@@ -734,13 +858,13 @@ class TestDownloadUrls(unittest.TestCase):
         with mock.patch("gui_app.models_downloader.shutil.disk_usage") as du, \
              mock.patch("gui_app.models_downloader.os.makedirs"):
             du.return_value.free = 5
-            r = md.download_urls_parallel(
+            r = md.download_urls(
                 [{"url": "http://x/a.bin", "filename": "a.bin", "size": 10 ** 9}],
                 str(self.root))
         self.assertFalse(r["ok"])
         self.assertIn("磁盘空间不足", r["error"])
 
-        r2 = md.download_urls_parallel(
+        r2 = md.download_urls(
             [{"url": "http://x/a", "filename": "../a", "size": 10}], str(self.root))
         self.assertFalse(r2["ok"])
         self.assertEqual(r2["failed"][0]["error"], "文件名不合法")
